@@ -17,7 +17,7 @@ from algorithms.shared_core.common import (
     build_beamformer,
     resolve_device,
     beamforming_depth_grid,
-    beamformed_image_db,
+    beamformed_image,
     nonnegative_float,
     nonnegative_int,
     prepare_beamforming_input,
@@ -71,8 +71,10 @@ class RowDynamicMVBeamformerIQ(mv.RowDynamicMVBeamformerIQ):
         factor = generalized_coherence_factor(data[..., self.temporal_win // 2], self.options.gcf_low_bins)
         return output * factor.pow(self.options.gcf_power).view(-1, 1, 1)
 
-    def combine_subarrays(self, values):
-        output = super().combine_subarrays(values)
+    def combine_subarrays(self, values, valid=None, tx_weights=None, rx_weights=None):
+        output = super().combine_subarrays(
+            values, valid=valid, tx_weights=tx_weights, rx_weights=rx_weights,
+        )
         if self.options.gcf_power == 0:
             return output
         tx_bins = self.options.gcf_tx_low_bins
@@ -103,7 +105,7 @@ def main(argv=None):
     )
     sample = input_data.sample
     c, fc, fs, pitch, n_elem = (
-        sample.c,
+        sample.c if args.c is None else args.c,
         sample.fc,
         sample.fs,
         sample.pitch,
@@ -195,7 +197,9 @@ def main(argv=None):
         fs,
         device,
     )
-    mv_db = beamformed_image_db(i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain)
+    envelope, mv_db = beamformed_image(
+        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
+    )
     mv_db = validate_db_output(mv_db, (height, width), METHOD_NAME)
 
     # ========== 生成图标题(所有参数简写) ==========
@@ -243,6 +247,7 @@ def main(argv=None):
         METHOD_NAME,
         title_params,
         dt,
+        linear_envelope=envelope,
     )
 
     print(f"  GPU Time: {dt:.2f}s | Saved -> {METHOD_NAME}")

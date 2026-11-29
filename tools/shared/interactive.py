@@ -86,7 +86,7 @@ def sample_input(h5_path):
 
 
 def output_input(default_name):
-    default = TOOLS_OUTPUT_ROOT / default_name / datetime.now().strftime("%Y%m%d_%H%M%S")
+    default = TOOLS_OUTPUT_ROOT / default_name / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     return path_input("输出目录，可拖入文件夹或直接回车", default, "output")
 
 

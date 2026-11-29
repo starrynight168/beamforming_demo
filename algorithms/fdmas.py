@@ -20,9 +20,8 @@ from shared_core.geometry import plane_wave_distance, receive_distance
 from shared_core.phase import carrier_phase, phase_factors, rotate_components
 
 from algorithms.shared_core.beamforming import (
-    aperture_start_indices,
-    aperture_window_1d,
-    dynamic_aperture_channel_count,
+    ReceiveAperture,
+    channel_tensor,
     interpolate_channel_samples,
 )
 from algorithms.shared_core.common import (
@@ -30,8 +29,8 @@ from algorithms.shared_core.common import (
     resolve_device,
     add_common_arguments,
     add_io_arguments,
-    beamformed_image_db,
-    rf_imaging_depth_grid,
+    beamformed_image,
+    rf_sample_depth_grid,
     prepare_beamforming_input,
     print_physical_summary,
     resolve_project_path,
@@ -109,25 +108,11 @@ class FDMASBeamformerIQ:
             * self.sc
         )
 
-        win = torch.zeros(
-            (self.height, self.width, self.N), dtype=torch.float32, device=self.device
+        self.aperture = ReceiveAperture(
+            z_grid, self.x_grid, n_elem, pitch, self.options.f_number,
+            self.options.dynamic_aperture, self.options.window,
         )
-        for iz, depth in enumerate(self.z_grid):
-            k = dynamic_aperture_channel_count(
-                float(depth.item()),
-                self.options.f_number,
-                pitch,
-                n_elem,
-                self.options.dynamic_aperture,
-            )
-            starts = aperture_start_indices(self.x_grid, n_elem, k, pitch)
-            channels = starts[:, None] + torch.arange(k, device=self.device)[None, :]
-            row_window = aperture_window_1d(k, self.options.window, self.device).expand(
-                self.width, -1
-            )
-            win[iz].scatter_(1, channels, row_window)
-        self.window = win / (win.sum(-1, keepdim=True) + 1e-9)
-        self.ch = torch.arange(n_elem, device=self.device).view(1, 1, -1)
+        self.window = self.aperture.window
 
     @staticmethod
     def _complex_fdmas(i_aligned, q_aligned, weights):
@@ -165,8 +150,8 @@ class FDMASBeamformerIQ:
         n_s = i_data.shape[1]
         max_sample = float(n_s - 1)
 
-        i_tensor = torch.from_numpy(i_data.astype(np.float32)).to(self.device)
-        q_tensor = torch.from_numpy(q_data.astype(np.float32)).to(self.device)
+        i_tensor = channel_tensor(i_data, self.device)
+        q_tensor = channel_tensor(q_data, self.device)
         cos_a = torch.from_numpy(np.cos(selected_angles).astype(np.float32)).to(self.device)
         sin_a = torch.from_numpy(np.sin(selected_angles).astype(np.float32)).to(self.device)
 
@@ -175,15 +160,14 @@ class FDMASBeamformerIQ:
         beam_out = torch.zeros(
             (self.height, self.width), dtype=torch.complex64, device=self.device
         )
-        ch = self.ch
         row_block = self.height if self.options.row_block <= 0 else max(1, self.options.row_block)
+        compensate_phase = self.signal_domain == "iq"
 
         for z0 in range(0, self.height, row_block):
             z1 = min(z0 + row_block, self.height)
             x_block = self.x_mesh[z0:z1]
             z_block = self.z_mesh[z0:z1]
-            drs_b = self.drs[z0:z1]
-            weights_b = self.window[z0:z1]
+            drs_b, weights_b, ch = self.aperture.block(self.drs, z0, z1)
             tx_z = z_block * self.sc
             tx_x = x_block * self.sc
 
@@ -193,14 +177,13 @@ class FDMASBeamformerIQ:
                 device=self.device,
             )
 
-            phi_rx = carrier_phase(self.fc, drs_b / fs) if self.signal_domain == "iq" else torch.zeros_like(drs_b)
-            cos_rx, sin_rx = phase_factors(phi_rx)
+            if compensate_phase:
+                cos_rx, sin_rx = phase_factors(carrier_phase(self.fc, drs_b / fs))
 
             for i in range(n_a):
                 tx_samples = plane_wave_distance(tx_x, tx_z, cos_a[i], sin_a[i])
                 sample = tx_samples.unsqueeze(-1) + drs_b - t_starts_t[i]
                 valid = (sample >= 0) & (sample <= max_sample)
-                sample.clamp_(0.0, max_sample)
                 i_angle = i_tensor[i]
                 q_angle = q_tensor[i]
 
@@ -214,13 +197,15 @@ class FDMASBeamformerIQ:
 
                 valid_w = valid.float() * weights_b
                 valid_w = valid_w / (valid_w.sum(dim=-1, keepdim=True) + 1e-9)
-                i_rx, q_rx = rotate_components(i_center, q_center, cos_rx, sin_rx)
-                pair_sum = self._complex_fdmas(i_rx, q_rx, valid_w)
+                if compensate_phase:
+                    i_center, q_center = rotate_components(i_center, q_center, cos_rx, sin_rx)
+                pair_sum = self._complex_fdmas(i_center, q_center, valid_w)
 
-                phi_tx = carrier_phase(self.fc, tx_samples / fs) if self.signal_domain == "iq" else torch.zeros_like(tx_samples)
-                cos_tx, sin_tx = phase_factors(2.0 * phi_tx)
-                i_rot, q_rot = rotate_components(pair_sum.real, pair_sum.imag, cos_tx, sin_tx)
-                block_sum.add_(torch.complex(i_rot, q_rot))
+                if compensate_phase:
+                    cos_tx, sin_tx = phase_factors(2.0 * carrier_phase(self.fc, tx_samples / fs))
+                    i_rot, q_rot = rotate_components(pair_sum.real, pair_sum.imag, cos_tx, sin_tx)
+                    pair_sum = torch.complex(i_rot, q_rot)
+                block_sum.add_(pair_sum)
 
             beam_out[z0:z1] = block_sum / n_a
 
@@ -250,7 +235,7 @@ def fdmas_depth_grid(z_grid, c, fc, fs, signal_domain):
     pad_rows = 2 * 3 * (RF_FILTER_TAPS - 1)
     end_margin = pad_rows * c / (2.0 * dense_sample_rate)
     bounds = np.array([z_grid[0], z_grid[-1] + end_margin], dtype=np.float64)
-    return rf_imaging_depth_grid(bounds, c, dense_sample_rate)
+    return rf_sample_depth_grid(bounds, c, dense_sample_rate)
 
 
 # ================= 主程序 =================
@@ -334,7 +319,9 @@ def main(argv=None):
         fs,
         device,
     )
-    fdmas_db = beamformed_image_db(i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain)
+    envelope, fdmas_db = beamformed_image(
+        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
+    )
     fdmas_db = validate_db_output(fdmas_db, (height, width), METHOD_NAME)
 
     # ========== 生成图标题(所有参数简写) ==========
@@ -364,6 +351,7 @@ def main(argv=None):
         METHOD_NAME,
         title_params,
         dt,
+        linear_envelope=envelope,
         extra_params={"beamforming_depth_rows": len(compute_z)},
     )
 

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
+
+
+def _normalized_path(path: Path | str) -> Path:
+    return Path(os.path.normpath(os.path.abspath(os.fspath(path))))
 
 
 def replace_file_set(
@@ -41,10 +46,10 @@ def replace_files(
     managed_targets = [Path(target) for target in managed]
     managed_targets.extend(target for _, target in pending_paths)
     managed_paths = tuple(dict.fromkeys(managed_targets))
-    backup_root = Path(backup_root).absolute()
+    backup_root = _normalized_path(backup_root)
     for target in managed_paths:
         try:
-            target.absolute().relative_to(backup_root)
+            _normalized_path(target).relative_to(backup_root)
         except ValueError as error:
             raise ValueError(
                 f"managed target is outside backup root: {target}"
@@ -59,7 +64,7 @@ def replace_files(
     try:
         for target in managed_paths:
             if target.is_file():
-                backup = backup_directory / target.absolute().relative_to(backup_root)
+                backup = backup_directory / _normalized_path(target).relative_to(backup_root)
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 target.replace(backup)
                 backups.append((backup, target))

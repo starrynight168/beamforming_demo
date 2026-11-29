@@ -10,8 +10,8 @@ run_all.py expect, so keep them intact:
 
 Reusable pieces live in algorithms/shared_core/common.py: input loading and angle selection
 (prepare_beamforming_input), device handling and GPU timing (run_beamformer),
-envelope-to-dB conversion (envelope_to_db), and standard artifact output
-(save_algorithm_result). Use them instead of re-implementing the boilerplate.
+signal-domain-aware image and dB conversion (beamformed_image), and standard artifact
+output (save_algorithm_result). Use them instead of re-implementing the boilerplate.
 
 To use this method as an H5 pack-time teacher as well, expose one uniquely named
 *BeamformerIQ class whose __call__(i_data, q_data, selected_angles, t_starts, fs)
@@ -59,7 +59,8 @@ def beamform(input_data, args):
     """Implement your algorithm here and return the dB image.
 
     Inputs:
-        input_data.i_data, input_data.q_data: IQ, shape [n_angles, time, channels]
+        input_data.i_data, input_data.q_data: signal components, shape [n_angles, time, channels];
+            RF uses a zero-valued q_data, while IQ and analytic RF use both components
         input_data.selected_angles: selected steering angles (rad)
         input_data.t0: per-angle start time (s)
         input_data.sample: PackedSample with c, fc, fs, pitch, n_elem, z_grid,
@@ -74,16 +75,17 @@ def beamform(input_data, args):
     helpers, which keeps device handling, GPU timing and the dB conversion
     consistent with the other algorithms:
 
-        from algorithms.shared_core.common import envelope_to_db, run_beamformer
+        from algorithms.shared_core.common import beamformed_image, run_beamformer
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         i_out, q_out, elapsed = run_beamformer(
             beamformer, input_data.i_data, input_data.q_data,
             input_data.selected_angles, input_data.t0, input_data.sample.fs, device,
         )
-        return envelope_to_db(
-            i_out, q_out, input_data.sample.z_grid, input_data.sample.fc,
-            args.tgc, args.tgc_alpha,
-        )
+        return beamformed_image(
+            i_out, q_out,
+            input_data.sample.z_grid, input_data.sample.z_grid,
+            input_data.sample.fc, args.tgc, args.tgc_alpha, args.signal_domain,
+        )[1]
 
     If the method performs delayed channel sampling, mask out-of-range samples and
     renormalize the remaining aperture weights before summation.

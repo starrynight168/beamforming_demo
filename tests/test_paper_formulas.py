@@ -11,7 +11,7 @@ from algorithms.shared_core.beamforming import normalized_mv_weights
 
 
 class PaperFormulaTests(unittest.TestCase):
-    def test_cross_subarray_covariance_matches_explicit_full_pairs(self):
+    def test_cross_subarray_covariance_matches_weighted_mean_outer_product_including_self_pairs(self):
         generator = torch.Generator().manual_seed(13)
         data = torch.randn((2, 6, 3), dtype=torch.complex128, generator=generator)
         subarrays = data.unfold(1, 3, 1).permute(0, 3, 1, 2)
@@ -84,7 +84,7 @@ class PaperFormulaTests(unittest.TestCase):
         )
         torch.testing.assert_close(empty, torch.zeros_like(expected))
 
-    def test_cross_joint_covariance_averages_full_pairs_on_each_axis(self):
+    def test_cross_joint_covariance_averages_pairs_including_self_pairs_on_each_axis(self):
         data = torch.randn((2, 3, 4, 2), dtype=torch.complex128,
                            generator=torch.Generator().manual_seed(2020))
         valid = torch.ones_like(data, dtype=torch.bool)
@@ -123,7 +123,7 @@ class PaperFormulaTests(unittest.TestCase):
         data = torch.tensor([[[[1.0, 2.0, 4.0, 8.0]]]], dtype=torch.complex64)
         weight = cmsaw.cmsaw_weight_from_delayed_data(
             data, [1.0], [0.0], 1.0, 1.5, False, "rect",
-            0.5, 2, 0.5, options.gamma, options.clip_percentile, 1,
+            0.5, 2, 0.5, options.gamma, options.clip_percentile,
         )
         torch.testing.assert_close(weight, torch.tensor([[3.0]]))
 

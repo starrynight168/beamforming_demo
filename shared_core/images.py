@@ -6,20 +6,11 @@ from shared_core.h5_schema import require_h5_schema
 from shared_core.numerics import component_magnitude
 
 
-RF_ENVELOPE_OPERATION = "beamformed RF envelope with symmetric depth-Hilbert zero-padding and linear resampling to z_grid"
-
-
-def require_current_rf_envelope_method(training_targets):
-    method = training_targets.get("rf_envelope_method") if isinstance(training_targets, dict) else None
-    if not isinstance(method, dict) or method.get("operation") != RF_ENVELOPE_OPERATION:
-        raise ValueError("RF 包络缓存方法缺失或过期；请从 NPZ 重建 RF 包络")
+RF_IMAGING_GRID_SUBDIVISIONS = 2
+RF_ENVELOPE_OPERATION = "beamformed RF envelope with symmetric depth-Hilbert zero-padding and linear resampling to z_grid; non-FDMAS RF grids subdivide native intervals to meet fs at the widest interval"
 
 
 def to_envelope(real, imag=None, *, domain="iq"):
-    if isinstance(real, dict):
-        domain = real["domain"]
-        imag = real["imag"]
-        real = real["real"]
     if domain == "rf":
         raise ValueError("有符号 RF 不是包络；请在 outputs.rf 中保存 envelope，读取密网格生成的包络缓存")
     if domain not in ("iq", "analytic_rf") or imag is None:
@@ -86,14 +77,12 @@ def db_to_display(db, dynamic_range):
 
 
 def envelope_to_display(envelope, dynamic_range):
-    try:
+    if not isinstance(envelope, np.ndarray):
         import torch
 
         if torch.is_tensor(envelope):
             db = 20.0 * torch.log10(envelope + 1e-12)
             return db_to_display(db, dynamic_range)
-    except ImportError:
-        pass
     db = 20.0 * np.log10(np.asarray(envelope) + 1e-12)
     return db_to_display(db, dynamic_range)
 
@@ -162,26 +151,45 @@ def tgc_gain_from_depth_tensor(depth, fc, alpha, enabled=True):
     """Torch counterpart of :func:`tgc_gain_from_depth` for tensor depth grids."""
     import torch
 
-    fc, alpha = float(fc), float(alpha)
-    _validate_tgc_parameters(fc, alpha)
     if not enabled:
         return torch.ones_like(depth)
+    fc, alpha = float(fc), float(alpha)
+    _validate_tgc_parameters(fc, alpha)
     return torch.pow(10.0, tgc_attenuation_db(depth, fc, alpha) / 20.0)
 
 
-def apply_tgc(envelope, depth, fc, alpha, enabled=True):
-    try:
+def apply_tgc(envelope, depth, fc, alpha, enabled=True, *, depth_axis=0):
+    if not isinstance(envelope, np.ndarray):
         import torch
 
         if torch.is_tensor(envelope):
+            if not torch.is_tensor(depth):
+                depth = torch.as_tensor(
+                    depth,
+                    device=envelope.device,
+                    dtype=torch.promote_types(envelope.dtype, torch.float32) if enabled else envelope.dtype,
+                )
             gain = tgc_gain_from_depth_tensor(depth, fc, alpha, enabled)
         else:
             gain = tgc_gain_from_depth(depth, fc, alpha, enabled)
-    except ImportError:
+    else:
         gain = tgc_gain_from_depth(depth, fc, alpha, enabled)
     if getattr(gain, "ndim", 0) == 1 and getattr(envelope, "ndim", 0) > 1:
-        if envelope.shape[0] == gain.shape[0]:
-            gain = gain.reshape((gain.shape[0],) + (1,) * (envelope.ndim - 1))
+        axis = depth_axis if depth_axis >= 0 else envelope.ndim + depth_axis
+        if not 0 <= axis < envelope.ndim:
+            raise ValueError(f"TGC 深度轴越界: depth_axis={depth_axis}, ndim={envelope.ndim}")
+        if envelope.shape[axis] != gain.shape[0]:
+            raise ValueError(
+                f"TGC 深度长度 ({gain.shape[0]}) 与包络深度维 ({envelope.shape[axis]}) 不一致"
+            )
+        shape = [1] * envelope.ndim
+        shape[axis] = gain.shape[0]
+        gain = gain.reshape(tuple(shape))
+    elif getattr(gain, "ndim", 0) == 1 and getattr(envelope, "ndim", 0) == 1:
+        if envelope.shape[0] != gain.shape[0]:
+            raise ValueError(
+                f"TGC 深度长度 ({gain.shape[0]}) 与包络长度 ({envelope.shape[0]}) 不一致"
+            )
     return envelope * gain
 
 
@@ -226,9 +234,6 @@ def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, signal_
     entry = targets.get("domain_targets", {}).get(domain, {}).get(algorithm, {})
     image_path = entry.get("db")
     envelope_path = entry.get("envelope")
-    if (domain == "rf" and (image_path is not None or envelope_path is not None)
-            and (image_path is None or entry.get("kind") != "image_reference")):
-        require_current_rf_envelope_method(targets)
     if image_path is not None:
         image = _image(hf, image_path, sample_idx)
         if np.any((image < 0) | (image > 1)):

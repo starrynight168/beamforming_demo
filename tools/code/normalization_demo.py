@@ -1,7 +1,7 @@
 """可视化中心化、标准化与归一化（Min-Max）的区别。
 
 运行：
-    python -m tools.code.normalization_demo
+    python tools/code/normalization_demo.py
 
 输出：
     tools/output/normalization_demo/normalization_demo.png

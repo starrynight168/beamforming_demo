@@ -17,6 +17,8 @@ MIN_SIDE_LOBE_POINTS = 5
 MIN_ROI_SAMPLES = 8
 TARGET_MIN_PROMINENCE_DB = 6.0
 SPECKLE_PASS_ALPHA = 0.05
+PICMUS_DISTORTION_TARGETS = (1, 5, 8, 9, 14, 15, 20)
+PICMUS_DISTORTION_HALF_WIDTH_MM = 0.29570
 
 
 def psnr(image, reference, data_range=1.0):
@@ -99,7 +101,7 @@ def contrast_roi_metrics(db_img, x_mm, z_mm, roi, lateral_resolution_mm, padding
     var_out = float(np.var(outside_env))
     cnr = abs(mu_out - mu_in) / math.sqrt(var_in + var_out + 1e-24)
     cr_db = 20.0 * math.log10((mu_out + 1e-12) / (mu_in + 1e-12))
-    residual_db = 20.0 * math.log10((mu_in + 1e-12) / (mu_out + 1e-12))
+    residual_db = -cr_db
 
     if not np.isfinite(inside_env).all() or not np.isfinite(outside_env).all():
         gcnr = np.nan
@@ -237,9 +239,9 @@ def profile_sidelobe_metrics(profile_db):
     if main.size == 0 or side.size == 0:
         return np.nan, np.nan
 
-    peak_env = float(np.max(db_to_envelope(main)))
-    side_env = db_to_envelope(side)
     main_env = db_to_envelope(main)
+    side_env = db_to_envelope(side)
+    peak_env = float(np.max(main_env))
     if peak_env <= 0:
         return np.nan, np.nan
 
@@ -361,7 +363,7 @@ def picmus_distortion_pass(
     inside_label_map=None,
 ):
     """Reproduce the official simulated PICMUS distortion test."""
-    if source != "simulation" or target_idx not in {1, 5, 8, 9, 14, 15, 20}:
+    if source != "simulation" or target_idx not in PICMUS_DISTORTION_TARGETS:
         return np.nan
 
     if roi_label_map is None or inside_label_map is None:

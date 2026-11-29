@@ -1,7 +1,7 @@
 from .interactive import ROOT
 
 
-TOOLS = (
+_ALL_TOOLS = (
     {
         "name": "四场景复数输入归一化对比",
         "entry": "tools.code.compare_input_normalization",
@@ -25,7 +25,7 @@ TOOLS = (
             ("display_scale", "图像归一化方式", "choice", (("independent", "标准 B-mode（每幅按本幅峰值归一化）"), ("shared", "以 RF 峰值为参考（幅度对比）"))),
         ),
         "advanced": (
-            ("mv_dl", "对角加载系数", "positive", 0.01),
+            ("mv_dl", "对角加载系数", "nonnegative", 0.01),
             ("subarray_ratio", "子阵长度比例", "ratio", 0.25),
             ("temporal_win", "时间窗口（正奇数）", "odd", 3),
             ("f_number", "动态孔径 F-number", "positive", 1.5),
@@ -34,7 +34,7 @@ TOOLS = (
             ("interp", "插值方式", "choice", (("cubic", "三次"), ("linear", "线性"))),
             ("dr", "显示动态范围（dB）", "positive", 60),
             ("iq_gain", "共用尺度时 IQ 幅度校正倍数", "positive", 2),
-            ("stft_window", "STFT 窗口采样点（偶数）", "positive_int", 16),
+            ("stft_window", "STFT 窗口采样点（≥8 偶数）", "even_ge_8", 16),
         ),
     },
     {
@@ -47,6 +47,12 @@ TOOLS = (
         "name": "重建网格扫描",
         "entry": "tools.code.rebeamform_invivo_grid",
         "script": "rebeamform_invivo_grid.py",
+        "mode": "native",
+    },
+    {
+        "name": "信号域×插值×网格密度综合对比",
+        "entry": "tools.code.compare_rf_iq_grid",
+        "script": "compare_rf_iq_grid.py",
         "mode": "native",
     },
     {
@@ -92,11 +98,34 @@ TOOLS = (
         "name": "归一化示意图",
         "entry": "tools.cn_core.normalization_demo_cn",
         "script": "normalization_demo.py",
+        "mode": "native",
     },
     {
         "name": "信号域与插值组合消融",
         "entry": "tools.code.compare_interpolation",
         "script": "compare_interpolation.py",
+        "mode": "native",
+    },
+)
+
+_WORKBENCH_SCRIPTS = {
+    "compare_rf_iq.py",
+    "rebeamform_invivo_grid.py",
+    "compare_rf_iq_grid.py",
+    "compare_interpolation.py",
+}
+
+WORKBENCH_TOOLS = tuple(
+    spec for spec in _ALL_TOOLS if spec["script"] in _WORKBENCH_SCRIPTS
+)
+
+TOOLS = tuple(
+    spec for spec in _ALL_TOOLS if spec["script"] not in _WORKBENCH_SCRIPTS
+) + (
+    {
+        "name": "成像对比工作台",
+        "entry": "tools.code.comparison_workbench",
+        "script": "comparison_workbench.py",
         "mode": "native",
     },
 )

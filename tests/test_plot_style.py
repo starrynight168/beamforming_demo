@@ -204,6 +204,22 @@ class PlotStyleTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
             self.assertFalse(plt.fignum_exists(fig.number))
 
+    def test_save_figure_preserves_dotted_stems(self):
+        plot_style.apply_style()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fig_explicit, _ = plt.subplots()
+            targets_explicit = plot_style.save_figure(
+                fig_explicit, root / "alpha_0.5", formats=("png",)
+            )
+            self.assertEqual(targets_explicit, (root / "alpha_0.5.png",))
+            self.assertTrue((root / "alpha_0.5.png").is_file())
+
+            fig_profile, _ = plt.subplots()
+            targets_profile = plot_style.save_figure(fig_profile, root / "mv_dl_0.01")
+            self.assertTrue(all(path.name.startswith("mv_dl_0.01.") for path in targets_profile))
+            self.assertTrue(all(path.is_file() for path in targets_profile))
+
 
 if __name__ == "__main__":
     unittest.main()

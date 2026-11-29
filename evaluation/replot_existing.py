@@ -4,13 +4,14 @@ The helper rebuilds supported figures without loading a model or re-running an
 evaluation.
 
 Usage:
-    python -m evaluation.replot_existing --root train/results
+    python evaluation/replot_existing.py --root train/results
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -18,7 +19,6 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
-import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -29,9 +29,10 @@ if __package__ in (None, ""):
 from evaluation.plot_metrics import (
     MAX_CURVE_METHODS_PER_PAGE,
     build_page_method_colors,
+    display_method as display_name,
 )
+from evaluation.context import load_grids
 from shared_core.file_sets import replace_files
-from shared_core.paths import PROJECT_ROOT as PROJECT_ROOT
 from shared_core.paths import portable_path
 from shared_core.plot_style import (
     DIAGNOSTIC,
@@ -40,16 +41,13 @@ from shared_core.plot_style import (
     style_axes,
 )
 
-def display_name(name: str) -> str:
-    return "MBAN" if name == "roi05" else name
-
 
 def replace_pages(pending: list[tuple[Path, Path]]) -> None:
     """Install rendered pages through the shared rollback-safe file helper."""
     if not pending:
         return
     targets = [target for _, target in pending]
-    parents = {target.absolute().parent for target in targets}
+    parents = {Path(os.path.abspath(target.parent)) for target in targets}
     if len(parents) != 1:
         raise ValueError("all replacement pages must share one target directory")
     backup_root = parents.pop()
@@ -110,13 +108,10 @@ def replot_training_curves(directory: Path) -> bool:
 
 
 def comparison_meta(directory: Path) -> dict | None:
-    for candidate in (
-        directory / "metrics" / "evaluation_meta.json",
-        directory / "evaluation_meta.json",
-    ):
-        if candidate.is_file():
-            return json.loads(candidate.read_text(encoding="utf-8"))
-    return None
+    candidate = directory / "metrics" / "evaluation_meta.json"
+    if not candidate.is_file():
+        return None
+    return json.loads(candidate.read_text(encoding="utf-8"))
 
 
 def replot_comparison(directory: Path) -> bool:
@@ -131,16 +126,8 @@ def replot_comparison(directory: Path) -> bool:
     images = np.load(array_path)
     if not methods or images.ndim != 3 or images.shape[0] != len(methods):
         return False
-    with h5py.File(h5_path, "r") as handle:
-        x_mm = np.asarray(handle["x_grid"][:], dtype=float) * 1000.0
-        z_mm = np.asarray(handle["z_grid"][:], dtype=float) * 1000.0
-    if (
-        x_mm.ndim != 1 or z_mm.ndim != 1
-        or x_mm.size < 2 or z_mm.size < 2
-        or not np.isfinite(x_mm).all() or not np.isfinite(z_mm).all()
-        or not np.all(np.diff(x_mm) > 0) or not np.all(np.diff(z_mm) > 0)
-        or images.shape[1:] != (z_mm.size, x_mm.size)
-    ):
+    x_mm, z_mm = load_grids(h5_path)
+    if images.shape[1:] != (z_mm.size, x_mm.size):
         raise ValueError(f"比较图尺寸或坐标网格无效: {array_path}, {h5_path}")
     extent = [float(x_mm[0]), float(x_mm[-1]), float(z_mm[-1]), float(z_mm[0])]
     titles = [display_name(name) for name in methods]

@@ -26,7 +26,7 @@ from algorithms.shared_core.common import (
     result_cache_signature,
     validate_db_output,
 )
-from evaluation.context import load_picmus_context
+from evaluation.context import display_target_paths, load_picmus_context
 from shared_core.plot_style import (
     DIAGNOSTIC,
     FONT_SIZE,
@@ -39,6 +39,7 @@ from shared_core.h5_schema import require_h5_schema
 from shared_core.data import embedded_config
 from shared_core.geometry import image_extent_mm
 from shared_core.file_sets import replace_file_set
+from shared_core.paths import portable_path as resolve_path
 from algorithms.shared_core.labels import target_label
 
 ROOT = Path(__file__).resolve().parent
@@ -154,12 +155,6 @@ def algorithm_module_file(algorithm):
     if not module_file.is_file():
         raise FileNotFoundError(f"Algorithm module not found: {module_file}")
     return module_file
-
-
-def resolve_path(path):
-    """Execute resolve path."""
-    path = Path(path)
-    return path if path.is_absolute() else ROOT / path
 
 
 def flag(cmd, enabled, name, no_name):
@@ -283,26 +278,13 @@ def scene_has_gt(scene, signal_domain="iq"):
         ground_truth = generation["ground_truth"]
         algorithm = ground_truth["algorithm"]
         entry = generation["training_targets"]["domain_targets"].get(signal_domain, {}).get(algorithm, {})
-        paths = entry.get("db") or entry.get("envelope")
-        if paths is None and signal_domain != "rf":
-            signal = entry.get("signal")
-            if signal is None:
-                return False
-            paths = [signal.get("real"), signal.get("imag")]
-            if not any(paths):
-                return False
-            if not all(paths):
-                raise ValueError(f"{signal_domain}/{algorithm} 复数 GT 必须同时声明实部和虚部")
-        elif paths is None:
-            return False
-        else:
-            paths = [paths]
+        paths = display_target_paths(signal_domain, entry, strict=True)
         for path in paths:
             if path not in hf:
                 raise KeyError(f"声明的 GT 字段缺失: {path}")
             if hf[path].ndim < 1 or not 0 <= sample_idx < hf[path].shape[0]:
                 raise ValueError(f"GT 样本索引超出范围: {path}, sample_idx={sample_idx}")
-        return True
+        return bool(paths)
 
 
 def save_comparison(images, titles, extent_mm, output_path, dr):
@@ -431,13 +413,25 @@ def can_reuse_existing(scene_dir, config, scene, method, args):
     except (OSError, json.JSONDecodeError) as exc:
         return False, f"无法读取旧 run_params.json: {exc}"
 
+    if not isinstance(previous, dict) or any(
+        not isinstance(previous.get(key, {}), dict)
+        for key in ("algorithm_params", "cache_signatures")
+    ):
+        return False, "旧 run_params.json 中的运行记录格式无效"
+
+    method_params = algorithm_params(config, method)
+    if (method_params.get("save_envelope") or "--save_envelope" in args.extra_algorithm_args) and not (
+        scene_dir / method / f"{method}_envelope.npy"
+    ).is_file():
+        return False, "缺少本次请求的包络文件"
+
     expected = {
         "scene": scene,
         "params": merge_common_params(config),
-        "method_params": algorithm_params(config, method),
+        "method_params": method_params,
         "extra_algorithm_args": args.extra_algorithm_args,
         "cache_signature": result_cache_signature(
-            resolve_path(scene["h5_path"]), method, algorithm_params(config, method),
+            resolve_path(scene["h5_path"]), method, method_params,
             extra_args=args.extra_algorithm_args,
         ),
     }
@@ -514,11 +508,14 @@ def main():
     )
     config["params"] = vars(common_params)
     methods = select_algorithms(config, args.algorithms)
+    signal_domain = config["params"]["signal_domain"]
     evaluation_context = (
-        load_picmus_context(resolve_path(scene["h5_path"]), scene["sample_idx"])
+        load_picmus_context(
+            resolve_path(scene["h5_path"]), scene["sample_idx"], signal_domain=signal_domain
+        )
         if not args.no_evaluate else None
     )
-    has_gt = scene_has_gt(scene, config["params"]["signal_domain"])
+    has_gt = scene_has_gt(scene, signal_domain)
     labels = validate_algorithm_labels(config, methods, has_gt)
     scene_dir = resolve_path(args.output_root) / scene["id"]
     scene_dir.mkdir(parents=True, exist_ok=True)

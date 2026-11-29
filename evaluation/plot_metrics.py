@@ -10,13 +10,15 @@ import math
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evaluation.context import load_grids, read_phantom
+from evaluation.context import load_grids, read_phantom, resolve
 from evaluation.metrics import cyst_lateral_profile, db_to_display
 from shared_core.csv_io import read_dict_csv
+from shared_core.file_sets import replace_file_set
 import matplotlib
 
 matplotlib.use("Agg")
@@ -33,9 +35,6 @@ from shared_core.plot_style import (
     save_figure,
     style_axes,
 )
-from shared_core.hashing import sha256_bytes
-
-ROOT = Path(__file__).resolve().parent.parent
 
 PAGE_MODEL_PALETTE = [
     "#2CA02C",
@@ -57,7 +56,11 @@ MAX_METRICS_PER_PAGE = 4
 METRIC_PANEL_WIDTH = 5.0
 METRIC_PANEL_HEIGHT = 3.8
 METRIC_COLUMNS = 2
-REFERENCE_METHODS = {"GT", "DAS", "MV", "ESBMV", "GCFMV", "CMSAW", "FDMAS"}
+_REFERENCE_METHOD_ORDER = ("GT", "DAS", "MV", "CCMV", "ESBMV", "GCFMV", "CMSAW", "FDMAS")
+_REFERENCE_METHOD_ORDER_INDEX = {
+    method: index for index, method in enumerate(_REFERENCE_METHOD_ORDER)
+}
+REFERENCE_METHODS = set(_REFERENCE_METHOD_ORDER)
 GROUP_HATCHES = ["", "//", "..", "\\\\", "xx"]
 
 
@@ -80,9 +83,8 @@ METHOD_PALETTE = [
 def method_sort_key(method):
     text = str(method)
     normalized = text.upper().replace("-", "").replace(" ", "")
-    baseline_order = {"GT": 0, "DAS": 1, "MV": 2, "ESBMV": 3, "GCFMV": 4, "CMSAW": 5, "FDMAS": 6}
-    if normalized in baseline_order:
-        return (0, baseline_order[normalized], ())
+    if normalized in _REFERENCE_METHOD_ORDER_INDEX:
+        return (0, _REFERENCE_METHOD_ORDER_INDEX[normalized], ())
     natural = tuple(
         (0, int(token)) if token.isdigit() else (1, token.lower())
         for token in re.split(r"(\d+)", text)
@@ -147,15 +149,13 @@ def get_color(method_name):
         "GT": METHOD_COLORS["GT"],
         "DAS": METHOD_COLORS["DAS"],
         "MV": METHOD_COLORS["MV"],
+        "CCMV": "#2A9D8F",  # 蓝绿色
         "ESBMV": "#8172B3",  # 紫色
         "GCFMV": "#64B5CD",  # 青色
         "CMSAW": "#FF7F0E",  # 橙色
         "FDMAS": "#C44E52",  # 红色
     }
-    if name in mapping:
-        return mapping[name]
-    index = int(sha256_bytes(name.encode("utf-8"))[:8], 16) % len(METHOD_PALETTE)
-    return METHOD_PALETTE[index]
+    return mapping[name]
 
 
 def display_method(method):
@@ -181,20 +181,23 @@ def build_page_method_colors(methods):
             result[method] = get_color(method)
         else:
             model_methods.append(method)
+    used = {color.lower() for color in result.values()}
     unknown = []
     for method in model_methods:
         color = _model_color(method)
-        if color is None:
+        if color is None or color.lower() in used:
             unknown.append(method)
         else:
             result[method] = color
-    if len(unknown) > len(PAGE_MODEL_PALETTE):
+            used.add(color.lower())
+    available = [color for color in PAGE_MODEL_PALETTE if color.lower() not in used]
+    if len(unknown) > len(available):
         raise ValueError(
-            f"单页模型数 {len(unknown)} 超过高对比颜色数 {len(PAGE_MODEL_PALETTE)}，请先分页"
+            f"单页模型数 {len(unknown)} 超过可用高对比颜色数 {len(available)}，请先分页"
         )
     result.update(
         {
-            method: PAGE_MODEL_PALETTE[index]
+            method: available[index]
             for index, method in enumerate(unknown)
         }
     )
@@ -250,16 +253,6 @@ def parse_args():
     parser.add_argument("--profile-roi-index", type=int, help="Cyst ROI编号，从1开始")
     parser.add_argument("--profile-target-index", type=int, help="Point target编号，从1开始")
     return parser.parse_args()
-
-
-def resolve(path):
-    """Execute resolve."""
-    if os.path.isabs(path):
-        return path
-    project_root = os.path.abspath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir),
-    )
-    return os.path.abspath(os.path.join(project_root, path))
 
 
 def read_rows(path):
@@ -803,7 +796,23 @@ def save_roi_plot(
     save_figure(fig, path, profile=DIAGNOSTIC)
 
 
-def save_lateral_profile_plot(
+def save_lateral_profile_plot(out_dir, *args, **kwargs):
+    output = Path(out_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".profile-stage-", dir=output) as temporary:
+        stage = Path(temporary)
+        _render_lateral_profile_plots(stage, *args, **kwargs)
+        generated = [Path(path.name) for path in stage.glob("*.png")]
+        managed = [
+            Path(path.name)
+            for stem in ("cyst_profile", "point_profile")
+            for pattern in (f"{stem}.png", f"{stem}_page*.png")
+            for path in output.glob(pattern)
+        ]
+        replace_file_set(stage, output, generated, managed)
+
+
+def _render_lateral_profile_plots(
     out_dir,
     comparison,
     x_mm,
@@ -839,10 +848,6 @@ def save_lateral_profile_plot(
         center_x_mm,
         center_z_mm,
     )
-    for stem in ("cyst_profile", "point_profile"):
-        base_path = Path(out_dir) / f"{stem}.png"
-        base_path.unlink(missing_ok=True)
-        remove_paged_plot_files(base_path)
     for page_idx, page_methods in enumerate(method_pages, start=1):
         profile_styles = build_profile_styles(methods, page_methods)
         page_suffix = "" if page_idx == 1 else f"_page{page_idx}"

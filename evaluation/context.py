@@ -8,7 +8,13 @@ import h5py
 import numpy as np
 
 from shared_core.h5_schema import require_h5_schema
-from evaluation.metrics import EPSILON
+from shared_core.paths import resolve_picmus_path
+from evaluation.metrics import (
+    EPSILON,
+    PICMUS_DISTORTION_HALF_WIDTH_MM,
+    PICMUS_DISTORTION_TARGETS,
+    build_square_label_map,
+)
 
 PROJECT_ROOT = os.fspath(Path(__file__).resolve().parents[1])
 PICMUS_ROOT = os.path.join(PROJECT_ROOT, "data", "PICMUS")
@@ -35,20 +41,32 @@ def resolve(path):
     return os.path.abspath(os.path.join(PROJECT_ROOT, path))
 
 
-def h5_embedded_config(hf):
-    """Execute h5 embedded config."""
-    from shared_core.data import embedded_config
+def display_target_paths(domain, entry, *, strict=False):
+    image = entry.get("db") or entry.get("envelope")
+    if image:
+        return (image,)
+    if domain != "rf":
+        signal = entry.get("signal")
+        if isinstance(signal, dict):
+            components = (signal.get("real"), signal.get("imag"))
+            if all(components):
+                return components
+            if strict and any(components):
+                raise ValueError(f"{domain} 复数 GT 必须同时声明实部和虚部")
+        elif strict and signal is not None:
+            raise ValueError(f"{domain} 复数 GT 的 signal 必须是映射")
+    return ()
 
-    return embedded_config(hf)
 
-
-def read_sample_meta(h5_path, sample_idx):
+def read_sample_meta(h5_path, sample_idx, *, signal_domain=None, infer_signal_domain=False):
     """Read sample meta."""
-    from shared_core.data import source_sample_details
+    from shared_core.data import embedded_config, source_sample_details
+    from shared_core.reconstruction_metadata import require_reconstruction_config
 
     with h5py.File(h5_path, "r") as hf:
         require_h5_schema(hf)
-        config = h5_embedded_config(hf)
+        config = embedded_config(hf)
+        require_reconstruction_config(config)
         generation = config.get("generation", {})
         storage = generation.get("storage", {}) if isinstance(generation, dict) else {}
         stored_inputs = storage.get("inputs", {}) if isinstance(storage, dict) else {}
@@ -71,72 +89,62 @@ def read_sample_meta(h5_path, sample_idx):
             raise IndexError(f"sample index {sample_idx} is outside [0, {n_samples - 1}]")
         ground_truth = generation.get("ground_truth", {})
         targets = generation.get("training_targets", {})
-        domain = ground_truth["signal_domain"]
+        if signal_domain is None and infer_signal_domain and len(input_domains) == 1:
+            signal_domain = input_domain
+        domain = ground_truth["signal_domain"] if signal_domain is None else signal_domain
         algorithm = ground_truth["algorithm"]
-        entry = targets.get("domain_targets", {}).get(domain, {}).get(algorithm, {})
-        target_paths = [path for path in (entry.get("db"), entry.get("envelope")) if path]
-        if domain != "rf":
-            pair = entry.get("signal", {})
-            if not isinstance(pair, dict):
-                raise ValueError(f"domain_targets.{domain}.{algorithm}.signal must be a mapping")
-            target_paths.extend(path for path in pair.values() if path)
-        has_gt = any(path and str(path).lstrip("/") in hf for path in target_paths)
-        for path in target_paths:
-            key = str(path).lstrip("/") if path else None
-            if key in hf and (not hf[key].shape or hf[key].shape[0] != n_samples):
-                raise ValueError(f"{key} 样本数必须与 {sample_axis} 一致")
+        target_domains = targets.get("domain_targets", {})
+        has_gt_by_domain = {}
+        for target_domain in ("iq", "rf", "analytic_rf"):
+            entry = target_domains.get(target_domain, {}).get(algorithm, {})
+            paths = display_target_paths(target_domain, entry)
+            has_gt = bool(paths)
+            for path in paths:
+                key = str(path).lstrip("/")
+                if key not in hf:
+                    has_gt = False
+                elif not hf[key].shape or hf[key].shape[0] != n_samples:
+                    if target_domain == domain:
+                        raise ValueError(f"{key} 样本数必须与 {sample_axis} 一致")
+                    has_gt = False
+            has_gt_by_domain[target_domain] = has_gt
+        has_gt = has_gt_by_domain.get(domain, False)
         dataset_meta = config.get("dataset", {})
         if dataset_meta is None:
             dataset_meta = {}
         if not isinstance(dataset_meta, dict):
             raise ValueError("config_yaml.dataset must be a mapping")
-        source_samples = config.get("source_samples", [])
-        if isinstance(source_samples, list):
-            if not 0 <= sample_idx < len(source_samples):
-                raise IndexError(f"source_samples has no sample index {sample_idx}")
-            sample_config = source_samples[sample_idx]
-            if not isinstance(sample_config, dict):
-                raise ValueError(f"source_samples[{sample_idx}] must be a mapping")
-            return {
-                "has_gt": has_gt,
-                "sample_name": str(sample_config.get("id") or sample_config.get("acquisition_id") or ""),
-                "phantom_mode": str(sample_config.get("phantom_mode") or dataset_meta.get("phantom_mode") or ""),
-                "phantom_source": str(sample_config.get("phantom_source") or dataset_meta.get("phantom_source") or ""),
-                "phantom_path": str(sample_config.get("phantom_path") or ""),
-                "signal_domain": input_domain,
-                "signal_domains": input_domains,
-            }
-        if (
-            isinstance(source_samples, dict)
-            and source_samples.get("encoding") in ("root_labels", "root_labels_with_path_template")
-            and source_samples.get("count") == n_samples
-        ):
-            id_dataset = str(source_samples["acquisition_id_dataset"])
-            if id_dataset not in hf or not 0 <= sample_idx < hf[id_dataset].shape[0]:
-                raise IndexError(f"{id_dataset} has no sample index {sample_idx}")
-            sample_name = hf[id_dataset][sample_idx]
-            if isinstance(sample_name, bytes):
-                sample_name = sample_name.decode("utf-8")
-            sample = source_sample_details(source_samples, n_samples)[sample_idx]
-            return {
-                "has_gt": has_gt,
-                "sample_name": str(sample_name),
-                "phantom_mode": str(sample.get("phantom_mode") or source_samples.get("phantom_mode") or dataset_meta.get("phantom_mode", "")),
-                "phantom_source": str(sample.get("phantom_source") or source_samples.get("phantom_source") or dataset_meta.get("phantom_source", "")),
-                "phantom_path": str(sample.get("phantom_path") or ""),
-                "signal_domain": input_domain,
-                "signal_domains": input_domains,
-            }
-        raise IndexError(f"source_samples has no sample index {sample_idx}")
+        source_samples = config.get("source_samples")
+        if not isinstance(source_samples, dict):
+            raise ValueError("config_yaml.source_samples must use the schema v3 mapping")
+        sample = source_sample_details(source_samples, n_samples)[sample_idx]
+        id_dataset = str(source_samples["acquisition_id_dataset"])
+        if id_dataset not in hf or not 0 <= sample_idx < hf[id_dataset].shape[0]:
+            raise IndexError(f"{id_dataset} has no sample index {sample_idx}")
+        sample_name = hf[id_dataset][sample_idx]
+        if isinstance(sample_name, bytes):
+            sample_name = sample_name.decode("utf-8")
+        return {
+            "has_gt": has_gt,
+            "has_gt_by_domain": has_gt_by_domain,
+            "sample_name": str(sample_name),
+            "phantom_mode": str(sample.get("phantom_mode") or source_samples.get("phantom_mode") or dataset_meta.get("phantom_mode", "")),
+            "phantom_source": str(sample.get("phantom_source") or source_samples.get("phantom_source") or dataset_meta.get("phantom_source", "")),
+            "phantom_path": str(sample.get("phantom_path") or ""),
+            "signal_domain": input_domain,
+            "signal_domains": input_domains,
+        }
 
 
 def picmus_distortion_z_offset_mm(h5_path, source):
     """Return the distortion-mask depth correction for the packed dataset."""
     if source != "simulation":
         return 0.0
+    from shared_core.data import embedded_config
+
     with h5py.File(h5_path, "r") as hf:
         require_h5_schema(hf)
-        config = h5_embedded_config(hf)
+        config = embedded_config(hf)
     evaluation = config.get("evaluation")
     if evaluation is None:
         evaluation = {}
@@ -173,6 +181,7 @@ def load_grids(h5_path):
 
 def read_phantom(phantom_path):
     """Read phantom."""
+    phantom_path = resolve_picmus_path(phantom_path)
     out = {
         "contrast_rois": [],
         "speckle_rois": [],
@@ -235,8 +244,8 @@ def read_phantom(phantom_path):
 
 
 def picmus_reference_path(mode, source):
+    prefix = "expe" if source == "experiments" else "simu"
     if mode == "resolution_distortion":
-        prefix = "expe" if source == "experiments" else "simu"
         rel = os.path.join(
             "database",
             source,
@@ -244,14 +253,13 @@ def picmus_reference_path(mode, source):
             f"resolution_distortion_{prefix}_phantom.hdf5",
         )
     else:
-        prefix = "expe" if source == "experiments" else "simu"
         rel = os.path.join(
             "database",
             source,
             "contrast_speckle",
             f"contrast_speckle_{prefix}_phantom.hdf5",
         )
-    return Path(PICMUS_ROOT) / rel
+    return resolve_picmus_path(Path(PICMUS_ROOT) / rel)
 
 
 def load_picmus_context(
@@ -262,9 +270,13 @@ def load_picmus_context(
     phantom_mode="auto",
     phantom_source="auto",
     fwhm_window_mm=1.8,
+    signal_domain=None,
+    infer_signal_domain=False,
 ):
     h5_path = resolve(h5_path)
-    meta = read_sample_meta(h5_path, sample_idx)
+    meta = read_sample_meta(
+        h5_path, sample_idx, signal_domain=signal_domain, infer_signal_domain=infer_signal_domain
+    )
     values = []
     for name, selected in (
         ("phantom_mode", phantom_mode),
@@ -294,6 +306,7 @@ def load_picmus_context(
         if not phantom_path or phantom_path == "none":
             raise ValueError("PICMUS 评估必须提供模体文件")
         path = Path(resolve(phantom_path))
+    path = resolve_picmus_path(path)
     phantom = read_phantom(path)
     reference = read_phantom(picmus_reference_path(mode, source))
     if phantom != reference:
@@ -314,7 +327,6 @@ def load_picmus_context(
         "x_mm": x_mm,
         "z_mm": z_mm,
         "distortion_z_offset_mm": z_offset,
-        "signal_domain": meta["signal_domain"],
         "signal_domains": meta["signal_domains"],
     }
 
@@ -369,3 +381,32 @@ def validate_picmus_geometry(phantom, mode, source, x_mm, z_mm, window_mm, z_off
             and max(z, shifted_z) + half_z <= z_mm[-1]
         ):
             raise ValueError("H5 坐标网格未完整覆盖 PICMUS 评估区域")
+    if mode == "resolution_distortion":
+        targets = phantom["resolution_targets"]
+        sample_maps = [
+            ("resolution", build_square_label_map(x_mm, z_mm, targets, window_mm), range(1, len(targets) + 1))
+        ]
+        if source == "simulation":
+            sample_maps.extend(
+                (
+                    kind,
+                    build_square_label_map(
+                        x_mm, z_mm, targets, half_width_mm, z_offset_mm=z_offset_mm
+                    ),
+                    PICMUS_DISTORTION_TARGETS,
+                )
+                for kind, half_width_mm in (
+                    ("distortion", window_mm),
+                    ("distortion_inner", PICMUS_DISTORTION_HALF_WIDTH_MM),
+                )
+            )
+        missing = [
+            f"{kind}:{target_idx}"
+            for kind, label_map, target_indices in sample_maps
+            for target_idx in target_indices
+            if not np.any(label_map == target_idx)
+        ]
+        if missing:
+            raise ValueError(
+                "H5 坐标网格缺少 PICMUS 分辨率目标采样点: " + ", ".join(missing)
+            )

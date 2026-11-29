@@ -18,6 +18,8 @@ def select_angle_indices(angles, selection):
     values = np.asarray(angles, dtype=np.float64).reshape(-1)
     if values.size == 0:
         raise ValueError("angles 不能为空")
+    if not np.isfinite(values).all():
+        raise ValueError("angles 必须为有限值")
     if isinstance(selection, str):
         mode = selection.strip().lower()
         if mode == "all":

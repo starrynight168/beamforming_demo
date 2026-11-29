@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import torch
 
 from shared_core.h5_schema import write_h5_schema
 from algorithms import ccmv, cmsaw, das, esbmv, fdmas, gcfmv, mv, template_algorithm
+from algorithms.shared_core import beamforming, common
 from algorithms.shared_core.beamforming import (
     aperture_start_indices,
     generalized_coherence_factor,
@@ -86,17 +88,21 @@ class BeamformerRegressionTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                 merge_common_params({"params": {name: "unsupported"}})
 
-    def test_fixed_geometry_das_uses_full_physical_aperture(self):
-        for window in WINDOW_CHOICES:
-            geometry = self.beamformer(
-                das, self.options(das, aperture_mode="geometry", window=window), x=(-2.0, 2.0),
-            )
-            discrete = self.beamformer(
-                das, self.options(das, aperture_mode="discrete", window=window), x=(-2.0, 2.0),
-            )
-            with self.subTest(window=window):
-                torch.testing.assert_close(geometry.window, discrete.window)
-                self.assertTrue((geometry.window >= 0).all())
+    def test_dynamic_geometry_das_uses_geometric_channel_mask(self):
+        geometry = self.beamformer(
+            das,
+            self.options(das, aperture_mode="geometry", dynamic_aperture=True),
+            z=(2.0,),
+            x=(-3.5,),
+        )
+        discrete = self.beamformer(
+            das,
+            self.options(das, aperture_mode="discrete", dynamic_aperture=True),
+            z=(2.0,),
+            x=(-3.5,),
+        )
+        self.assertEqual(torch.where(geometry.window[0, 0] != 0)[0].tolist(), [0])
+        self.assertEqual(torch.where(discrete.window[0, 0] != 0)[0].tolist(), [0, 1])
 
     def test_coherent_signal_gain_is_preserved_with_each_window(self):
         devices = [torch.device("cpu")]
@@ -104,9 +110,7 @@ class BeamformerRegressionTests(unittest.TestCase):
             devices.append(torch.device("cuda"))
         signal = np.ones((1, 16, 8), dtype=np.float32)
         for device in devices:
-            with contextlib.ExitStack() as stack:
-                for module in self.modules:
-                    stack.enter_context(patch.object(self, "device", device, create=True))
+            with patch.object(self, "device", device, create=True):
                 for module in self.modules:
                     for window in WINDOW_CHOICES:
                         with self.subTest(device=device, module=module.METHOD_NAME, window=window):
@@ -218,9 +222,7 @@ class BeamformerRegressionTests(unittest.TestCase):
         angles = np.array([-0.1, 0.0, 0.1], dtype=np.float32)
         rx = torch.tensor([[[0.2], [0.8]]], dtype=torch.complex64)
         tx = torch.tensor([[[0.3], [0.7]]], dtype=torch.complex64)
-        with patch.object(self, "device", torch.device("cpu"), create=True), patch.object(
-            self, "device", torch.device("cpu"), create=True
-        ):
+        with patch.object(self, "device", torch.device("cpu"), create=True):
             bf = self.beamformer(gcfmv, self.options(gcfmv, mv_axis="joint", gcf_power=0.0), channels=4)
             with patch.object(mv, "normalized_mv_weights", side_effect=(rx, tx)):
                 i, q = bf(signal, np.zeros_like(signal), angles, np.zeros(3), 1.0)
@@ -258,7 +260,7 @@ class BeamformerRegressionTests(unittest.TestCase):
         )
         starts = []
         with patch.object(
-            cmsaw,
+            beamforming,
             "aperture_start_indices",
             side_effect=lambda x, n, k, pitch: starts.append(
                 aperture_start_indices(x, n, k, pitch)
@@ -277,7 +279,6 @@ class BeamformerRegressionTests(unittest.TestCase):
                 1.0,
                 0.4,
                 90.0,
-                1,
             )
         self.assertEqual(starts[0].cpu().tolist(), [1, 1, 1])
         self.assertTrue(torch.isfinite(weights).all())
@@ -388,7 +389,7 @@ class BeamformerRegressionTests(unittest.TestCase):
         for scale in (1e-20, 1.0, 1e20):
             weights = cmsaw.cmsaw_weight_from_delayed_data(
                 data * scale, np.arange(1, 5), np.linspace(-2, 2, 20), 1.0, 1.5,
-                False, "rect", 0.5, 2, 1.0, 0.5, 90.0, 1,
+                False, "rect", 0.5, 2, 1.0, 0.5, 90.0,
             )
             self.assertTrue(torch.isfinite(weights).all())
             self.assertGreater(weights[1, 10].item(), 0.0)
@@ -399,9 +400,68 @@ class BeamformerRegressionTests(unittest.TestCase):
         data[0, 0, 1] = torch.tensor([1, 1j, -1, -1j] * 2)
         weight = cmsaw.cmsaw_weight_from_delayed_data(
             data, [1.0], [-1.0, 1.0], 1.0, 1.5,
-            False, "rect", 0.5, 4, 1.0, 1.0, 100.0, 1,
+            False, "rect", 0.5, 4, 1.0, 1.0, 100.0,
         )
         self.assertGreater(weight[0, 0].item(), 1.5 * weight[0, 1].item())
+
+    def test_cmsaw_reuses_geometry_and_apertures_across_angles(self):
+        z = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        x = np.array([-1.0, 0.0, 1.0], dtype=np.float32)
+        angles = np.array([-0.12, 0.16], dtype=np.float32)
+        starts = np.array([0.0, 0.5], dtype=np.float32)
+        rng = np.random.default_rng(42)
+        i_data, q_data = rng.standard_normal((2, 2, 20, 8), dtype=np.float32)
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                options = self.options(cmsaw, dynamic_aperture=dynamic, window="hann")
+                engine = cmsaw.CMSAWBeamformerIQ(
+                    z, x, 8, 1.0, 1.0, 0.31, 1.0, starts, angles,
+                    temporal_win=1, options=options, device="cpu",
+                )
+                sample = dict(I=i_data, Q=q_data, t0=starts, z=z, x=x, angles=angles,
+                              fs=1.0, c=1.0, fc=0.31, pitch=1.0, signal_domain="iq")
+                delayed = cmsaw.delayed_iq(sample, np.arange(len(angles)), "linear", "cpu")
+                expected_weight, expected_lengths = cmsaw.cmsaw_weight_from_delayed_data(
+                    delayed, z, x, 1.0, options.f_number, dynamic, "hann", 0.5, 2,
+                    1.0, 1.0, 100.0, return_lengths=True,
+                )
+
+                with (patch.object(cmsaw, "_delay_geometry", wraps=cmsaw._delay_geometry) as geometry,
+                      patch.object(cmsaw, "_aperture_rows", wraps=cmsaw._aperture_rows) as aperture):
+                    engine(i_data, q_data, angles, starts, 1.0)
+                geometry.assert_called_once()
+                aperture.assert_called_once()
+                torch.testing.assert_close(engine.last_weight, expected_weight)
+                torch.testing.assert_close(engine.last_lengths, expected_lengths)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for deferred solve checks")
+    def test_cuda_mv_checks_solve_failures_once_per_image(self):
+        options = self.options(mv)
+        engine = self.beamformer(mv, options, z=(1.0, 2.0, 3.0), device="cuda")
+        i_data = np.ones((2, 20, 8), dtype=np.float32)
+        q_data = np.zeros_like(i_data)
+        angles = np.array([-0.1, 0.1], dtype=np.float32)
+        t_starts = np.zeros(2, dtype=np.float32)
+        solve_ex = torch.linalg.solve_ex
+        solve_calls = []
+
+        def solve_first_row_fails(*args, **kwargs):
+            solution, info = solve_ex(*args, **kwargs)
+            if not solve_calls:
+                info.fill_(1)
+            solve_calls.append(kwargs["check_errors"])
+            return solution, info
+
+        with patch.object(torch.linalg, "solve_ex", side_effect=solve_first_row_fails):
+            with self.assertRaises(torch.linalg.LinAlgError):
+                engine(i_data, q_data, angles, t_starts, 1.0)
+        self.assertEqual(solve_calls, [False] * 6)
+
+        gpu_i, gpu_q = engine(i_data, q_data, angles, t_starts, 1.0)
+        cpu_engine = self.beamformer(mv, options, z=(1.0, 2.0, 3.0), device="cpu")
+        cpu_i, cpu_q = cpu_engine(i_data, q_data, angles, t_starts, 1.0)
+        np.testing.assert_allclose(gpu_i, cpu_i, atol=1e-6)
+        np.testing.assert_allclose(gpu_q, cpu_q, atol=1e-6)
 
     def test_fdmas_pair_formula_preserves_amplitude_and_doubles_phase(self):
         phase = 0.7
@@ -517,6 +577,40 @@ class BeamformerRegressionTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             template_algorithm.beamform(None, argparse.Namespace())
 
+    def test_rf_mv_cli_uses_overridden_sound_speed_for_depth_grid_and_metadata(self):
+        z = np.arange(1.0, 6.0, dtype=np.float32)
+        x = np.arange(-1.0, 2.0, dtype=np.float32)
+        angles = np.zeros(1, dtype=np.float32)
+        i_data = np.random.default_rng(42).standard_normal((1, 32, 8), dtype=np.float32)
+        q_data = np.zeros_like(i_data)
+        sample = common.PackedSample(1.0, 0.1, 1.0, 1.0, 8, angles, angles, z, x,
+                                     i_data, q_data, None, False, "rf")
+        input_data = common.BeamformingInput(sample, np.arange(1), angles, i_data, q_data,
+                                              angles, (-1000.0, 1000.0, 5000.0, 1000.0))
+        speed = 1.25
+        expected = common.beamforming_depth_grid(z, speed, sample.fs, "rf")
+        self.assertEqual(len(expected), 2 * len(z) - 1)
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            h5_path = root / "input.h5"
+            h5_path.touch()
+            argv = ["--h5_path", str(h5_path), "--output_dir", directory, "--signal_domain", "rf",
+                    "--c", str(speed), "--temporal_win", "1", "--no_tgc"]
+            for module in (mv, ccmv, esbmv, gcfmv, cmsaw):
+                implementation = mv if module is ccmv else module
+                with (self.subTest(module=module.METHOD_NAME),
+                      patch.object(implementation, "prepare_beamforming_input", return_value=input_data),
+                      patch.object(implementation, "resolve_device", return_value=torch.device("cpu")),
+                      patch.object(implementation, "build_beamformer", wraps=common.build_beamformer) as build,
+                      patch.object(common, "save_figure")):
+                    module.main(argv)
+                    np.testing.assert_array_equal(build.call_args.args[1], expected)
+                    self.assertEqual(build.call_args.args[5], speed)
+                    params = json.loads((root / module.METHOD_NAME / "params.json").read_text(encoding="utf-8"))
+                    self.assertEqual(params["c"], speed)
+                    self.assertEqual(params["beamforming_depth_rows"], len(expected))
+
     def test_each_physical_algorithm_reconstructs_and_saves_a_small_h5_scene(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -589,6 +683,135 @@ class BeamformerRegressionTests(unittest.TestCase):
                 params = json.loads((root / "gcfmv" / "params.json").read_text(encoding="utf-8"))
                 self.assertEqual(params["mv_axis"], axis)
                 self.assertEqual(params["beamforming_mode"], mode)
+
+    def test_build_beamformer_prefers_explicit_geometry_over_options(self):
+        options = cmsaw.build_parser().parse_args(["--c", "1540", "--temporal_win", "1", "--no_tgc"])
+        bf = common.build_beamformer(
+            cmsaw.CMSAWBeamformerIQ,
+            np.array([0.01, 0.02], dtype=np.float32),
+            np.array([0.0], dtype=np.float32),
+            4,
+            0.0003,
+            1480.0,
+            5e6,
+            20e6,
+            np.zeros(1, dtype=np.float32),
+            np.zeros(1, dtype=np.float32),
+            options,
+            device="cpu",
+        )
+        self.assertEqual(bf.c, 1480.0)
+        self.assertAlmostEqual(bf.mv_bf.fs / bf.mv_bf.sc, 1480.0, places=3)
+
+    def test_single_row_identity_depth_grid_succeeds_in_envelope_to_db(self):
+        real = np.ones((1, 4), dtype=np.float32)
+        imag = np.zeros_like(real)
+        z = np.array([0.01], dtype=np.float32)
+        db = envelope_to_db(real, imag, z, 5e6, False, 0.5)
+        self.assertEqual(db.shape, (1, 4))
+        self.assertTrue(np.isfinite(db).all())
+
+    def test_identity_depth_grid_rejects_nonincreasing_source(self):
+        for grid in ([0.02, 0.01], [0.01, 0.01]):
+            with self.subTest(grid=grid), self.assertRaisesRegex(ValueError, "strictly increasing"):
+                common.resample_depth(np.ones((2, 1)), grid, grid)
+
+    def test_rf_imaging_grid_meets_sampling_rate_and_keeps_native_rows(self):
+        native = np.arange(6, dtype=np.float32) * .00025
+        c, fs = 1540., 20e6
+        dense = common.rf_imaging_depth_grid(native, c, fs)
+        subdivisions = (dense.size - 1) // (native.size - 1)
+        self.assertEqual(subdivisions, 7)
+        np.testing.assert_array_equal(dense[::subdivisions], native)
+        self.assertGreaterEqual(c / (2 * np.diff(dense).max()), fs)
+
+    def test_joint_mv_falls_back_when_taper_zeros_all_valid_samples(self):
+        values = torch.tensor([[[2., 100., 4.]], [[9., 8., 7.]]], dtype=torch.complex64)
+        valid = torch.tensor([[[True, False, True]], [[False, False, False]]])
+        result = mv.RowDynamicMVBeamformerIQ.combine_subarrays(
+            None, values, valid=valid, rx_weights=torch.tensor([0., 1., 0.])
+        )
+        torch.testing.assert_close(result, torch.tensor([3., 0.], dtype=torch.complex64))
+
+    def test_cmsaw_handles_single_channel_aperture_and_out_of_range_pixels(self):
+        z = np.array([0.0002, 0.01], dtype=np.float32)
+        x = np.linspace(-0.0005, 0.0005, 4, dtype=np.float32)
+        rng = np.random.default_rng(13)
+        data = torch.from_numpy(
+            (rng.normal(size=(1, 2, 4, 8)) + 1j * rng.normal(size=(1, 2, 4, 8))).astype(np.complex64)
+        )
+        for delta_max in (0.5, 1.0):
+            weights = cmsaw.cmsaw_weight_from_delayed_data(
+                data, z, x, 0.0003, 1.5, True, "rect", 0.5, 2, delta_max, 1.0, 100.0
+            )
+            np.testing.assert_allclose(weights[0].numpy(), np.ones(4, dtype=np.float32), rtol=1e-6)
+
+        uniform = torch.full((1, 2, 4, 8), 2.0 + 0.0j, dtype=torch.complex64)
+        noisy = uniform + torch.tensor(rng.normal(scale=0.1, size=(1, 2, 4, 8)), dtype=torch.float32)
+        _, base_lengths = cmsaw.cmsaw_weight_from_delayed_data(
+            noisy, z, x, 0.0003, 0.5, True, "rect", 0.5, 2, 1.0, 1.0, 100.0, return_lengths=True
+        )
+        masked = noisy.clone()
+        masked[0, 0, 0, :] = 0.0
+        valid_mask = torch.ones_like(masked, dtype=torch.bool)
+        valid_mask[0, 0, 0, :] = False
+        weights_masked, lengths_masked = cmsaw.cmsaw_weight_from_delayed_data(
+            masked, z, x, 0.0003, 0.5, True, "rect", 0.5, 2, 1.0, 1.0, 100.0,
+            return_lengths=True, valid_mask=valid_mask,
+        )
+        self.assertEqual(float(weights_masked[0, 0]), 0.0)
+        torch.testing.assert_close(lengths_masked[0, 1:], base_lengths[0, 1:])
+
+        equal_amp = torch.full((1, 1, 2, 4), 1.0 + 0.0j, dtype=torch.complex64)
+        equal_weights = cmsaw.cmsaw_weight_from_delayed_data(
+            equal_amp, np.array([0.01]), np.array([-0.0001, 0.0001]),
+            0.0003, 0.5, False, "rect", 0.5, 2, 0.5, 1.0, 100.0,
+        )
+        self.assertTrue(torch.all(equal_weights > 0))
+
+    def test_cmsaw_single_channel_row_does_not_change_deeper_weights(self):
+        deep = torch.tensor(
+            [[
+                [.1, .2, .3, .4, .5, .6, .7, .8],
+                [.97, 1., .97, 1., .97, 1., .97, 1.],
+                [.1, .3, .4, .6, .8, .9, .9, .9],
+            ]],
+            dtype=torch.complex64,
+        )
+        mixed = torch.cat((torch.ones_like(deep), deep))
+        z = np.array([0.0002, 0.01], dtype=np.float32)
+        x = np.linspace(-0.0005, 0.0005, 3, dtype=np.float32)
+        for percentile in (50.0, 100.0):
+            with self.subTest(percentile=percentile):
+                args = (x, 0.0003, 1.5, True, "rect", 0.5, 2, 0.8, 1.0, percentile)
+                expected, expected_lengths = cmsaw.cmsaw_weight_from_delayed_data(
+                    deep, z[1:], *args, return_lengths=True
+                )
+                actual, actual_lengths = cmsaw.cmsaw_weight_from_delayed_data(
+                    mixed, z, *args, return_lengths=True
+                )
+                self.assertEqual(expected_lengths.tolist(), [[[2, 4, 2]]])
+                torch.testing.assert_close(actual_lengths[:, 1:], expected_lengths)
+                torch.testing.assert_close(actual[1:], expected)
+                torch.testing.assert_close(actual[0], torch.ones(3))
+
+    def test_cmsaw_zero_weight_window_endpoints_do_not_affect_adaptation(self):
+        data = torch.tensor(
+            [[[[1, 0, 0, 0, 0, 0, 0, 1], [1, 1, 1, 1, 1, 1, 1, 1], [.1, .2, .3, .4, .5, .6, .7, .8]]]],
+            dtype=torch.complex64,
+        )
+        mask = torch.ones_like(data, dtype=torch.bool)
+        mask[0, 0, 0, :] = False
+        args = (data, np.array([0.01]), np.linspace(-0.001, 0.001, 3), 0.0003, 0.5, False, "hann", 0.5, 2, 0.8, 1.0, 100.0)
+        expected, expected_lengths = cmsaw.cmsaw_weight_from_delayed_data(
+            *args, return_lengths=True, valid_mask=mask,
+        )
+        mask[0, 0, 0, [0, -1]] = True
+        weights, lengths = cmsaw.cmsaw_weight_from_delayed_data(
+            *args, return_lengths=True, valid_mask=mask,
+        )
+        torch.testing.assert_close(weights, expected)
+        torch.testing.assert_close(lengths, expected_lengths)
 
 
 if __name__ == "__main__":

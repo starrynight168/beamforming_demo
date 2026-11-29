@@ -12,13 +12,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from algorithms import mv
+from algorithms.shared_core.common import beamformed_image_db
 from evaluation.evaluate import target_resolution
 from shared_core.plot_style import DIAGNOSTIC, apply_style, save_figure, style_axes
 from tools.shared.scenes import resolve_project_path as resolve_path
 from tools.shared.run_output import (
     ToolOutput,
     write_csv as write_output_csv,
-    write_json,
 )
 import matplotlib.pyplot as plt
 
@@ -127,6 +127,10 @@ def main(argv=None):
         signal_domain="iq",
         mv_axis="rx",
         tx_subarray_ratio=None,
+        mv_dl=dls[0],
+        fbss=True,
+        subarray_ratio=args.subarray_ratio,
+        temporal_win=args.temporal_win,
     )
 
     with args.meta.open(encoding="utf-8") as stream:
@@ -154,7 +158,7 @@ def main(argv=None):
                 f"target {target_idx} window must contain at least two lateral and depth samples"
             )
         target_windows.append((x_ids, z_ids))
-    target_rows = []
+    rows_by_loading = {dl: [] for dl in dls}
 
     output = ToolOutput("evaluate_mv_dl_sweep", args.output_dir)
     output_dir = output.root
@@ -164,13 +168,20 @@ def main(argv=None):
             "tool": "evaluate_mv_dl_sweep",
             "data": str(args.data),
             "meta": str(args.meta),
-            "sample_idx": args.sample_index,
-            "grid_factor": args.grid_factor,
+            "sample_index_h5": args.sample_index,
+            "selected_angles_rad": sample.selected_angles.tolist(),
+            "grid_factor_x": args.grid_factor,
             "window_mm": args.window_mm,
             "subarray_ratio": args.subarray_ratio,
             "fbss": True,
             "temporal_win": args.temporal_win,
             "dls": dls,
+            "f_number": 1.5,
+            "dynamic_aperture": True,
+            "window": "rect",
+            "interp": "cubic",
+            "tgc": True,
+            "tgc_alpha": 0.5,
             "device": str(device),
         },
     )
@@ -180,30 +191,28 @@ def main(argv=None):
         f"网格 {args.grid_factor}×；DL {dls}；设备 {device}。",
     )
     apply_style(DIAGNOSTIC)
-    for dl in dls:
-        options.mv_dl = dl
-        options.fbss = True
-        options.subarray_ratio = args.subarray_ratio
-        options.temporal_win = args.temporal_win
-        for target_idx, (target, (x_ids, z_ids)) in enumerate(
-            zip(targets, target_windows), start=1
-        ):
-            local_x = x_grid[x_ids]
-            local_z = sample.sample.z_grid[z_ids]
-            beamformer = mv.build_beamformer(
-                mv.RowDynamicMVBeamformerIQ,
-                local_z,
-                local_x,
-                sample.sample.n_elem,
-                sample.sample.pitch,
-                sample.sample.c,
-                sample.sample.fc,
-                sample.sample.fs,
-                sample.t0,
-                sample.selected_angles,
-                options,
-                device,
-            )
+    for target_idx, (target, (x_ids, z_ids)) in enumerate(zip(targets, target_windows), start=1):
+        local_x = x_grid[x_ids]
+        local_z = sample.sample.z_grid[z_ids]
+        local_x_mm = x_mm_all[x_ids]
+        local_z_mm = z_mm_all[z_ids]
+        dx_mm = float(np.diff(local_x_mm).mean())
+        beamformer = mv.build_beamformer(
+            mv.RowDynamicMVBeamformerIQ,
+            local_z,
+            local_x,
+            sample.sample.n_elem,
+            sample.sample.pitch,
+            sample.sample.c,
+            sample.sample.fc,
+            sample.sample.fs,
+            sample.t0,
+            sample.selected_angles,
+            options,
+            device,
+        )
+        for dl in dls:
+            beamformer.dl_factor = dl
             out_i, out_q, elapsed = mv.run_beamformer(
                 beamformer,
                 sample.i_data,
@@ -213,7 +222,7 @@ def main(argv=None):
                 sample.sample.fs,
                 device,
             )
-            image_db = mv.beamformed_image_db(
+            image_db = beamformed_image_db(
                 out_i,
                 out_q,
                 local_z,
@@ -225,8 +234,8 @@ def main(argv=None):
             )
             metric = target_resolution(
                 image_db,
-                x_mm_all[x_ids],
-                z_mm_all[z_ids],
+                local_x_mm,
+                local_z_mm,
                 target,
                 args.window_mm,
                 target_idx=1,
@@ -235,7 +244,7 @@ def main(argv=None):
                 raise ValueError(
                     f"target {target_idx} has no measurable ROI on the selected grid"
                 )
-            target_rows.append(
+            rows_by_loading[dl].append(
                 {
                     "sample_idx": args.sample_index,
                     "h5_path": str(args.data),
@@ -245,7 +254,7 @@ def main(argv=None):
                     "target_z_mm": target["z_mm"],
                     "grid_factor_x": args.grid_factor,
                     "angle_count": len(sample.selected_angles),
-                    "dx_mm": float(np.diff(x_mm_all[x_ids]).mean()),
+                    "dx_mm": dx_mm,
                     "target_response_detected": metric["target_response_detected"],
                     "FWHM_lateral_mm": metric["FWHM_lateral_mm"],
                     "PSLR_lateral_db": metric["pslr_lateral_db"],
@@ -254,9 +263,14 @@ def main(argv=None):
                     "beamform_seconds": elapsed,
                 }
             )
+        del beamformer
+        target_rows = [row for group in rows_by_loading.values() for row in group]
         write_csv(output_dir / "metrics" / "mv_dl_target_metrics.csv", target_rows)
         summaries = summarize(target_rows)
         write_csv(output_dir / "metrics" / "mv_dl_summary.csv", summaries)
+        output.log("progress", f"点靶 {target_idx}/{len(targets)} 已完成所有对角加载值。")
+
+    for dl in dls:
         current = next(row for row in summaries if row["mv_dl"] == dl)
         output.log(
             "progress",
@@ -267,7 +281,6 @@ def main(argv=None):
             f"ISLR {current['ISLR_lateral_mean_db']:.3f} dB。",
         )
 
-    summaries = summarize(target_rows)
     x = np.arange(len(summaries))
     labels = [f"{row['mv_dl']:g}" for row in summaries]
     fig, axes = plt.subplots(1, 3, figsize=(13, 4))
@@ -298,29 +311,6 @@ def main(argv=None):
         fig,
         output_dir / "figures" / "mv_dl_sweep.png",
         profile=DIAGNOSTIC,
-    )
-    write_json(
-        output_dir / "run_config.json",
-        {
-            "tool": "evaluate_mv_dl_sweep",
-            "data": str(args.data),
-            "meta": str(args.meta),
-            "sample_index_h5": args.sample_index,
-            "selected_angles_rad": sample.selected_angles.tolist(),
-            "grid_factor_x": args.grid_factor,
-            "window_mm": args.window_mm,
-            "subarray_ratio": args.subarray_ratio,
-            "fbss": True,
-            "temporal_win": args.temporal_win,
-            "dls": dls,
-            "f_number": 1.5,
-            "dynamic_aperture": True,
-            "window": "rect",
-            "interp": "cubic",
-            "tgc": True,
-            "tgc_alpha": 0.5,
-            "device": str(device),
-        },
     )
     output.log("done", f"结果已保存到 {output_dir}。")
 

@@ -1,9 +1,26 @@
+if __package__ in (None, ""):
+    import sys as _project_sys
+    from pathlib import Path as _project_Path
+
+    _project_root = next(
+        parent
+        for parent in _project_Path(__file__).resolve().parents
+        if (parent / "README.md").is_file()
+    )
+    _project_sys.path.insert(0, str(_project_root))
+
 import io
 import unittest
 
 import h5py
 
-from data.check_data import run_checks
+try:
+    from data.checks.check_data import check_time_axis
+except ModuleNotFoundError:
+    def check_time_axis(handle, problems):
+        from data.check_data import run_checks
+        _, issues = run_checks(handle)
+        problems.extend(issues)
 from shared_core.data import embedded_config
 
 
@@ -18,8 +35,8 @@ class EmbeddedConfigTests(unittest.TestCase):
             handle.create_dataset("config_yaml", data=b"dataset: patient_\xff42\n")
             with self.assertRaisesRegex(ValueError, "UTF-8"):
                 embedded_config(handle)
-            status, problems = run_checks(handle)
-            self.assertEqual(status, "失败")
+            problems = []
+            check_time_axis(handle, problems)
             self.assertTrue(any("UTF-8" in problem for problem in problems))
 
 

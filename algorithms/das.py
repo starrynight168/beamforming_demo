@@ -19,11 +19,8 @@ from shared_core.geometry import plane_wave_distance, receive_distance
 from shared_core.phase import carrier_phase, phase_factors, rotate_components
 
 from algorithms.shared_core.beamforming import (
-    aperture_start_indices,
-    aperture_half_width,
-    aperture_window_1d,
-    aperture_window_from_dx,
-    dynamic_aperture_channel_count,
+    ReceiveAperture,
+    channel_tensor,
     interpolate_channel_samples,
 )
 from algorithms.shared_core.common import (
@@ -32,7 +29,7 @@ from algorithms.shared_core.common import (
     add_common_arguments,
     add_io_arguments,
     beamforming_depth_grid,
-    beamformed_image_db,
+    beamformed_image,
     prepare_beamforming_input,
     print_physical_summary,
     resolve_project_path,
@@ -58,7 +55,7 @@ def build_parser(params=None):
         "--aperture_mode",
         choices=["discrete", "geometry"],
         default="discrete",
-        help="DAS 接收孔径:discrete=与 MV 相同的离散 aperture_size;geometry=连续几何截断",
+        help="DAS 接收孔径:discrete=离散 aperture_size;geometry=连续几何截断（仅动态孔径启用时生效；关闭动态孔径时使用全孔径）",
     )
     return parser
 
@@ -96,40 +93,12 @@ class DASBeamformerIQ:
             * self.sc
         )
 
-        if self.options.aperture_mode == "geometry":
-            if self.options.dynamic_aperture:
-                dx = x_mesh[..., None] - self.ep
-                half_a = aperture_half_width(
-                    z_mesh[..., None], self.options.f_number, n_elem, pitch, True,
-                )
-                win = aperture_window_from_dx(dx, half_a, self.options.window)
-            else:
-                win = aperture_window_1d(n_elem, self.options.window, self.device).expand(
-                    self.height, self.width, -1,
-                )
-        else:
-            win = torch.zeros(
-                (self.height, self.width, self.N),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            for iz, depth in enumerate(self.z_grid):
-                k = dynamic_aperture_channel_count(
-                    float(depth.item()),
-                    self.options.f_number,
-                    pitch,
-                    n_elem,
-                    self.options.dynamic_aperture,
-                )
-                starts = aperture_start_indices(self.x_grid, n_elem, k, pitch)
-                channels = starts[:, None] + torch.arange(k, device=self.device)[None, :]
-                row_window = aperture_window_1d(k, self.options.window, self.device).expand(
-                    self.width,
-                    -1,
-                )
-                win[iz].scatter_(1, channels, row_window)
-        self.window = win / (win.sum(-1, keepdim=True) + 1e-9)
-        self.ch = torch.arange(n_elem, device=self.device).view(1, 1, -1)
+        geometry = (x_mesh, z_mesh, self.ep) if self.options.aperture_mode == "geometry" else None
+        self.aperture = ReceiveAperture(
+            z_grid, self.x_grid, n_elem, pitch, self.options.f_number,
+            self.options.dynamic_aperture, self.options.window, geometry=geometry,
+        )
+        self.window = self.aperture.window
 
     def __call__(self, i_data, q_data, selected_angles, t_starts, fs):
         """Run the callable operation."""
@@ -140,8 +109,8 @@ class DASBeamformerIQ:
         n_s = i_data.shape[1]
         max_sample = float(n_s - 1)
 
-        i_tensor = torch.from_numpy(i_data.astype(np.float32)).to(self.device)
-        q_tensor = torch.from_numpy(q_data.astype(np.float32)).to(self.device)
+        i_tensor = channel_tensor(i_data, self.device)
+        q_tensor = channel_tensor(q_data, self.device)
         cos_a = torch.from_numpy(np.cos(selected_angles).astype(np.float32)).to(self.device)
         sin_a = torch.from_numpy(np.sin(selected_angles).astype(np.float32)).to(self.device)
 
@@ -153,15 +122,14 @@ class DASBeamformerIQ:
         q_output = torch.zeros(
             (self.height, self.width), dtype=torch.float32, device=self.device
         )
-        ch = self.ch
         row_block = self.height if self.options.row_block <= 0 else max(1, self.options.row_block)
+        compensate_phase = self.signal_domain == "iq"
 
         for z0 in range(0, self.height, row_block):
             z1 = min(z0 + row_block, self.height)
             x_block = self.x_mesh[z0:z1]
             z_block = self.z_mesh[z0:z1]
-            drs_b = self.drs[z0:z1]
-            weights_b = self.window[z0:z1]
+            drs_b, weights_b, ch = self.aperture.block(self.drs, z0, z1)
             tx_z = z_block * self.sc
             tx_x = x_block * self.sc
 
@@ -172,14 +140,13 @@ class DASBeamformerIQ:
                 (z1 - z0, self.width), dtype=torch.float32, device=self.device
             )
 
-            phi_rx = carrier_phase(self.fc, drs_b / fs) if self.signal_domain == "iq" else torch.zeros_like(drs_b)
-            cos_rx, sin_rx = phase_factors(phi_rx)
+            if compensate_phase:
+                cos_rx, sin_rx = phase_factors(carrier_phase(self.fc, drs_b / fs))
 
             for i in range(n_a):
                 tx_samples = plane_wave_distance(tx_x, tx_z, cos_a[i], sin_a[i])
                 sample = tx_samples.unsqueeze(-1) + drs_b - t_starts_t[i]
                 valid = (sample >= 0) & (sample <= max_sample)
-                sample.clamp_(0.0, max_sample)
                 i_angle = i_tensor[i]
                 q_angle = q_tensor[i]
 
@@ -193,15 +160,16 @@ class DASBeamformerIQ:
 
                 valid_w = valid.float() * weights_b
                 valid_w = valid_w / (valid_w.sum(dim=-1, keepdim=True) + 1e-9)
-                i_rx, q_rx = rotate_components(i_center, q_center, cos_rx, sin_rx)
-                i_sum = (i_rx * valid_w).sum(dim=-1)
-                q_sum = (q_rx * valid_w).sum(dim=-1)
+                if compensate_phase:
+                    i_center, q_center = rotate_components(i_center, q_center, cos_rx, sin_rx)
+                i_sum = (i_center * valid_w).sum(dim=-1)
+                q_sum = (q_center * valid_w).sum(dim=-1)
 
-                phi_tx = carrier_phase(self.fc, tx_samples / fs) if self.signal_domain == "iq" else torch.zeros_like(tx_samples)
-                cos_tx, sin_tx = phase_factors(phi_tx)
-                i_rot, q_rot = rotate_components(i_sum, q_sum, cos_tx, sin_tx)
-                i_block.add_(i_rot)
-                q_block.add_(q_rot)
+                if compensate_phase:
+                    cos_tx, sin_tx = phase_factors(carrier_phase(self.fc, tx_samples / fs))
+                    i_sum, q_sum = rotate_components(i_sum, q_sum, cos_tx, sin_tx)
+                i_block.add_(i_sum)
+                q_block.add_(q_sum)
 
             i_output[z0:z1] = i_block / n_a
             q_output[z0:z1] = q_block / n_a
@@ -291,7 +259,9 @@ def main(argv=None):
         fs,
         device,
     )
-    das_db = beamformed_image_db(i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain)
+    envelope, das_db = beamformed_image(
+        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
+    )
     das_db = validate_db_output(das_db, (height, width), METHOD_NAME)
 
     # ========== 生成图标题(所有参数简写) ==========
@@ -322,6 +292,7 @@ def main(argv=None):
         METHOD_NAME,
         title,
         dt,
+        linear_envelope=envelope,
     )
 
     print(f"  GPU Time: {dt:.2f}s | Saved -> {METHOD_NAME}")

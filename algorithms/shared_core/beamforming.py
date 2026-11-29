@@ -1,5 +1,8 @@
 """Shared beamforming geometry and numerical kernels."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import numpy as np
 import torch
 
@@ -94,6 +97,73 @@ def optional_aperture_window_1d(k, window_type, device, dtype=torch.float32):
     return aperture_window_1d(k, window_type, device, dtype=dtype)
 
 
+def channel_tensor(data, device):
+    values = np.asarray(data, dtype=np.float32)
+    if min(values.strides) < 0 or not values.flags.writeable:
+        values = values.copy()
+    return torch.from_numpy(values).to(device)
+
+
+def discrete_receive_rows(z_grid, x, n_channels, pitch, f_number, dynamic):
+    cached = {}
+    offsets = torch.arange(n_channels, device=x.device)
+    for depth in z_grid:
+        count = dynamic_aperture_channel_count(depth, f_number, pitch, n_channels, dynamic)
+        if count not in cached:
+            starts = aperture_start_indices(x, n_channels, count, pitch)
+            cached[count] = (count, starts, starts[:, None] + offsets[:count])
+        yield cached[count]
+
+
+def select_receive_channels(values, indices):
+    return values if indices is None else values.gather(-1, indices)
+
+
+class ReceiveAperture:
+    def __init__(self, z_grid, x, n_channels, pitch, f_number, dynamic, window, *, geometry=None):
+        self.n_channels = n_channels
+        self.channels = torch.arange(n_channels, device=x.device).view(1, 1, -1)
+        self.starts = None
+        self.counts = None
+        if not dynamic:
+            weights = aperture_window_1d(n_channels, window, x.device)
+            self.window = (weights / (weights.sum() + 1e-9)).expand(len(z_grid), len(x), -1)
+            return
+
+        if geometry is None:
+            weights = torch.zeros((len(z_grid), len(x), n_channels), device=x.device, dtype=torch.float32)
+            depths = np.asarray(z_grid, dtype=np.float32).astype(np.float64)
+            rows = list(discrete_receive_rows(depths, x, n_channels, pitch, f_number, dynamic))
+            self.counts = [count for count, _, _ in rows]
+            self.starts = torch.stack([starts for _, starts, _ in rows])
+            windows = {count: aperture_window_1d(count, window, x.device) for count in set(self.counts)}
+            for row, (count, _, indices) in enumerate(rows):
+                weights[row].scatter_(1, indices, windows[count].expand(len(x), -1))
+        else:
+            x_mesh, z_mesh, elements = geometry
+            half_width = aperture_half_width(z_mesh[..., None], f_number, n_channels, pitch, dynamic)
+            weights = aperture_window_from_dx(x_mesh[..., None] - elements, half_width, window)
+            active = weights != 0
+            self.starts = torch.where(active, self.channels, n_channels).amin(dim=-1)
+            ends = torch.where(active, self.channels, -1).amax(dim=-1)
+            self.counts = (ends - self.starts + 1).amax(dim=-1).clamp_min(1).cpu().tolist()
+        self.window = weights / (weights.sum(-1, keepdim=True) + 1e-9)
+
+    def block(self, distances, start, stop):
+        distances = distances[start:stop]
+        weights = self.window[start:stop]
+        if self.counts is None:
+            return distances, weights, self.channels
+        count = max(self.counts[start:stop])
+        if count == self.n_channels:
+            return distances, weights, self.channels
+        # Shift a padded span at the right edge without dropping any active channels.
+        starts = self.starts[start:stop].clamp_max(self.n_channels - count)
+        indices = starts[..., None] + self.channels[..., :count]
+        return (select_receive_channels(distances, indices),
+                select_receive_channels(weights, indices), indices)
+
+
 def build_row_dynamic_geometry(
     z_grid,
     x_grid,
@@ -122,43 +192,36 @@ def build_row_dynamic_geometry(
     drs = receive_distance(x_mesh[..., None], z_mesh[..., None], lateral_channel) * (fs / c)
     ch = torch.arange(n_channels, device=device).view(1, n_channels, 1)
     row_cache = []
-    for hz in range(height):
-        depth = float(z_tensor[hz].item())
-        aperture_size = dynamic_aperture_channel_count(
-            depth,
-            f_number,
-            pitch,
-            n_channels,
-            dynamic_aperture,
-        )
+    cache_by_size = {}
+    depths = np.asarray(z_grid, dtype=np.float32).astype(np.float64)
+    apertures = discrete_receive_rows(depths, x_tensor, n_channels, pitch, f_number, dynamic_aperture)
+    for aperture_size, _, ch_idx in apertures:
+        if aperture_size in cache_by_size:
+            row_cache.append(cache_by_size[aperture_size])
+            continue
         subarray_size = min(max(int(aperture_size * subarray_ratio), 2), aperture_size)
         subarray_count = aperture_size - subarray_size + 1
-        idx_start = aperture_start_indices(
-            x_tensor, n_channels, aperture_size, pitch
-        )
-        ch_idx = idx_start.unsqueeze(1) + torch.arange(
-            aperture_size, device=device
-        ).unsqueeze(0)
-        row_cache.append(
-            {
-                "aperture_size": aperture_size,
-                "subarray_size": subarray_size,
-                "subarray_count": subarray_count,
-                "ch_idx_t": ch_idx.unsqueeze(-1).expand(-1, -1, temporal_win),
-                "window": optional_aperture_window_1d(subarray_count, window, device),
-                "aperture_window": optional_aperture_window_1d(aperture_size, window, device),
-                "eye": torch.eye(
-                    subarray_size,
-                    dtype=torch.complex64,
-                    device=device,
-                ).unsqueeze(0),
-                "ones": torch.ones(
-                    (width, subarray_size, 1),
-                    dtype=torch.complex64,
-                    device=device,
-                ),
-            },
-        )
+        cached = {
+            "aperture_size": aperture_size,
+            "subarray_size": subarray_size,
+            "subarray_count": subarray_count,
+            "ch_idx": ch_idx if aperture_size < n_channels else None,
+            "ch_idx_t": ch_idx.unsqueeze(-1).expand(-1, -1, temporal_win),
+            "window": optional_aperture_window_1d(subarray_count, window, device),
+            "aperture_window": optional_aperture_window_1d(aperture_size, window, device),
+            "eye": torch.eye(
+                subarray_size,
+                dtype=torch.complex64,
+                device=device,
+            ).unsqueeze(0),
+            "ones": torch.ones(
+                (width, subarray_size, 1),
+                dtype=torch.complex64,
+                device=device,
+            ),
+        }
+        cache_by_size[aperture_size] = cached
+        row_cache.append(cached)
     return {
         "height": height,
         "width": width,
@@ -177,6 +240,22 @@ def build_row_dynamic_geometry(
     }
 
 
+_MV_SOLVE_FAILURES = ContextVar("mv_solve_failures", default=None)
+
+
+@contextmanager
+def defer_mv_solve_checks():
+    failures = {}
+    token = _MV_SOLVE_FAILURES.set(failures)
+    try:
+        yield
+        for failed in failures.values():
+            if failed.item():
+                raise torch.linalg.LinAlgError("MV covariance solve failed for at least one pixel")
+    finally:
+        _MV_SOLVE_FAILURES.reset(token)
+
+
 def normalized_mv_weights(covariance, steering):
     covariance = 0.5 * (covariance + covariance.mH)
     dtype = covariance.real.dtype
@@ -186,7 +265,16 @@ def normalized_mv_weights(covariance, steering):
     eye = torch.eye(size, dtype=covariance.dtype, device=covariance.device)
     # A relative numerical floor also stabilizes zero user-specified loading.
     normalized = normalized + (10 * size * torch.finfo(dtype).eps) * eye
-    solved = torch.linalg.solve(normalized, steering)
+    failures = _MV_SOLVE_FAILURES.get()
+    if normalized.is_cuda and failures is not None:
+        solved, info = torch.linalg.solve_ex(normalized, steering, check_errors=False)
+        failed = info.ne(0).any()
+        if info.device in failures:
+            failures[info.device].logical_or_(failed)
+        else:
+            failures[info.device] = failed
+    else:
+        solved = torch.linalg.solve(normalized, steering)
     denominator = (steering.mH @ solved).real
     nonzero = denominator.abs() > torch.finfo(dtype).tiny
     safe_denominator = torch.where(nonzero, denominator, torch.ones_like(denominator))
@@ -222,7 +310,7 @@ def spatial_temporal_covariance(
     return x_subarrays, covariance
 
 
-def mv_row_output(weights, x_subarrays, x_active, valid_mask, row):
+def mv_row_output(weights, x_subarrays, x_active, valid_mask, row, *, valid_is_active=False):
     """Combine subarrays, falling back to valid-channel DAS for incomplete apertures."""
     center = x_subarrays.shape[-1] // 2
     values = x_subarrays[..., center]
@@ -232,7 +320,9 @@ def mv_row_output(weights, x_subarrays, x_active, valid_mask, row):
         window = row["window"] / row["window"].sum()
         mean = (values * window).sum(dim=2)
     output = (weights.mH @ mean.unsqueeze(-1)).squeeze(-1).squeeze(-1)
-    valid = torch.gather(valid_mask[..., center], 1, row["ch_idx_t"][..., center])
+    valid = valid_mask[..., center]
+    if not valid_is_active:
+        valid = torch.gather(valid, 1, row["ch_idx_t"][..., center])
     fallback_weights = valid.to(x_active.real.dtype)
     if row["aperture_window"] is not None:
         windowed_weights = fallback_weights * row["aperture_window"]
@@ -298,61 +388,85 @@ def interpolation_coefficients(fraction, mode):
     raise ValueError(f"Unsupported interpolation coefficient mode: {mode}")
 
 
-def _interpolate_samples(sample, n_samples, interp, gather):
+_SAMPLE_INTERPOLATION_OFFSETS = {
+    "nearest": (0,),
+    "linear": (0, 1),
+    "catmull_rom": (-1, 0, 1, 2),
+    "cubic": (-1, 0, 1, 2),
+    "quintic": (-2, -1, 0, 1, 2, 3),
+    "farrow": tuple(range(-4, 5)),
+    "sinc": tuple(range(-4, 5)),
+}
+
+
+def _sample_interpolation_coordinates(sample, n_samples, interp):
     sample = sample.clamp(0.0, float(n_samples - 1))
-
     if interp == "nearest":
-        idx = sample.round().long().clamp(0, n_samples - 1)
-        return gather(idx)
+        return sample.round().long().clamp(0, n_samples - 1), None
+    idx0 = sample.long()
+    if interp == "catmull_rom":
+        idx0 = idx0.clamp(0, n_samples - 2)
+    return idx0, sample - idx0.float()
 
+
+def _sample_interpolation_weights(frac, interp):
+    if interp in ("linear", "catmull_rom"):
+        yield from interpolation_coefficients(frac, interp)
+    elif interp == "sinc":
+        for offset in _SAMPLE_INTERPOLATION_OFFSETS[interp]:
+            yield _sinc_weight(frac, offset, radius=4)
+    else:
+        offsets = _SAMPLE_INTERPOLATION_OFFSETS[interp]
+        for offset in offsets:
+            yield _lagrange_weight(frac, offset, offsets)
+
+
+def _apply_sample_interpolation(idx0, n_samples, interp, gather, weights):
+    if interp == "nearest":
+        return gather(idx0)
     if interp == "linear":
-        idx0 = sample.floor().long()
-        frac = sample - idx0.float()
-        idx1 = torch.clamp(idx0 + 1, 0, n_samples - 1)
-        idx0 = torch.clamp(idx0, 0, n_samples - 1)
+        idx1 = (idx0 + 1).clamp_max(n_samples - 1)
         i0, q0 = gather(idx0)
         i1, q1 = gather(idx1)
-        w0, w1 = interpolation_coefficients(frac, "linear")
-        i = i0 * w0 + i1 * w1
-        q = q0 * w0 + q1 * w1
+        w0, w1 = weights
+        i = torch.addcmul(i0 * w0, i1, w1)
+        q = torch.addcmul(q0 * w0, q1, w1)
         return i, q
 
+    offsets = _SAMPLE_INTERPOLATION_OFFSETS[interp]
     if interp == "catmull_rom":
-        idx0 = sample.floor().long().clamp(0, n_samples - 2)
-        frac = sample - idx0.float()
-        weights = interpolation_coefficients(frac, "catmull_rom")
-        pairs = [gather((idx0 + offset).clamp(0, n_samples - 1)) for offset in (-1, 0, 1, 2)]
+        weights = tuple(weights)
+        pairs = [gather((idx0 + offset).clamp(0, n_samples - 1)) for offset in offsets]
         return tuple(sum(pair[part] * weight for pair, weight in zip(pairs, weights)) for part in (0, 1))
 
-    idx0 = sample.floor().long()
-    frac = sample - idx0.float()
-    if interp == "cubic":
-        offsets = [-1, 0, 1, 2]
-    elif interp == "quintic":
-        offsets = [-2, -1, 0, 1, 2, 3]
-    elif interp in {"farrow", "sinc"}:
-        offsets = [-4, -3, -2, -1, 0, 1, 2, 3, 4]
-    else:
-        raise ValueError(f"Unsupported interpolation type: {interp}")
-
-    i_out = torch.zeros_like(sample)
-    q_out = torch.zeros_like(sample)
-    norm = torch.zeros_like(sample)
-    for offset in offsets:
+    weighted_offsets = iter(zip(offsets, weights, strict=True))
+    first_offset, first_weight = next(weighted_offsets)
+    i_part, q_part = gather((idx0 + first_offset).clamp(0, n_samples - 1))
+    zero = torch.zeros_like(first_weight)
+    i_out = torch.addcmul(zero, i_part, first_weight)
+    q_out = torch.addcmul(zero, q_part, first_weight)
+    norm = zero + first_weight if interp == "sinc" else None
+    for offset, weight in weighted_offsets:
         idx = torch.clamp(idx0 + offset, 0, n_samples - 1)
-        if interp == "sinc":
-            weight = _sinc_weight(frac, offset, radius=4)
+        if norm is not None:
             norm = norm + weight
-        else:
-            weight = _lagrange_weight(frac, offset, offsets)
         i_part, q_part = gather(idx)
-        i_out = i_out + i_part * weight
-        q_out = q_out + q_part * weight
+        i_out = torch.addcmul(i_out, i_part, weight)
+        q_out = torch.addcmul(q_out, q_part, weight)
 
-    if interp == "sinc":
+    if norm is not None:
         i_out = i_out / (norm + 1e-9)
         q_out = q_out / (norm + 1e-9)
     return i_out, q_out
+
+
+def _interpolate_samples(sample, n_samples, interp, gather):
+    if interp not in _SAMPLE_INTERPOLATION_OFFSETS:
+        raise ValueError(f"Unsupported interpolation type: {interp}")
+    idx0, frac = _sample_interpolation_coordinates(sample, n_samples, interp)
+    return _apply_sample_interpolation(
+        idx0, n_samples, interp, gather, _sample_interpolation_weights(frac, interp)
+    )
 
 
 def interpolate_channel_samples(i_data, q_data, sample, channel_index, interp):
@@ -375,7 +489,6 @@ def interpolate_multi_angle_channel_samples(
     n_samples = i_data.shape[1]
 
     def gather(idx):
-        idx = torch.clamp(idx, 0, n_samples - 1)
         return i_data[angle_index, idx, channel_index], q_data[
             angle_index,
             idx,

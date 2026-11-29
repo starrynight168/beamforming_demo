@@ -35,6 +35,7 @@ from tools.shared.workflow_common import (
     relative_to_root,
     run_steps,
     sample_can_be_evaluated,
+    supported_signal_domain,
 )
 from shared_core.hashing import sha256_bytes
 from tools.shared.run_output import emit, prepare_output_tree, run_process, write_json
@@ -67,7 +68,6 @@ ALGORITHM_PARAM_HELP = {
     "delta_max": "CMSAW 权重变化上限,范围 [0, 1]",
     "gamma": "CMSAW 权重曲线强度,范围 (0, 1]",
     "clip_percentile": "CMSAW 裁剪百分位,范围 (0, 100]",
-    "depth_smooth_rows": "CMSAW 深度平滑行数,必须为正奇数",
 }
 
 ALGORITHM_PARAM_TYPES = {
@@ -87,7 +87,6 @@ ALGORITHM_PARAM_TYPES = {
     "delta_max": float,
     "gamma": float,
     "clip_percentile": float,
-    "depth_smooth_rows": int,
 }
 
 HELP_TEXT = {
@@ -143,8 +142,6 @@ def validate_algorithm_param(name, value):
         raise ValueError("必须是非负整数。")
     if name == "min_subarray_len" and value < 2:
         raise ValueError("必须是大于等于 2 的整数。")
-    if name == "depth_smooth_rows" and (value < 1 or value % 2 == 0):
-        raise ValueError("必须是正奇数。")
     if name == "temporal_win" and (value < 1 or value % 2 != 1):
         raise ValueError("必须是正奇数。")
     if name in {"mv_dl", "gcf_power"} and value < 0:
@@ -379,7 +376,7 @@ def main():
         )
 
     def step_signal_domain():
-        info = inspect_h5(state["h5_path"])
+        info = inspect_h5(state["h5_path"], sample_idx=state["sample_idx"])
         labels = {
             "iq": "iq: 基带 IQ",
             "rf": "rf: 实数 RF",
@@ -392,8 +389,7 @@ def main():
                 "signal_domain", info["default_domain"]
             ),
         )
-        if default not in info["domains"]:
-            raise ValueError(f"所选 signal_domain={default!r} 未保存在 H5 输入中")
+        default = supported_signal_domain(default, info)
         state["signal_domain"] = ask_choice(
             "请选择算法输入信号域",
             options,
@@ -589,7 +585,9 @@ def main():
         state["has_gt"] = has_gt_default
         state["evaluate"] = evaluation_enabled(
             has_gt_default,
-            sample_can_be_evaluated(state["h5_path"], state["sample_idx"]),
+            sample_can_be_evaluated(
+                state["h5_path"], state["sample_idx"], signal_domain=state["signal_domain"]
+            ),
         )
         if state["in_vivo"]:
             print("活体样本:保留重建与对比图,自动跳过评估指标。")

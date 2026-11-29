@@ -1,3 +1,4 @@
+import copy
 import tempfile
 import unittest
 import sys
@@ -11,7 +12,7 @@ from scipy.signal import firwin, hilbert
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from shared_core.data import load_input, load_target
+from shared_core.data import load_input, load_target, source_sample_details
 from shared_core.signals import ddc_lowpass_coefficients, rf_to_analytic, rf_to_iq
 from shared_core.h5_schema import write_h5_schema
 
@@ -219,6 +220,25 @@ class SignalDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported.*ddc"):
             load_input(self.path, 0, "iq")
 
+    def test_simulator_oversampled_ddc_schema_without_fallback_is_rejected(self):
+        self.config["generation"]["input_iq"]["ddc"] = {
+            "phase_sign_q": -1,
+            "mixing_gain": 1.0,
+            "lowpass": "firwin_64_then_filtfilt",
+            "resampling": "scipy_resample_poly_kaiser_12",
+            "pre_decimation_resampling": "linear_zero_outside",
+            "num_taps": 64,
+            "cutoff_hz": 4e6,
+            "source_sampling_frequency_hz": 80e6,
+        }
+        self.create_file()
+        with self.assertRaisesRegex(ValueError, "Unsupported.*ddc"):
+            load_input(self.path, 0, "iq")
+        del self.config["generation"]["input_iq"]["ddc"]["pre_decimation_resampling"]
+        self.create_file()
+        with self.assertRaisesRegex(ValueError, "Unsupported.*ddc"):
+            load_input(self.path, 0, "iq")
+
     def test_missing_scale_is_computed_from_recorded_normalization(self):
         iq = rf_to_iq(self.rf, 20e6, 5e6, self.starts, firwin(64, 0.4), 2)
         for mode in ("complex_rms", "env_std"):
@@ -258,6 +278,39 @@ class SignalDataTests(unittest.TestCase):
         self.create_file()
         with self.assertRaisesRegex(ValueError, "Unsupported.*ddc"):
             load_input(self.path, 0, "iq")
+
+    def test_ddc_numeric_metadata_rejects_boolean_values(self):
+        initial_config = copy.deepcopy(self.config)
+        for section, key in (
+            ("acquisition", "fc_hz"),
+            ("ddc", "cutoff_hz"),
+            ("ddc", "mixing_gain"),
+            ("ddc", "kaiser_beta"),
+            ("normalization", "epsilon"),
+        ):
+            with self.subTest(section=section, key=key):
+                self.config = copy.deepcopy(initial_config)
+                if section == "acquisition":
+                    target = self.config[section]
+                else:
+                    target = self.config["generation"]["input_iq"][section]
+                target[key] = True
+                self.create_file()
+                with self.assertRaises(ValueError):
+                    load_input(self.path, 0, "iq")
+
+    def test_source_sample_count_rejects_boolean_for_single_sample(self):
+        records = [{"scene_id": "sample"}]
+        with self.assertRaisesRegex(ValueError, "source_samples.count"):
+            source_sample_details(
+                {"count": True, "encoding": "root_labels", "records": records}, 1
+            )
+        self.assertEqual(
+            source_sample_details(
+                {"count": 1, "encoding": "root_labels", "records": records}, 1
+            ),
+            records,
+        )
 
     def test_partial_iq_cache_is_not_silently_replaced_by_rf_conversion(self):
         self.create_file(cached_iq=True)

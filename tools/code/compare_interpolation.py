@@ -15,13 +15,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-CODE_DIR = Path(__file__).resolve().parent
-for path in (ROOT, CODE_DIR):
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import ablate_sound_speed as sound_speed_tool  # noqa: E402
-import run_ablation as workflow  # noqa: E402
+from tools.code import ablate_sound_speed as sound_speed_tool, run_ablation as workflow  # noqa: E402
 from evaluation.plot_metrics import (  # noqa: E402
     METHOD_PALETTE,
     PROFILE_LINESTYLES,
@@ -34,6 +31,9 @@ from shared_core.plot_style import (  # noqa: E402
     save_figure,
     style_axes,
 )
+from tools.shared.interactive import PromptCancelled, path_input  # noqa: E402
+from tools.shared.workflow_common import BackCommandError, ExitCommandError  # noqa: E402
+from tools.shared.interpolation_comparison import run_epfl_cases, write_pairwise_metrics  # noqa: E402
 from tools.shared.run_output import (  # noqa: E402
     emit,
     prepare_output_tree,
@@ -44,6 +44,8 @@ from tools.shared.scenes import (  # noqa: E402
     SCENE_LABELS,
     STANDARD_SCENE_IDS,
     resolve_project_path as resolve,
+    scene_sample_index,
+    validate_scene_ids,
 )
 
 DEFAULT_DOMAINS = ("rf", "analytic_rf", "iq")
@@ -113,13 +115,8 @@ def load_config(path):
 def select_scenes(config, domains=None):
     """Select the four standard PICMUS scenes and validate requested signal domains."""
     raw_scenes = config.get("scenes")
-    if not isinstance(raw_scenes, list):
-        raise ValueError("场景配置必须包含 scenes 列表。")
-    by_id = {
-        str(scene.get("id")): scene
-        for scene in raw_scenes
-        if isinstance(scene, dict)
-    }
+    ids = validate_scene_ids(raw_scenes)
+    by_id = dict(zip(ids, raw_scenes, strict=True))
     missing = [scene_id for scene_id in STANDARD_SCENE_IDS if scene_id not in by_id]
     if missing:
         raise ValueError(f"配置缺少标准四场景: {missing}")
@@ -129,7 +126,7 @@ def select_scenes(config, domains=None):
     for scene_id in STANDARD_SCENE_IDS:
         scene = by_id[scene_id]
         h5_path = resolve(scene["h5_path"])
-        sample_idx = int(scene.get("sample_idx", 0))
+        sample_idx = scene_sample_index(scene)
         h5_key = str(h5_path)
         info = info_by_path.get(h5_key)
         if info is None:
@@ -176,9 +173,8 @@ def write_all_rows(rows, path):
     return write_csv(path, rows, fields)
 
 
-def collect_metrics(scenes, domains, run_root, algorithm):
+def collect_metrics(scenes, domains, run_root):
     """Collect evaluated PICMUS metrics and beamforming runtimes across (domain x scene)."""
-    del algorithm
     records = []
     metric_fields = None
     for domain in domains:
@@ -192,8 +188,9 @@ def collect_metrics(scenes, domains, run_root, algorithm):
             if contrast_path.is_file():
                 with contrast_path.open(encoding="utf-8-sig", newline="") as stream:
                     for roi_row in csv.DictReader(stream):
-                        if str(roi_row.get("roi_idx", "")).strip() == "1" and "CR_dB" in roi_row:
-                            roi2_by_method[roi_row.get("method", "")] = roi_row["CR_dB"]
+                        cr_value = str(roi_row.get("CR_dB", "")).strip()
+                        if str(roi_row.get("roi_idx", "")).strip() == "1" and cr_value:
+                            roi2_by_method[roi_row.get("method", "")] = cr_value
             with metrics_path.open(encoding="utf-8-sig", newline="") as stream:
                 reader = csv.DictReader(stream)
                 metric_fields = list(reader.fieldnames or ())
@@ -220,6 +217,7 @@ def collect_metrics(scenes, domains, run_root, algorithm):
                             "h5_path": str(scene["h5_path"]),
                             "sample_idx": scene["sample_idx"],
                             **row,
+                            "ssim_reference_scope": "within_signal_domain",
                             "ROI2_CR_dB": roi2_by_method.get(method_label, ""),
                             "runtime_sec": runtime_sec,
                         }
@@ -228,7 +226,7 @@ def collect_metrics(scenes, domains, run_root, algorithm):
         return None
     output_path = run_root / "metrics" / "four_scene_metrics.csv"
     fields = ["signal_domain", "scenario", "h5_path", "sample_idx"]
-    for field in (*metric_fields, "ROI2_CR_dB", "runtime_sec"):
+    for field in (*metric_fields, "ssim_reference_scope", "ROI2_CR_dB", "runtime_sec"):
         if field not in fields:
             fields.append(field)
     write_csv(output_path, records, fields)
@@ -402,10 +400,13 @@ def parse_args(argv=None):
     )
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument(
+        "--npz", nargs="+", type=Path,
+        help="一个或多个 EPFL 原始 NPZ，使用全部 87 角度做 DAS。省略时使用 PICMUS 四场景。",
+    )
+    parser.add_argument(
         "--algorithm",
-        default="mv",
         choices=tuple(workflow.ALGORITHMS),
-        help="固定使用的波束合成算法（默认 mv）",
+        help="固定使用的波束合成算法（PICMUS 默认 MV，EPFL NPZ 使用 DAS）",
     )
     parser.add_argument(
         "--domains",
@@ -417,16 +418,16 @@ def parse_args(argv=None):
         default=None,
         help="逗号分隔插值方式，例如 nearest,linear,catmull_rom,cubic,quintic,farrow,sinc",
     )
-    parser.add_argument("--output-dir", "--output_dir", dest="output_dir", default=None)
+    parser.add_argument("--output-dir", default=None)
     parser.add_argument(
-        "--run-dir", "--run_dir", dest="run_dir", default=None,
+        "--run-dir", default=None,
         help="指定已有运行目录以续跑",
     )
     parser.add_argument(
         "--metrics",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="是否计算四个 PICMUS 场景的标准指标",
+        help="计算同尺度包络指标，以及 PICMUS 模式的标准场景指标",
     )
     return parser.parse_args(argv)
 
@@ -435,36 +436,61 @@ def main(argv=None):
     """Run the signal_domain x interpolation matrix workflow."""
     args = parse_args(argv)
     config = load_config(args.config)
+    interactive = sys.stdin.isatty() and argv is None and len(sys.argv) == 1
+    npz_paths = getattr(args, "npz", None)
+    if npz_paths is None and interactive:
+        source = workflow.ask_choice("选择数据源", [
+            ("picmus", "PICMUS 四场景 H5"),
+            ("epfl", "EPFL 原始 NPZ（87 角 DAS）"),
+        ])
+        if source == "epfl":
+            npz_paths = [path_input("拖入 EPFL 原始 NPZ")]
+    algorithm = args.algorithm or ("das" if npz_paths else "mv")
+    if npz_paths and algorithm != "das":
+        raise ValueError("EPFL NPZ 模式使用 DAS，请传入 --algorithm das 或省略该参数。")
 
     default_domains = ",".join(DEFAULT_DOMAINS)
     raw_domains = args.domains
-    if raw_domains is None and sys.stdin.isatty():
+    if raw_domains is None and interactive:
         raw_domains = workflow.ask_text(
             "请输入信号域列表（逗号分隔）", default=default_domains
         )
     domains = parse_domains(raw_domains or default_domains)
 
-    default_interps = ",".join(DEFAULT_INTERPS)
+    default_interps = "linear,sinc" if npz_paths else ",".join(DEFAULT_INTERPS)
     raw_interps = args.interps
-    if raw_interps is None and sys.stdin.isatty():
+    if raw_interps is None and interactive:
         raw_interps = workflow.ask_text(
             "请输入插值方法列表（逗号分隔）", default=default_interps
         )
     interps = parse_interps(raw_interps or default_interps)
 
-    scenes = select_scenes(config, domains=domains)
+    if npz_paths:
+        scenes = []
+        for path in map(resolve, npz_paths):
+            if path.suffix.lower() != ".npz" or not path.is_file():
+                raise ValueError(f"EPFL 输入必须是存在的 NPZ 文件: {path}")
+            scenes.append({"id": path.stem, "npz_path": path})
+        if len({scene["id"].casefold() for scene in scenes}) != len(scenes):
+            raise ValueError("EPFL NPZ 采集 ID 不能重复。")
+    else:
+        scenes = select_scenes(config, domains=domains)
 
     metrics_enabled = args.metrics
     if metrics_enabled is None:
         metrics_enabled = (
-            workflow.ask_yes_no("是否计算四个 PICMUS 场景的标准指标？", default=True)
-            if sys.stdin.isatty()
+            workflow.ask_yes_no(
+                "是否计算同尺度包络对比指标？" if npz_paths
+                else "是否计算 PICMUS 标准指标及同尺度包络对比？",
+                default=True,
+            )
+            if interactive
             else True
         )
 
     default_output = workflow.TOOLS_OUTPUT_ROOT / "compare_interpolation"
     output_root = args.output_dir
-    if output_root is None and sys.stdin.isatty() and not args.run_dir:
+    if output_root is None and interactive and not args.run_dir:
         output_root = workflow.ask_text("请输入结果根目录", default=str(default_output))
     output_root = resolve(output_root or default_output)
     run_root = (
@@ -476,20 +502,28 @@ def main(argv=None):
     protocol_path = run_root / "protocol.json"
     protocol = {
         "parameter_matrix": ["signal_domain", "interp"],
-        "algorithm": args.algorithm,
+        "algorithm": algorithm,
         "signal_domains": domains,
         "interps": interps,
         "metrics_enabled": metrics_enabled,
-        "scenes": [
-            {
-                "id": scene["id"],
-                "role": scene["role"],
-                "h5_path": str(scene["h5_path"]),
-                "sample_idx": scene["sample_idx"],
-            }
-            for scene in scenes
-        ],
     }
+    if npz_paths:
+        protocol.update(
+            angle_count=87,
+            params=config.get("params"),
+            algorithm_params=(config.get("algorithm_params") or {}).get("das"),
+            scenes=[
+                {"id": scene["id"], "npz_path": str(scene["npz_path"]),
+                 "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+                for scene in scenes
+                for stat in (scene["npz_path"].stat(),)
+            ],
+        )
+    else:
+        protocol["scenes"] = [
+            {"id": s["id"], "role": s["role"], "h5_path": str(s["h5_path"]),
+             "sample_idx": s["sample_idx"]} for s in scenes
+        ]
     if args.run_dir:
         if not protocol_path.is_file():
             raise FileNotFoundError("续跑目录中没有 protocol.json。")
@@ -503,15 +537,18 @@ def main(argv=None):
     prepare_output_tree(run_root)
     write_json(run_root / "run_config.json", protocol)
 
-    emit(run_root, "prepare", f"算法：{args.algorithm}；信号域：{domains}；插值：{interps}。")
-    emit(run_root, "info", f"标准四场景：{[s['id'] for s in scenes]}。")
-    emit(run_root, "info", f"四场景指标：{'开启' if metrics_enabled else '关闭'}。")
+    emit(run_root, "prepare", f"算法：{algorithm}；信号域：{domains}；插值：{interps}。")
+    source_label = "EPFL 87 角" if npz_paths else "PICMUS 四场景"
+    emit(run_root, "info", f"{source_label}：{[s['id'] for s in scenes]}。")
+    emit(run_root, "info", f"指标：{'开启' if metrics_enabled else '关闭'}。")
 
     dr = float((config.get("params", {}) or {}).get("dr", 60.0))
-    all_rows = []
-    for domain in domains:
+    all_rows = run_epfl_cases(scenes, domains, interps, run_root, config, bool(args.run_dir)) if npz_paths else []
+    for domain in (() if npz_paths else domains):
         domain_config = deepcopy(config)
         domain_config.setdefault("params", {})["signal_domain"] = domain
+        if metrics_enabled:
+            domain_config.setdefault("algorithm_params", {}).setdefault(algorithm, {})["save_envelope"] = True
         for scene in scenes:
             scene_root = run_root / domain / scene["id"]
             config_dir = scene_root / "configs"
@@ -522,7 +559,7 @@ def main(argv=None):
                     domain_config,
                     scene["h5_path"],
                     scene["sample_idx"],
-                    args.algorithm,
+                    algorithm,
                     "global",
                     "interp",
                     interp,
@@ -539,7 +576,7 @@ def main(argv=None):
                     "progress",
                     f"{domain}/{scene['id']}：interp={interp}（{index}/{len(interps)}）。",
                 )
-                code, _ = workflow.run_one(
+                code, cmd = workflow.run_one(
                     config_path,
                     scene_value_id,
                     scene_root,
@@ -548,12 +585,9 @@ def main(argv=None):
                 result_dir = scene_root / scene_value_id
                 status = "ok" if code == 0 else f"failed({code})"
                 if code == 0:
-                    if not (
-                        (scene_root / "data" / "ground_truth.npy").exists()
-                        or (scene_root / "ground_truth.npy").exists()
-                    ):
+                    if cmd or not (scene_root / "data" / "ground_truth.npy").is_file():
                         workflow.preserve_ground_truth(result_dir, scene_root)
-                    workflow.flatten_ablation_result(result_dir, args.algorithm)
+                    workflow.flatten_ablation_result(result_dir, algorithm)
                 row = {
                     "index": index,
                     "parameter": "interp",
@@ -567,9 +601,9 @@ def main(argv=None):
                     {"signal_domain": domain, "scenario": scene["id"], **row}
                 )
             workflow.write_summary(rows, scene_root / "metrics" / "ablation_summary.csv")
-            workflow.save_ablation_overview(rows, scene_root, args.algorithm, "interp")
+            workflow.save_ablation_overview(rows, scene_root, algorithm, "interp")
             workflow.collect_ablation_individual_images(
-                rows, scene_root, args.algorithm, "interp"
+                rows, scene_root, algorithm, "interp"
             )
             if metrics_enabled:
                 workflow.run_ablation_evaluation(
@@ -577,7 +611,7 @@ def main(argv=None):
                     scene_root,
                     scene["h5_path"],
                     scene["sample_idx"],
-                    args.algorithm,
+                    algorithm,
                     True,
                     dr,
                     domain,
@@ -587,12 +621,15 @@ def main(argv=None):
     write_all_rows(all_rows, all_rows_path)
 
     matrix_images = save_scene_matrix_overviews(
-        scenes, domains, interps, run_root, args.algorithm, dr
+        scenes, domains, interps, run_root, algorithm, dr
     )
     curve_path = None
     metrics_path = None
+    pairwise_path = None
     if metrics_enabled:
-        collected = collect_metrics(scenes, domains, run_root, args.algorithm)
+        pairwise_path = write_pairwise_metrics(all_rows, run_root, algorithm, dr)
+    if metrics_enabled and not npz_paths:
+        collected = collect_metrics(scenes, domains, run_root)
         if collected:
             metrics_path, records = collected
             curve_path = save_interp_sweep_curve(
@@ -603,7 +640,7 @@ def main(argv=None):
         {
             "type": "interpolation_matrix_ablation",
             "dir": str(workflow.relative_to_root(run_root)).replace("\\", "/"),
-            "algorithm": args.algorithm,
+            "algorithm": algorithm,
             "signal_domains": domains,
             "interps": interps,
             "metrics": metrics_enabled,
@@ -611,6 +648,8 @@ def main(argv=None):
         },
     )
     emit(run_root, "done", f"汇总表：{all_rows_path}。")
+    if pairwise_path:
+        emit(run_root, "info", f"同尺度包络指标：{pairwise_path}。")
     if metrics_path:
         emit(run_root, "info", f"四场景统一指标：{metrics_path}。")
     if curve_path:
@@ -620,4 +659,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ExitCommandError, BackCommandError, PromptCancelled):
+        print("已退出。")

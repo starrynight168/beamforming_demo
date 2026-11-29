@@ -14,12 +14,11 @@ import numpy as np
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-CODE_DIR = Path(__file__).resolve().parent
-for path in (ROOT, CODE_DIR):
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import run_ablation as workflow
+from tools.code import run_ablation as workflow
+from tools.shared.workflow_common import BackCommandError, ExitCommandError
 from shared_core.plot_style import DIAGNOSTIC, apply_style, save_figure, style_axes
 from tools.shared.run_output import (
     emit,
@@ -36,7 +35,12 @@ CURVE_METRICS = (
     ("FWHM_lateral_mm", "Lateral FWHM (mm)"),
     ("FWHM_axial_mm", "Axial FWHM (mm)"),
 )
-from tools.shared.scenes import SCENE_LABELS, resolve_project_path as resolve
+from tools.shared.scenes import (
+    SCENE_LABELS,
+    resolve_project_path as resolve,
+    scene_sample_index,
+    validate_scene_ids,
+)
 
 
 def parse_c_values(raw):
@@ -63,11 +67,12 @@ def load_config(path):
 
 
 def select_scenes(config):
+    validate_scene_ids(config.get("scenes"))
     selected = []
     info_by_path = {}
     for scene in config["scenes"]:
         h5_path = resolve(scene["h5_path"])
-        sample_idx = int(scene.get("sample_idx", 0))
+        sample_idx = scene_sample_index(scene)
         info = info_by_path.setdefault(str(h5_path), None)
         if info is None:
             info = workflow.inspect_h5(h5_path)
@@ -246,11 +251,12 @@ def parse_args():
 
 def main():
     args = parse_args()
+    interactive = sys.stdin.isatty() and len(sys.argv) == 1
     config = load_config(args.config)
     scenes = select_scenes(config)
     default_values = ",".join(str(value) for value in DEFAULT_C_VALUES)
     raw_values = args.c_values
-    if raw_values is None and sys.stdin.isatty():
+    if raw_values is None and interactive:
         raw_values = workflow.ask_text("请输入声速取值", default=default_values)
     values = parse_c_values(raw_values or default_values)
     for scene in scenes:
@@ -262,12 +268,12 @@ def main():
     if metrics_enabled is None:
         metrics_enabled = (
             workflow.ask_yes_no("是否计算四个 PICMUS 场景的标准指标？", default=True)
-            if sys.stdin.isatty()
+            if interactive
             else True
         )
     default_output = workflow.TOOLS_OUTPUT_ROOT / "ablate_sound_speed"
     output_root = args.output_dir
-    if output_root is None and sys.stdin.isatty() and not args.run_dir:
+    if output_root is None and interactive and not args.run_dir:
         output_root = workflow.ask_text("请输入结果根目录", default=str(default_output))
     output_root = resolve(output_root or default_output)
     run_root = (
@@ -410,4 +416,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ExitCommandError, BackCommandError):
+        print("已退出。")

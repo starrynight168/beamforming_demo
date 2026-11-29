@@ -35,6 +35,7 @@ from tools.shared.workflow_common import (
     relative_to_root,
     run_steps,
     sample_can_be_evaluated,
+    supported_signal_domain,
 )
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode, save_figure
 from tools.shared.run_output import (
@@ -75,7 +76,6 @@ ALGORITHM_PARAM_DESCRIPTIONS = {
     "delta_max": "CMSAW 权重变化上限。",
     "gamma": "CMSAW 权重曲线强度。",
     "clip_percentile": "CMSAW 裁剪百分位,影响异常值抑制。",
-    "depth_smooth_rows": "CMSAW 深度方向平滑行数。",
 }
 
 PARAM_VALUE_LABELS = {
@@ -217,19 +217,22 @@ def validate_values(param_name, default_value, values):
         return reject_duplicates(normalized)
 
     if param_name == "select_angles":
+        normalized = []
         for value in values:
             if isinstance(value, (bool, float)):
                 raise ValueError(
                     "select_angles 只能填 center/all 或整数角度数,例如 1,3,11;不能填 1.2 或 true。",
                 )
             if isinstance(value, int) and value > 0:
+                normalized.append(str(value))
                 continue
             if isinstance(value, str) and value.lower() in ("center", "all"):
+                normalized.append(value.lower())
                 continue
             raise ValueError(
                 "select_angles 只能填 center/all 或整数角度数,例如 center,all,1,3,11。",
             )
-        return reject_duplicates(values)
+        return reject_duplicates(normalized)
 
     if isinstance(default_value, bool):
         if not all(isinstance(value, bool) for value in values):
@@ -293,10 +296,6 @@ def validate_values(param_name, default_value, values):
             isinstance(value, int) and value >= 2 for value in values
         ):
             raise ValueError("min_subarray_len 必须是大于等于 2 的整数。")
-        if param_name == "depth_smooth_rows" and not all(
-            isinstance(value, int) and value >= 1 and value % 2 == 1 for value in values
-        ):
-            raise ValueError("depth_smooth_rows 必须是正奇数。")
         if param_name == "temporal_win" and not all(
             isinstance(value, int) and value >= 1 and value % 2 == 1 for value in values
         ):
@@ -391,7 +390,6 @@ def choose_values(param_name, default_value):
                         "gcf_low_bins",
                         "gcf_tx_low_bins",
                         "min_subarray_len",
-                        "depth_smooth_rows",
                     }
                     or isinstance(default_value, int)
                     and not isinstance(default_value, bool)
@@ -447,17 +445,26 @@ def save_config(config, out_dir, param_name, value):
 
 
 def can_reuse_flat_result(config_path, scene_dir, algorithm):
-    """Execute can reuse flat result."""
+    """Return whether the existing scene result matches the requested config."""
     output_path = scene_dir / f"{algorithm}.npy"
     params_path = scene_dir / "params.json"
     if not output_path.exists() or not params_path.exists():
         return False
     with open(config_path, encoding="utf-8") as f:
         config = yaml.safe_load(f) or {}
-    with open(params_path, encoding="utf-8") as f:
-        actual = json.load(f)
+    try:
+        with open(params_path, encoding="utf-8") as f:
+            actual = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(actual, dict):
+        return False
     expected = dict(config.get("params", {}) or {})
     expected.update((config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {})
+    if "select_angles" in expected and expected["select_angles"] is not None:
+        expected["select_angles"] = str(expected["select_angles"])
+    if expected.get("save_envelope") and not (scene_dir / f"{algorithm}_envelope.npy").is_file():
+        return False
     scene = (config.get("scenes", []) or [{}])[0]
     expected["h5_path"] = str((ROOT / scene.get("h5_path", "")).resolve())
     expected["h5_sample_idx"] = int(scene.get("sample_idx", 0))
@@ -489,7 +496,7 @@ def find_matching_ablation_run(output_root, expected_configs):
 
 
 def run_one(config_path, scene_id, output_root, keep_existing):
-    """Execute run one."""
+    """Run one scene, reusing a matching result when requested."""
     scene_dir = Path(output_root) / scene_id
     algorithm = (
         yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
@@ -537,7 +544,7 @@ def _backup_flatten_target(path: Path, backup_root: Path) -> None:
 
 
 def flatten_ablation_result(scene_dir, algorithm):
-    """Execute flatten ablation result."""
+    """Move per-algorithm results into the scene directory and back up conflicts."""
     method_dir = scene_dir / algorithm
     if not method_dir.exists():
         return
@@ -561,11 +568,11 @@ def flatten_ablation_result(scene_dir, algorithm):
     method_dir.rmdir()
     individual_dir = scene_dir / "individual_images"
     gt_source = individual_dir / "ground_truth.png"
+    gt_target = scene_dir / "ground_truth.png"
+    if individual_dir.is_dir() and gt_target.exists():
+        backup_existing(gt_target)
     if gt_source.exists():
-        target = scene_dir / "ground_truth.png"
-        if target.exists():
-            backup_existing(target)
-        shutil.move(str(gt_source), str(target))
+        shutil.move(str(gt_source), str(gt_target))
     for name in ("comparison.npy", "comparison.png", "run_params.json", "run.log"):
         path = scene_dir / name
         if path.exists():
@@ -582,11 +589,13 @@ def preserve_ground_truth(scene_dir, out_dir):
     comparison_path = scene_dir / "comparison.npy"
     if not comparison_path.exists():
         return None
-    comparison = np.load(comparison_path).astype(np.float32)
+    comparison = np.load(comparison_path, mmap_mode="r")
     if comparison.ndim != 3 or comparison.shape[0] < 2:
+        if comparison.ndim == 3 and comparison.shape[0] == 1:
+            target.unlink(missing_ok=True)
         return None
     target.parent.mkdir(parents=True, exist_ok=True)
-    np.save(target, comparison[0])
+    np.save(target, np.asarray(comparison[0], dtype=np.float32))
     return target
 
 
@@ -606,12 +615,9 @@ def save_ablation_overview(rows, out_dir, algorithm, param_name):
     titles = []
     display_drs = []
     gt_path = out_dir / "data" / "ground_truth.npy"
-    if param_name == "signal_domain":
-        gt_image = None
-    else:
-        if not gt_path.is_file():
-            gt_path = out_dir / "ground_truth.npy"
-        gt_image = np.load(gt_path).astype(np.float32) if gt_path.exists() else None
+    gt_image = None
+    if param_name != "signal_domain" and gt_path.is_file():
+        gt_image = np.load(gt_path).astype(np.float32)
     gt_dr = 60.0
     for row in rows:
         if row["status"] != "ok":
@@ -623,12 +629,6 @@ def save_ablation_overview(rows, out_dir, algorithm, param_name):
             with open(config_path, encoding="utf-8") as f:
                 cfg = yaml.safe_load(f)
             row_dr = float((cfg.get("params", {}) or {}).get("dr", row_dr))
-        else:
-            params_path = scene_dir / "run_params.json"
-            if params_path.exists():
-                with open(params_path, encoding="utf-8") as f:
-                    run_params = json.load(f)
-                row_dr = float((run_params.get("params", {}) or {}).get("dr", row_dr))
         method_path = method_output_path(scene_dir, algorithm, "npy")
         if not method_path.exists():
             continue
@@ -701,9 +701,7 @@ def run_ablation_evaluation(
     if not valid_rows:
         return None
     comparison = np.load(comparison_path, mmap_mode="r")
-    has_ground_truth = (out_dir / "data" / "ground_truth.npy").is_file() or (
-        out_dir / "ground_truth.npy"
-    ).is_file()
+    has_ground_truth = (out_dir / "data" / "ground_truth.npy").is_file()
     expected_panels = len(valid_rows) + int(has_ground_truth)
     if comparison.ndim != 3 or comparison.shape[0] != expected_panels:
         raise ValueError(
@@ -711,7 +709,7 @@ def run_ablation_evaluation(
             f"images={comparison.shape[0] if comparison.ndim else 0}, "
             f"expected={expected_panels}"
         )
-    if load_picmus_context(h5_path, sample_idx) is None:
+    if load_picmus_context(h5_path, sample_idx, signal_domain=signal_domain) is None:
         return None
     method_ids = [f"ablation_{row['index']:02d}" for row in valid_rows]
     method_labels = [f"{row['parameter']}={row['value']}" for row in valid_rows]
@@ -781,32 +779,18 @@ def collect_ablation_individual_images(rows, out_dir, algorithm, param_name):
         shutil.copy2(source, output_dir / filename)
         copied += 1
 
+        gt_source = scene_dir / "ground_truth.png"
         if param_name == "signal_domain":
-            gt_source = next(
-                (
-                    path
-                    for path in (
-                        scene_dir / "ground_truth.png",
-                        scene_dir / "individual_images" / "ground_truth.png",
-                    )
-                    if path.exists()
-                ),
-                None,
-            )
-            if gt_source is not None:
-                gt_name = (
-                    f"{row['index']:02d}_{param_name}_{safe_name(row['value'])}_ground_truth.png"
-                )
-                shutil.copy2(gt_source, output_dir / gt_name)
-        elif not copied_gt:
-            for gt_source in (
-                scene_dir / "ground_truth.png",
-                scene_dir / "individual_images" / "ground_truth.png",
-            ):
-                if gt_source.exists():
-                    shutil.copy2(gt_source, output_dir / "ground_truth.png")
-                    copied_gt = True
-                    break
+            gt_target = output_dir / f"{row['index']:02d}_{param_name}_{safe_name(row['value'])}_ground_truth.png"
+            if gt_source.is_file():
+                shutil.copy2(gt_source, gt_target)
+            else:
+                gt_target.unlink(missing_ok=True)
+        elif not copied_gt and gt_source.is_file():
+            shutil.copy2(gt_source, output_dir / "ground_truth.png")
+            copied_gt = True
+    if param_name != "signal_domain" and copied and not copied_gt:
+        (output_dir / "ground_truth.png").unlink(missing_ok=True)
     return output_dir if copied else None
 
 
@@ -822,7 +806,7 @@ def main():
     print("建议:一次只扫一个变量,否则很难判断到底是谁造成画质变化。")
     print("提示:每一步都可以输入 b 返回上一步,输入 q 退出。")
 
-    state = {"config": load_base_config()}
+    state = {"base_config": load_base_config()}
 
     def step_h5():
         """Execute step h5."""
@@ -832,6 +816,16 @@ def main():
     def step_sample():
         """Execute step sample."""
         state["sample_idx"] = choose_sample(state["h5_path"], teaching=True)
+        info = inspect_h5(state["h5_path"], sample_idx=state["sample_idx"])
+        config = deepcopy(state["base_config"])
+        params = config.get("params") or {}
+        preferred = params.get("signal_domain", "iq")
+        domain = supported_signal_domain(preferred, info)
+        if domain != preferred:
+            params["signal_domain"] = domain
+            config["params"] = params
+            emit(None, "info", f"当前样本使用 {domain} 作为消融的默认信号域。")
+        state.update(config=config, h5_info=info, signal_domain=domain)
 
     def step_algorithm():
         """Execute step algorithm."""
@@ -851,26 +845,22 @@ def main():
         """Execute step values."""
         state["values"] = choose_values(state["param_name"], state["default_value"])
         if state["param_name"] == "signal_domain":
-            state["h5_info"] = inspect_h5(state["h5_path"])
             validate_available_signal_domains(
                 state["values"], state["h5_info"]["domains"]
             )
 
     def step_gt():
         """Execute step gt."""
-        info = state.get("h5_info") or inspect_h5(state["h5_path"])
+        info = state["h5_info"]
         if state["param_name"] == "signal_domain":
             state["has_gt"] = all(
                 info["gt_by_domain"].get(domain, False) for domain in state["values"]
             )
         else:
-            domain = (state["config"].get("params", {}) or {}).get(
-                "signal_domain", info["default_domain"]
-            )
-            state["has_gt"] = info["gt_by_domain"].get(domain, info["gt"] == "有")
+            state["has_gt"] = info["gt_by_domain"][state["signal_domain"]]
         state["in_vivo"] = info["in_vivo"][state["sample_idx"]]
-        state["can_evaluate"] = sample_can_be_evaluated(
-            state["h5_path"], state["sample_idx"]
+        state["can_evaluate"] = state["param_name"] != "signal_domain" and sample_can_be_evaluated(
+            state["h5_path"], state["sample_idx"], signal_domain=state["signal_domain"]
         )
 
     def step_evaluate():
@@ -1031,7 +1021,7 @@ def main():
         scene_dir = state["run_root"] / scene_id
         status = "ok" if code == 0 else f"failed({code})"
         if code == 0:
-            if state["has_gt"] and state["param_name"] != "signal_domain":
+            if state["param_name"] != "signal_domain":
                 preserve_ground_truth(scene_dir, state["run_root"])
             flatten_ablation_result(scene_dir, state["algorithm"])
         rows.append(
@@ -1065,7 +1055,7 @@ def main():
             state["algorithm"],
             state["has_gt"],
             state["dr"],
-            (state["config"].get("params", {}) or {}).get("signal_domain", "iq"),
+            state["signal_domain"],
         )
     individual_dir = collect_ablation_individual_images(
         rows,

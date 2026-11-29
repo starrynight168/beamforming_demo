@@ -1,3 +1,14 @@
+if __package__ in (None, ""):
+    import sys as _project_sys
+    from pathlib import Path as _project_Path
+
+    _project_root = next(
+        parent
+        for parent in _project_Path(__file__).resolve().parents
+        if (parent / "README.md").is_file()
+    )
+    _project_sys.path.insert(0, str(_project_root))
+
 import argparse
 import tempfile
 import unittest
@@ -5,9 +16,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import yaml
 
 from tools.code import ablate_sound_speed as tool
+from tools.code import compare_input_normalization as normalization_tool
 from tools.code import compare_interpolation as interp_tool
+from tools.shared.scenes import load_scenes
 from evaluation.evaluate import resolve_signal_domain
 
 
@@ -29,7 +43,7 @@ class SoundSpeedEvaluationTest(unittest.TestCase):
                                       run_dir=None, metrics=True)
             config = {"params": {"signal_domain": "rf", "dr": 55}}
 
-            def overview(rows, scene_root, *_):
+            def overview(_rows, scene_root, *_):
                 data = scene_root / "data"
                 data.mkdir(parents=True, exist_ok=True)
                 np.save(data / "ablation_comparison.npy", np.zeros((2, 2, 2)))
@@ -56,6 +70,61 @@ class SoundSpeedEvaluationTest(unittest.TestCase):
 
 
 class InterpolationMatrixEvaluationTest(unittest.TestCase):
+    def test_interpolation_cli_uses_kebab_case_options(self):
+        args = interp_tool.parse_args(["--output-dir", "results", "--run-dir", "run"])
+        self.assertEqual(args.output_dir, "results")
+        self.assertEqual(args.run_dir, "run")
+        for option in ("--output_dir", "--run_dir"):
+            with self.subTest(option=option), self.assertRaises(SystemExit):
+                interp_tool.parse_args([option, "results"])
+
+    def test_normalization_tool_rejects_negative_seed_before_loading_scenes(self):
+        with patch.object(normalization_tool, "load_scenes") as load_scenes:
+            with self.assertRaises(SystemExit):
+                normalization_tool.main(["--seed", "-1"])
+        load_scenes.assert_not_called()
+
+    def test_scene_selectors_reject_duplicate_ids(self):
+        scenes = [{"id": "same"}, {"id": "same"}]
+        for select in (tool.select_scenes, interp_tool.select_scenes):
+            with self.subTest(select=select.__module__), self.assertRaisesRegex(
+                ValueError, "scene ids must be nonempty and unique"
+            ):
+                select({"scenes": scenes})
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.yaml"
+            config.write_text("scenes:\n  - id: same\n  - id: same\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, "scene ids must be nonempty and unique"
+            ):
+                load_scenes(config, ["same"])
+
+    def test_scene_sample_indices_must_be_nonnegative_integers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            h5_path = root / "missing.h5"
+            config = root / "config.yaml"
+            for sample_idx in (1.5, True, -1, "1"):
+                with self.subTest(sample_idx=sample_idx):
+                    config.write_text(
+                        yaml.safe_dump({"scenes": [{
+                            "id": "sample", "h5_path": str(h5_path), "sample_idx": sample_idx,
+                        }]}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ValueError, "sample_idx"):
+                        load_scenes(config, ["sample"])
+
+            config.write_text(
+                yaml.safe_dump({"scenes": [{
+                    "id": "sample", "h5_path": str(h5_path), "sample_idx": 1,
+                }]}),
+                encoding="utf-8",
+            )
+            h5_path.touch()
+            self.assertEqual(load_scenes(config, ["sample"])[0]["sample_idx"], 1)
+
     def test_parse_domains_and_interps_validation(self):
         self.assertEqual(
             interp_tool.parse_domains("rf,analytic_rf,iq"),
@@ -98,7 +167,7 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
             )
             config = {"params": {"signal_domain": "iq", "dr": 60}}
 
-            def overview(rows, scene_root, *_):
+            def overview(_rows, scene_root, *_):
                 data = scene_root / "data"
                 data.mkdir(parents=True, exist_ok=True)
                 np.save(data / "ablation_comparison.npy", np.zeros((2, 2, 2)))
@@ -227,6 +296,35 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     interp_tool.select_scenes(config, domains=["rf", "iq"])
+
+    def test_collect_metrics_keeps_roi2_cr_when_speckle_rows_follow(self):
+        with tempfile.TemporaryDirectory() as temp:
+            run_root = Path(temp)
+            metrics_dir = run_root / "iq" / "simulation_contrast_speckle" / "metrics"
+            metrics_dir.mkdir(parents=True)
+            (metrics_dir / "summary_metrics.csv").write_text(
+                "method,CR_dB\nMV (linear),12.3\n",
+                encoding="utf-8-sig",
+            )
+            (metrics_dir / "contrast_roi_metrics.csv").write_text(
+                "method,roi_idx,CR_dB,KS_pvalue\n"
+                "MV (linear),0,4.0,\n"
+                "MV (linear),1,5.0,\n"
+                "MV (linear),0,,0.8\n"
+                "MV (linear),1,,0.9\n",
+                encoding="utf-8-sig",
+            )
+            scenes = [
+                {
+                    "id": "simulation_contrast_speckle",
+                    "role": "picmus",
+                    "h5_path": str(run_root / "input.h5"),
+                    "sample_idx": 0,
+                }
+            ]
+            _, records = interp_tool.collect_metrics(scenes, ["iq"], run_root)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["ROI2_CR_dB"], "5.0")
 
 
 if __name__ == "__main__":

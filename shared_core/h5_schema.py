@@ -1,7 +1,5 @@
 """HDF5 schema version helpers."""
 
-import h5py
-
 
 H5_SCHEMA_VERSION = 3
 
@@ -21,8 +19,3 @@ def require_h5_schema(hf):
         raise ValueError(
             f"不支持 H5 schema {version}，当前要求 {H5_SCHEMA_VERSION}；请重新打包"
         )
-
-
-def validate_h5_schema(path):
-    with h5py.File(path, "r") as hf:
-        require_h5_schema(hf)

@@ -24,13 +24,22 @@ def write_picmus_sample(
             handle["ar_i"] = np.zeros((1, 1, 1, 1))
         else:
             raise ValueError(f"unsupported test domain: {domain}")
+        handle["acquisition_id"] = np.array([b"renamed_sample"])
         handle["x_grid"] = np.linspace(-0.025, 0.025, 201)
         handle["z_grid"] = np.linspace(0.005, 0.055, 201)
         if has_gt:
             handle["mv_iq_db"] = np.zeros((1, 1, 201, 201))
         handle["config_yaml"] = yaml.safe_dump(
             {
+                "schema_version": 3,
                 "generation": {
+                    "reconstruction_config": {
+                        "reconstruction": {},
+                        "algorithm_params": {},
+                        "outputs": {},
+                        "storage": {},
+                        "compression": {},
+                    },
                     "storage": {
                         "inputs": {
                             domain: {
@@ -50,14 +59,17 @@ def write_picmus_sample(
                         }
                     },
                 },
-                "source_samples": [
-                    {
+                "source_samples": {
+                    "encoding": "root_labels",
+                    "count": 1,
+                    "acquisition_id_dataset": "/acquisition_id",
+                    "records": [{
                         "id": "renamed_sample",
                         "phantom_mode": mode,
                         "phantom_source": source,
                         "phantom_path": phantom_path,
-                    }
-                ],
+                    }],
+                },
             }
         )
     return path
@@ -66,6 +78,6 @@ def write_picmus_sample(
 def update_sample_metadata(path, **changes):
     with h5py.File(path, "r+") as handle:
         config = yaml.safe_load(handle["config_yaml"][()])
-        config["source_samples"][0].update(changes)
+        config["source_samples"]["records"][0].update(changes)
         del handle["config_yaml"]
         handle["config_yaml"] = yaml.safe_dump(config)

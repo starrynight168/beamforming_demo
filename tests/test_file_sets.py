@@ -1,9 +1,20 @@
+if __package__ in (None, ""):
+    import sys as _project_sys
+    from pathlib import Path as _project_Path
+
+    _project_root = next(
+        parent
+        for parent in _project_Path(__file__).resolve().parents
+        if (parent / "README.md").is_file()
+    )
+    _project_sys.path.insert(0, str(_project_root))
+
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from shared_core.file_sets import replace_file_set
+from shared_core.file_sets import replace_file_set, replace_files
 
 
 class ReplaceFileSetTests(unittest.TestCase):
@@ -71,6 +82,15 @@ class ReplaceFileSetTests(unittest.TestCase):
             self.assertEqual((target / "first.txt").read_text(encoding="utf-8"), "old first.txt")
             self.assertEqual((target / "second.txt").read_text(encoding="utf-8"), "old second.txt")
             self.assertEqual(stale.read_text(encoding="utf-8"), "old stale")
+
+    def test_replace_files_rejects_parent_traversal_outside_backup_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backup_root = root / "managed"
+            backup_root.mkdir()
+            escaped = backup_root / "sub" / ".." / ".." / "escape.txt"
+            with self.assertRaisesRegex(ValueError, "outside backup root"):
+                replace_files((), (escaped,), backup_root)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
 import argparse
 import contextlib
+import csv
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,6 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from algorithms import das
-from algorithms.cmsaw import validate_cmsaw_params
 from algorithms.shared_core.beamforming import (
     aperture_window_1d,
     aperture_window_from_dx,
@@ -35,12 +36,14 @@ from algorithms.shared_core.common import (
 )
 from run_one import can_reuse_existing, scene_has_gt
 from run_one import main as run_scene
+from shared_core.paths import resolve_picmus_path
 from tools.code.ablate_sound_speed import method_c, parse_c_values
 from tools.code.run_ablation import (
     can_reuse_flat_result,
     choose_values,
     collect_ablation_individual_images,
     find_matching_ablation_run,
+    flatten_ablation_result,
     method_output_path,
     numeric_range_values,
     preserve_ground_truth,
@@ -50,12 +53,27 @@ from tools.code.run_ablation import (
     validate_available_signal_domains,
     validate_values,
 )
-from tools.code.compare_rf_iq import main as compare_rf_iq_main, validate_time_axis
-from tools.code.evaluate_point_targets import (
-    main as point_target_main,
-    parse_args as parse_point_target_args,
+from tools.code.compare_rf_iq import (
+    main as compare_rf_iq_main,
+    raw_rf_timing,
+    validate_time_axis,
 )
-from tools.code import generate_point_target_images
+from tools.code.evaluate_point_targets import (
+    parse_args as parse_point_target_args,
+    point_profiles,
+)
+from tools.code.rebeamform_invivo_grid import parse_args as parse_rebeamform_args
+from tools.code import (
+    compare_rf_iq_grid,
+    comparison_workbench,
+    evaluate_mv_dl_sweep,
+    generate_point_target_images,
+    run_ablation,
+)
+from tools.shared.interpolation_comparison import complete_epfl_result
+from tools.shared.rf_beamforming import (
+    estimate_stft_frequency_bands, prepare_analytic_rf, read_center_iq, rf_mv, stft_frequency_mv,
+)
 from tools.shared.workflow_common import (
     ALGORITHMS,
     ask_multi_choice,
@@ -64,12 +82,13 @@ from tools.shared.workflow_common import (
     sample_can_be_evaluated,
 )
 from tools.shared.interactive import run as run_tool_process
-from tools.shared.tool_wizard import run_registered_tool
+from tools.shared.run_output import run_process
+from tools.shared.tool_wizard import run_registered_tool, run_tool
+from tools.tools import main as tool_menu
 from tools.code.run_wizard import (
     ask_algorithm_param,
     evaluation_enabled,
     reusable_scene_id,
-    validate_algorithm_param,
     validate_select_angles,
 )
 
@@ -79,9 +98,63 @@ class AlgorithmAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "pending-output"
             with patch("tools.shared.interactive.run_process", return_value=0) as run_process:
-                run_tool_process("compare_rf_iq.py", ["--output_dir", str(output)])
+                run_tool_process("compare_rf_iq.py", ["--output-dir", str(output)])
             self.assertFalse(output.exists())
             self.assertIsNone(run_process.call_args.args[2])
+
+    def test_registered_tool_wizard_emits_kebab_case_options(self):
+        spec = {
+            "name": "test",
+            "script": "tool.py",
+            "output_name": "test",
+            "basic": (("settings_dir", "", "text", None),),
+            "advanced": (
+                ("no_fbss", "", "flag", None),
+                ("iq_gain", "", "positive", None),
+            ),
+        }
+        with (
+            patch("tools.shared.tool_wizard.path_input", return_value=Path("input.h5")),
+            patch("tools.shared.tool_wizard.sample_input", return_value=2),
+            patch("tools.shared.tool_wizard.output_input", return_value=Path("output")),
+            patch("tools.shared.tool_wizard.choice", return_value=True),
+            patch(
+                "tools.shared.tool_wizard.ask_field",
+                side_effect=[("settings_dir", "settings"), ("no_fbss", True), ("iq_gain", 2.0)],
+            ),
+            patch("tools.shared.tool_wizard.run") as run,
+            patch("tools.shared.tool_wizard.emit"),
+        ):
+            run_tool(spec)
+
+        self.assertEqual(
+            run.call_args.args[1],
+            [
+                "--h5-path", Path("input.h5"),
+                "--sample-idx", 2,
+                "--settings-dir", "settings",
+                "--no-fbss",
+                "--iq-gain", 2.0,
+                "--output-dir", Path("output"),
+            ],
+        )
+
+    def test_workbench_passes_kebab_case_domain_to_grid_tool(self):
+        data_path = Path("input.h5")
+        with (
+            patch("tools.code.comparison_workbench.choice", side_effect=["file", "rf", "cpu"]),
+            patch("tools.code.comparison_workbench.path_input", return_value=data_path),
+            patch("tools.shared.workflow_common.inspect_h5", return_value={"n": 1}),
+            patch("tools.code.comparison_workbench.number", return_value=1),
+            patch("tools.code.comparison_workbench.ask", return_value=""),
+            patch("tools.code.rebeamform_invivo_grid.main") as scan_main,
+        ):
+            comparison_workbench._run_grid_scan()
+
+        self.assertEqual(
+            scan_main.call_args.args[0],
+            ["--data", str(data_path), "--frame", "1", "--signal-domain", "rf", "--device", "cpu"],
+        )
 
     def test_menu_native_tools_dispatch_to_their_entry_modules(self):
         for script, module in (
@@ -91,6 +164,21 @@ class AlgorithmAuditTests(unittest.TestCase):
             with self.subTest(script=script), patch(f"{module}.main") as main:
                 run_registered_tool(script)
                 main.assert_called_once_with()
+
+    def test_tool_menu_rejects_non_decimal_digit(self):
+        with (
+            patch("builtins.input", side_effect=["²", "q"]),
+            patch("builtins.print"),
+            patch("tools.tools.emit") as emit,
+        ):
+            tool_menu()
+        emit.assert_called_once_with(None, "warning", "选择无效，请重新输入。")
+
+    def test_tool_subprocess_streams_utf8_on_windows(self):
+        with patch("tools.shared.run_output.emit") as emit:
+            code = run_process([sys.executable, "-c", "print('测试')"], None, None)
+        self.assertEqual(code, 0)
+        emit.assert_called_once_with(None, "progress", "测试")
 
     def test_wizard_enables_evaluation_only_with_display_and_picmus_gt(self):
         self.assertTrue(evaluation_enabled(True, True))
@@ -231,7 +319,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             h5_path.write_bytes(b"input")
             before = result_cache_signature(h5_path, "das")
             path_open = Path.open
-            for name in ("geometry.py", "selection.py", "phase.py"):
+            for name in ("geometry.py", "selection.py", "phase.py", "plot_style.py"):
                 def changed(path, *args, **kwargs):
                     stream = path_open(path, *args, **kwargs)
                     mode = args[0] if args else kwargs.get("mode", "r")
@@ -249,10 +337,14 @@ class AlgorithmAuditTests(unittest.TestCase):
             scene = root / "scene"
             scene.mkdir()
             gt = np.array([[0.0, -30.0], [-60.0, -45.0]], dtype=np.float32)
-            np.save(root / "ground_truth.npy", np.zeros_like(gt))
+            (root / "data").mkdir()
+            np.save(root / "data" / "ground_truth.npy", np.zeros_like(gt))
             np.save(scene / "comparison.npy", np.stack([gt, gt - 1]))
             target = preserve_ground_truth(scene, root)
             np.testing.assert_array_equal(np.load(target), gt)
+            np.save(scene / "comparison.npy", np.stack([gt - 1]))
+            self.assertIsNone(preserve_ground_truth(scene, root))
+            self.assertFalse(target.exists())
 
     def test_signal_domain_ablation_overview_does_not_share_one_gt(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -274,11 +366,23 @@ class AlgorithmAuditTests(unittest.TestCase):
                         "value": domain,
                     }
                 )
-            np.save(root / "ground_truth.npy", np.zeros((2, 2), dtype=np.float32))
+            (root / "data").mkdir()
+            np.save(root / "data" / "ground_truth.npy", np.zeros((2, 2), dtype=np.float32))
             save_ablation_overview(rows, root, "das", "signal_domain")
             comparison = np.load(root / "data" / "ablation_comparison.npy")
             self.assertEqual(comparison.shape, (2, 2, 2))
             np.testing.assert_array_equal(comparison, outputs)
+
+    def test_flatten_backs_up_stale_ground_truth_image_after_reconstruction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scene = Path(directory)
+            (scene / "das").mkdir()
+            (scene / "individual_images").mkdir()
+            (scene / "ground_truth.png").write_bytes(b"previous GT")
+            flatten_ablation_result(scene, "das")
+            self.assertFalse((scene / "ground_truth.png").exists())
+            (backed_up,) = (scene / "_flatten_backup").glob("*/ground_truth.png")
+            self.assertEqual(backed_up.read_bytes(), b"previous GT")
 
     def test_signal_domain_ablation_keeps_each_ground_truth_with_its_result(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -402,9 +506,14 @@ class AlgorithmAuditTests(unittest.TestCase):
 
     def test_algorithm_entrypoints_support_direct_and_module_execution(self):
         project_root = Path(__file__).resolve().parents[1]
-        for name in (
-            "das", "mv", "esbmv", "gcfmv", "fdmas", "cmsaw", "template_algorithm"
-        ):
+        child_env = os.environ.copy()
+        child_env["PYTHONIOENCODING"] = "utf-8"
+        algorithms = [
+            "das", "mv", "ccmv", "esbmv", "gcfmv", "fdmas", "cmsaw", "template_algorithm",
+        ]
+        if (project_root / "algorithms" / "mban.py").is_file():
+            algorithms.append("mban")
+        for name in algorithms:
             commands = (
                 ([sys.executable, f"{name}.py", "--help"], project_root / "algorithms"),
                 ([sys.executable, "-m", f"algorithms.{name}", "--help"], project_root),
@@ -412,7 +521,12 @@ class AlgorithmAuditTests(unittest.TestCase):
             for command, cwd in commands:
                 with self.subTest(algorithm=name, command=command):
                     result = subprocess.run(
-                        command, cwd=cwd, capture_output=True, text=True
+                        command,
+                        cwd=cwd,
+                        env=child_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn("--h5_path", result.stdout)
@@ -550,6 +664,42 @@ class AlgorithmAuditTests(unittest.TestCase):
                 can_reuse_existing(scene_dir, config, scene, "das", args)[0]
             )
 
+    def test_runner_cache_requires_requested_envelope_and_valid_manifest(self):
+        from algorithms.shared_core.common import merge_common_params
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            h5_path = root / "input.h5"
+            h5_path.write_bytes(b"input")
+            method_params = {"save_envelope": True}
+            config = {"algorithm_params": {"das": method_params}}
+            scene = {"id": "scene", "h5_path": str(h5_path), "sample_idx": 0}
+            (root / "das").mkdir()
+            args = argparse.Namespace(extra_algorithm_args=[])
+            manifest = root / "run_params.json"
+            manifest.write_text(json.dumps({
+                "scene": scene, "params": merge_common_params(config),
+                "algorithm_params": {"das": method_params},
+                "cache_signatures": {"das": result_cache_signature(h5_path, "das", method_params)},
+            }), encoding="utf-8")
+            self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
+            np.save(root / "das" / "das_envelope.npy", np.ones((2, 2)))
+            self.assertTrue(can_reuse_existing(root, config, scene, "das", args)[0])
+            manifest.write_text("[]", encoding="utf-8")
+            self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
+
+    def test_epfl_cache_rejects_changed_dependencies_and_bad_arrays(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            signature = {"dependencies": {"settings": 1}}
+            np.save(root / "das.npy", np.zeros((2, 3), dtype=np.float32))
+            np.save(root / "das_envelope.npy", np.zeros((2, 3), dtype=np.float32))
+            (root / "params.json").write_text(json.dumps({"cache_signature": signature}), encoding="utf-8")
+            self.assertTrue(complete_epfl_result(root, signature, (2, 3)))
+            self.assertFalse(complete_epfl_result(root, {"dependencies": {"settings": 2}}, (2, 3)))
+            (root / "das_envelope.npy").write_bytes(b"partial output")
+            self.assertFalse(complete_epfl_result(root, signature, (2, 3)))
+
     def test_ablation_reuse_rejects_changed_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -594,7 +744,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             h5_path.write_bytes(b"changed input")
             self.assertFalse(can_reuse_flat_result(config_path, scene_dir, "das"))
 
-    def test_ablation_keep_existing_finds_matching_prior_run(self):
+    def test_ablation_keep_existing_requires_a_matching_complete_run(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             expected = {"angles1": {"params": {"select_angles": "1"}}}
@@ -612,19 +762,7 @@ class AlgorithmAuditTests(unittest.TestCase):
 
             self.assertEqual(find_matching_ablation_run(root, expected), matching.parent)
 
-    def test_ablation_keep_existing_rejects_incomplete_prior_run(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            expected = {
-                "angles1": {"params": {"select_angles": "1"}},
-                "angles3": {"params": {"select_angles": "3"}},
-            }
-            config_dir = root / "ablation_20261026_120000" / "configs"
-            config_dir.mkdir(parents=True)
-            (config_dir / "angles1.yaml").write_text(
-                yaml.safe_dump(expected["angles1"]), encoding="utf-8"
-            )
-
+            expected["angles3"] = {"params": {"select_angles": "3"}}
             self.assertIsNone(find_matching_ablation_run(root, expected))
 
     def test_rf_iq_time_axis_accepts_a_valid_prefix_only(self):
@@ -633,14 +771,92 @@ class AlgorithmAuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "时间轴"):
             validate_time_axis(full + 0.01, 5, 0.0, 20.0)
 
-    def test_cmsaw_depth_smoothing_requires_odd_window(self):
-        base = (0.5, 2, 1.0, 0.5, 90.0, 9)
-        validate_cmsaw_params(*base, 3)
-        with self.assertRaisesRegex(ValueError, "positive odd"):
-            validate_cmsaw_params(*base, 4)
-        self.assertEqual(validate_algorithm_param("depth_smooth_rows", 3), 3)
-        with self.assertRaisesRegex(ValueError, "正奇数"):
-            validate_algorithm_param("depth_smooth_rows", 2)
+    def test_rf_iq_reads_independent_timing_and_only_valid_center_iq(self):
+        raw_t0, raw_fs = -2e-6, 20e6
+        measured_fs, measured_t0 = raw_rf_timing(raw_t0 + np.arange(32) / raw_fs, 30)
+        self.assertAlmostEqual(measured_fs, raw_fs, places=6)
+        self.assertEqual(measured_t0, raw_t0)
+        with tempfile.TemporaryDirectory() as directory, h5py.File(Path(directory) / "iq.h5", "w") as hf:
+            stored = np.full((1, 3, 16, 2), np.nan, dtype=np.float32)
+            stored[0, 1, :12] = 3
+            hf["iq_i"], hf["iq_q"] = stored, -stored
+            hf["iq_angles"], hf["iq_length"] = [-0.2, 0.0, 0.1], [12]
+            hf["iq_t0"], hf["iq_fs"] = [[0, 1e-6, 0]], 10e6
+            hf["linear_scale_ref"] = [4.0]
+            hf["h5_schema_version"] = 3
+            inputs = {"iq": {"dtype": "float32", "normalization": "none"}}
+            config = {"generation": {"storage": {"inputs": inputs}}}
+            hf["config_yaml"] = yaml.safe_dump(config)
+            real, imag, angle, iq_fs, iq_t0 = read_center_iq(hf, 0, 2)
+            self.assertEqual(real.shape, (1, 12, 2))
+            np.testing.assert_array_equal(real, 3)
+            np.testing.assert_array_equal(imag, -3)
+            self.assertEqual((angle, iq_fs, iq_t0), (0.0, 10e6, 1e-6))
+            inputs["iq"]["normalization"] = "rms"
+            hf["config_yaml"][()] = yaml.safe_dump(config)
+            real, imag, *_ = read_center_iq(hf, 0, 2)
+            np.testing.assert_array_equal(real, 12)
+            np.testing.assert_array_equal(imag, -12)
+
+    def test_grid_comparison_uses_physical_tgc_applied_cached_iq_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "rf.h5"
+            z = np.linspace(0.01, 0.04, 5, dtype=np.float32)
+            x = np.linspace(-0.001, 0.001, 3, dtype=np.float32)
+            rf = np.cos(np.pi / 2 * np.arange(64, dtype=np.float32))[None, None, :, None]
+            cached = np.ones((len(z), len(x)), dtype=np.float32)
+            with h5py.File(path, "w") as hf:
+                hf["h5_schema_version"] = 3
+                hf["acquisition_id"] = np.array(["stored"], dtype=h5py.string_dtype())
+                hf["x_grid"], hf["z_grid"] = x, z
+                hf["c"], hf["fc"], hf["pitch"], hf["num_channels"] = 1540.0, 1e6, 0.0003, 1
+                hf["rf"], hf["rf_t0"], hf["rf_length"] = rf, [[0.0]], [64]
+                hf["rf_fs"], hf["rf_angles"], hf["linear_scale_ref"] = 4e6, [0.0], [4.0]
+                hf["mv_iq_env"] = cached[None, None]
+                hf["config_yaml"] = yaml.safe_dump({
+                    "acquisition": {"fc_hz": 1e6},
+                    "generation": {
+                        "storage": {"inputs": {"rf": {"dtype": "float32", "normalization": "none"}}},
+                        "ground_truth": {"tgc": True, "tgc_alpha_db_cm_mhz": 0.5},
+                        "input_iq": {
+                            "decimation_factor": 2,
+                            "source_sampling_frequency_hz": 4e6,
+                            "packed_sampling_frequency_hz": 2e6,
+                            "ddc": {
+                                "phase_sign_q": -1,
+                                "mixing_gain": 1.0,
+                                "lowpass": "firwin_5_then_filtfilt",
+                                "resampling": "scipy_resample_poly_kaiser_12",
+                                "num_taps": 5,
+                                "cutoff_hz": 0.8e6,
+                            },
+                            "normalization": {"mode": "none", "epsilon": 1e-12},
+                        },
+                    },
+                })
+                iq_real, iq_imag, fs, _, _ = compare_rf_iq_grid.domain_input(hf, "iq", 0)
+                self.assertEqual(iq_real.shape, (1, 32, 1))
+                self.assertEqual(fs, 2e6)
+                self.assertTrue(np.isfinite(iq_imag).all())
+
+            results = root / "results"
+            with (
+                patch.object(compare_rf_iq_grid, "build_mv", return_value=(
+                    cached, np.zeros_like(cached), 0.0,
+                )) as beamform,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                compare_rf_iq_grid.main([
+                    "--h5-path", str(path), "--output-dir", str(results),
+                    "--iq-reference", "cached", "--domains", "rf", "--factors", "1",
+                    "--device", "cpu",
+                ])
+            beamform.assert_called_once()
+            self.assertEqual(beamform.call_args.args[0], "rf")
+            with np.load(results / "data/iq_reference.npz") as reference:
+                gain = 10.0 ** (z * 100.0 / 20.0)
+                np.testing.assert_allclose(reference["envelope"], cached * 4.0 * gain[:, None])
 
     def test_ablation_values_reject_duplicates_after_normalization(self):
         with self.assertRaisesRegex(ValueError, "重复"):
@@ -650,9 +866,6 @@ class AlgorithmAuditTests(unittest.TestCase):
             validate_values("f_number", 1.5, [1, 1.0])
         with self.assertRaisesRegex(ValueError, "重复"):
             validate_values("window", "rect", ["hann", "HANN"])
-        with self.assertRaisesRegex(ValueError, "正奇数"):
-            validate_values("depth_smooth_rows", 1, [2, 3])
-        self.assertEqual(validate_values("depth_smooth_rows", 1, [1, 3]), [1, 3])
         self.assertEqual(validate_values("f_number", 1.5, [1, 2]), [1, 2])
 
     def test_nullable_numeric_ablation_defaults_reject_booleans(self):
@@ -662,7 +875,11 @@ class AlgorithmAuditTests(unittest.TestCase):
             validate_values("gcf_tx_low_bins", None, [False])
 
     def test_point_target_duplicate_methods_and_loadings_are_rejected(self):
-        for option, values in (("--methods", ("mv", "mv")), ("--loadings", ("0.1", "0.1"))):
+        for option, values in (
+            ("--methods", ("IQ MV", "IQ MV")),
+            ("--loadings", ("0.1", "0.1")),
+            ("--stft-bins", ("3", "3", "4")),
+        ):
             with self.subTest(option=option), patch.object(
                 sys, "argv", ["evaluate_point_targets.py", option, *values]
             ), contextlib.redirect_stderr(io.StringIO()):
@@ -670,17 +887,185 @@ class AlgorithmAuditTests(unittest.TestCase):
                     parse_point_target_args()
                 self.assertEqual(error.exception.code, 2)
 
-    def test_point_target_cli_reports_missing_optional_simulator(self):
-        with (
-            patch("tools.code.evaluate_point_targets.load_reference", None),
-            patch("tools.code.evaluate_point_targets.simulate_rf", None),
-            patch.object(sys, "argv", ["evaluate_point_targets.py"]),
-            self.assertRaisesRegex(
-                ModuleNotFoundError,
-                "requires data.scripts.simulate_point_targets",
-            ),
+    def test_tool_parsers_use_kebab_case_options(self):
+        with patch(
+            "sys.argv",
+            [
+                "evaluate_point_targets.py",
+                "--h5-path", "sample.h5",
+                "--sample-indices", "0", "1",
+                "--stft-bins", "3", "4",
+            ],
         ):
-            point_target_main()
+            args = parse_point_target_args()
+        self.assertEqual(args.sample_indices, [0, 1])
+        self.assertEqual(args.stft_bins, [3, 4])
+
+        with patch("sys.argv", ["evaluate_point_targets.py", "--h5_path", "sample.h5"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_point_target_args()
+
+        args = parse_rebeamform_args(
+            [
+                "--signal-domain", "rf",
+                "--select-angles", "center",
+                "--no-tgc",
+                "--row-block", "2",
+                "--aperture-mode", "geometry",
+            ]
+        )
+        self.assertEqual(args.signal_domain, "rf")
+        self.assertEqual(args.select_angles, "center")
+        self.assertFalse(args.tgc)
+        self.assertEqual(args.row_block, 2)
+        self.assertEqual(args.aperture_mode, "geometry")
+
+        for option, value in (("--signal_domain", "rf"), ("--row_block", "2")):
+            with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_rebeamform_args([option, value])
+
+    def test_stft_frequency_mv_matches_center_sample_with_full_spectrum(self):
+        phase = 2 * np.pi * 3 * np.arange(128) / 16
+        raw = np.cos(phase).astype(np.float32)[:, None]
+        quadrature = np.sin(phase).astype(np.float32)[None, :, None]
+        output, _ = stft_frequency_mv(
+            raw, [0.], [48.], 0., 16., 3., 32., .3, 0., .01, .5, 1, "cpu",
+            selected_bins=range(16), dynamic_aperture=False, interp="nearest",
+            prepared_analytic=(None, quadrature),
+        )
+        np.testing.assert_allclose(output, [[1. + 0j]], atol=1e-6)
+
+    def test_stft_default_bins_preserve_tone_amplitude_near_bin_center(self):
+        offsets = np.arange(128) - 48
+        for frequency, bounds in ((3., (.98, .99)), (3.5, (.91, .93))):
+            with self.subTest(frequency=frequency):
+                tone = np.exp(2j * np.pi * frequency * offsets / 16)
+                output, bins = stft_frequency_mv(
+                    tone.real.astype(np.float32)[:, None],
+                    [0.], [48.], 0., 16., frequency, 32., .3, 0., .01, .5, 1, "cpu",
+                    dynamic_aperture=False, interp="nearest",
+                    prepared_analytic=(None, tone.imag.astype(np.float32)[None, :, None]),
+                )
+                self.assertEqual(len(bins), 3)
+                self.assertTrue(bounds[0] < abs(output.item()) < bounds[1])
+
+    def test_stft_selected_bands_measure_pulse_amplitude_against_time_domain(self):
+        offsets = np.arange(128) - 48
+        geometry = dict(
+            x=np.array([0.], dtype=np.float32), z=np.array([48.], dtype=np.float32),
+            angle=0., fs=16., c=32., pitch=.3, t0=0., loading=.01, ratio=.5,
+            temporal_win=1, device="cpu", dynamic_aperture=False, interp="nearest",
+        )
+        for width, bounds in (
+            (2.5, ((.76, .79), (.76, .79), (.95, .97))),
+            (4., ((.87, .90), (.37, .40), (.87, .90))),
+        ):
+            with self.subTest(width=width):
+                pulse = np.exp(-.5 * (offsets / width) ** 2) * np.cos(np.pi * offsets / 2)
+                raw = pulse.astype(np.float32)[:, None]
+                analytic = prepare_analytic_rf(raw)
+                reference = rf_mv(raw, complex_weights=True, prepared_analytic=analytic, **geometry)
+                np.testing.assert_allclose(reference, [[1. + 0j]], atol=1e-6)
+                bands = estimate_stft_frequency_bands(raw, 16., 4., 16)
+                for bins, (low, high) in zip((None, bands[6]["bins"], bands[20]["bins"]), bounds, strict=True):
+                    result, _ = stft_frequency_mv(
+                        raw, fc=4., selected_bins=bins, prepared_analytic=analytic, **geometry
+                    )
+                    self.assertTrue(low < abs(result.item() / reference.item()) < high)
+
+    def test_rf_iq_grid_zero_peak_uses_floor_but_nonfinite_data_is_rejected(self):
+        np.testing.assert_array_equal(
+            compare_rf_iq_grid._profile_db(np.zeros(2), 0., 60.), [-60., -60.]
+        )
+        for values, peak in (([0.], np.nan), ([0.], np.inf), ([np.nan], 0.), ([np.inf], 1.)):
+            with self.subTest(values=values, peak=peak), self.assertRaisesRegex(ValueError, "NaN/Inf"):
+                compare_rf_iq_grid._profile_db(np.asarray(values), peak, 60.)
+
+    def test_point_target_reuses_axial_profiles_and_analytic_rf(self):
+        raw = np.random.default_rng(7).normal(size=(96, 4)).astype(np.float32)
+        z_grid = np.array([0.0015, 0.002, 0.0025], dtype=np.float32)
+        x_grids = [np.linspace(-0.001, 0.001, n, dtype=np.float32) for n in (3, 5)]
+        geom = dict(c=1540.0, fs=20e6, fc=5e6, pitch=0.0003, t0=0.0, angles=[0.0], z_grid=z_grid)
+        args = SimpleNamespace(axial_roi_mm=0.6, no_dynamic_aperture=True, no_fbss=False,
+                               subarray_ratio=0.5, temporal_win=1, f_number=1.5,
+                               interp="linear", stft_window=8, stft_bins=[1])
+        analytic = prepare_analytic_rf(raw)
+        for method, beam in (("Analytic RF MV", rf_mv), ("STFT-FD MV", stft_frequency_mv)):
+            cache = {}
+            function_name = f"tools.code.evaluate_point_targets.{beam.__name__}"
+            with self.subTest(method=method), patch(function_name, wraps=beam) as mocked_beam:
+                for xs in x_grids:
+                    inputs = (method, raw, None, None, xs, 0.0, 0.002, geom, args, 0.01, "cpu")
+                    expected = point_profiles(*inputs)
+                    actual = point_profiles(*inputs, axial_cache=cache, prepared_analytic=analytic)
+                    for result, reference in zip(actual, expected):
+                        np.testing.assert_array_equal(result, reference)
+                self.assertEqual(mocked_beam.call_count, 7)
+
+    def test_mv_dl_sweep_reuses_geometry_and_preserves_csv_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            meta_path = root / "meta.json"
+            targets = [{"x_mm": x, "z_mm": 10.0} for x in (-1.0, 1.0)]
+            meta_path.write_text(json.dumps({"h5_sample_idx": 1, "resolution_targets": targets}))
+            sample = SimpleNamespace(
+                sample=SimpleNamespace(
+                    x_grid=np.linspace(-0.003, 0.003, 7, dtype=np.float32),
+                    z_grid=np.linspace(0.008, 0.012, 5, dtype=np.float32),
+                    n_elem=4, pitch=0.0003, c=1540.0, fc=5e6, fs=20e6,
+                ),
+                selected_angles=np.array([0.0], dtype=np.float32), t0=np.array([0.0]),
+                i_data=None, q_data=None,
+            )
+            calls = []
+
+            def run_beamformer(beamformer, *_args):
+                calls.append(beamformer.dl_factor)
+                return None, None, 1.0
+
+            metric = dict(target_response_detected=True, FWHM_lateral_mm=0.5,
+                          pslr_lateral_db=-20.0, islr_lateral_db=-12.0, localization_error_mm=0.1)
+            with (
+                patch.object(evaluate_mv_dl_sweep.mv, "prepare_beamforming_input", return_value=sample),
+                patch.object(evaluate_mv_dl_sweep.mv, "build_beamformer", side_effect=lambda *_: SimpleNamespace()) as build,
+                patch.object(evaluate_mv_dl_sweep.mv, "run_beamformer", side_effect=run_beamformer),
+                patch.object(evaluate_mv_dl_sweep, "beamformed_image_db", return_value=None),
+                patch.object(evaluate_mv_dl_sweep, "target_resolution", return_value=metric),
+                patch.object(evaluate_mv_dl_sweep, "save_figure"),
+            ):
+                evaluate_mv_dl_sweep.main([
+                    "--data", str(root / "test.h5"), "--meta", str(meta_path), "--output-dir", str(root),
+                    "--dls", "0.01,0.001", "--device", "cpu",
+                ])
+            evaluate_mv_dl_sweep.plt.close("all")
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(calls, [0.01, 0.001, 0.01, 0.001])
+            with (root / "metrics" / "mv_dl_target_metrics.csv").open(encoding="utf-8-sig") as handle:
+                row_order = [(float(row["mv_dl"]), int(row["target_idx"])) for row in csv.DictReader(handle)]
+            self.assertEqual(row_order, [(0.01, 1), (0.01, 2), (0.001, 1), (0.001, 2)])
+
+    def test_point_target_iq_reconstruction_uses_its_own_sampling(self):
+        device = torch.device("cpu")
+        raw = np.zeros((96, 4), dtype=np.float32)
+        iq = np.zeros((1, 40, 4), dtype=np.float32)
+        geom = dict(c=1540.0, fs=20e6, fc=5e6, pitch=0.0003, channels=4,
+                    t0=0.0, angles=[0.0], z_grid=np.array([0.0015, 0.002, 0.0025]))
+        args = SimpleNamespace(axial_roi_mm=0.6, no_dynamic_aperture=True, no_fbss=False,
+                               subarray_ratio=0.5, temporal_win=1, f_number=1.5, interp="linear")
+
+        def build(_kind, z, x, *_rest):
+            def beam(_i, _q, _angles, t0, fs):
+                self.assertEqual((fs, t0), (10e6, 1e-6))
+                result = np.ones((len(z), len(x)))
+                return result, result
+            return beam
+
+        with patch("tools.code.evaluate_point_targets.mv.build_beamformer", side_effect=build) as build_beam:
+            point_profiles("IQ MV", raw, iq, iq, np.array([-0.001, 0.0, 0.001]),
+                           0.0, 0.002, geom, args, 0.01, device, iq_timing=(10e6, 1e-6))
+        for call in build_beam.call_args_list:
+            self.assertEqual(call.args[7:9], (10e6, 1e-6))
 
     def test_saved_cache_signature_cannot_be_overridden_by_extra_params(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -785,13 +1170,42 @@ class AlgorithmAuditTests(unittest.TestCase):
             validate_values("mv_axis", "rx", ["invalid"])
 
     def test_compare_rf_iq_rejects_nonfinite_continuous_arguments(self):
-        for option, value in (("--mv_dl", "nan"), ("--subarray_ratio", "inf"),
-                              ("--f_number", "nan"), ("--dr", "inf"),
-                              ("--iq_gain", "nan")):
+        for option, value in (("--mv-dl", "nan"), ("--subarray-ratio", "inf"),
+                              ("--f-number", "nan"), ("--dr", "inf"),
+                              ("--iq-gain", "nan")):
             with self.subTest(option=option), patch(
-                "sys.argv", ["compare_rf_iq", "--h5_path", "sample.h5", option, value]
+                "sys.argv", ["compare_rf_iq", "--h5-path", "sample.h5", "--rf-root", "raw", option, value]
             ), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 compare_rf_iq_main()
+
+        with patch(
+            "sys.argv", ["compare_rf_iq", "--h5_path", "sample.h5", "--rf-root", "raw"]
+        ), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            compare_rf_iq_main()
+
+    def test_ablation_uses_supported_domain_when_configured_iq_is_unavailable(self):
+        info = {"domains": ["rf", "analytic_rf"], "default_domain": "analytic_rf"}
+        base = {"params": {"signal_domain": "iq", "f_number": 1.5}}
+
+        def through_sample_selection(steps):
+            for step in steps[:4]:
+                step()
+            raise run_ablation.ExitCommandError
+
+        with (
+            patch.object(run_ablation, "parse_args"),
+            patch.object(run_ablation, "load_base_config", return_value=base),
+            patch.object(run_ablation, "choose_h5", return_value=Path("rf_only.h5")),
+            patch.object(run_ablation, "choose_sample", return_value=2),
+            patch.object(run_ablation, "inspect_h5", return_value=info) as inspect,
+            patch.object(run_ablation, "choose_algorithm", return_value="das"),
+            patch.object(run_ablation, "choose_param", return_value=("global", "f_number", 1.5, "")) as choose,
+            patch.object(run_ablation, "run_steps", side_effect=through_sample_selection),
+        ):
+            run_ablation.main()
+        inspect.assert_called_once_with(Path("rf_only.h5"), sample_idx=2)
+        self.assertEqual(choose.call_args.args[0]["params"]["signal_domain"], "analytic_rf")
+        self.assertEqual(base["params"]["signal_domain"], "iq")
 
     def test_select_angles_count_one_selects_nearest_zero(self):
         angles = np.array([-0.2, -0.05, 0.1, 0.3])
@@ -837,6 +1251,13 @@ class AlgorithmAuditTests(unittest.TestCase):
                     "schema_version": 3,
                     "dataset": {"id": "simulation"},
                     "generation": {
+                        "reconstruction_config": {
+                            "reconstruction": {},
+                            "algorithm_params": {},
+                            "outputs": {},
+                            "storage": {},
+                            "compression": {},
+                        },
                         "storage": {
                             "inputs": {"iq": {"dtype": "float32", "normalization": "none"}},
                             "outputs": {"dtype": "float32"},
@@ -848,13 +1269,16 @@ class AlgorithmAuditTests(unittest.TestCase):
                             }
                         },
                     },
-                    "source_samples": [
-                        {
+                    "source_samples": {
+                        "encoding": "root_labels",
+                        "count": 1,
+                        "acquisition_id_dataset": "/acquisition_id",
+                        "records": [{
                             "acquisition_id": "simulation_contrast_speckle",
                             "phantom_mode": "in_vitro",
                             "phantom_source": "in_vitro",
-                        }
-                    ],
+                        }],
+                    },
                 }
                 with h5py.File(h5_path, "w") as hf:
                     hf.create_dataset("h5_schema_version", data=3)
@@ -886,9 +1310,9 @@ class AlgorithmAuditTests(unittest.TestCase):
                     del hf["config_yaml"]
                     hf.create_dataset(
                         "config_yaml",
-                    data=yaml.safe_dump({**embedded_config, "source_samples": [{}]}),
+                        data=yaml.safe_dump({**embedded_config, "source_samples": [{}]}),
                     )
-                with self.assertRaisesRegex(ValueError, "必须包含 id 或 acquisition_id"):
+                with self.assertRaisesRegex(ValueError, "schema v3 来源映射"):
                     inspect_h5(h5_path)
 
     def test_wizard_lists_derived_domains_for_rf_input(self):
@@ -906,18 +1330,24 @@ class AlgorithmAuditTests(unittest.TestCase):
                     "ground_truth": {"algorithm": "mv", "signal_domain": "rf"},
                     "training_targets": {"domain_targets": {}},
                 },
-                "source_samples": [{"id": "rf_sample", "phantom_mode": "in_vivo"}],
+                "source_samples": {
+                    "encoding": "root_labels",
+                    "count": 1,
+                    "acquisition_id_dataset": "/acquisition_id",
+                    "phantom_mode": "in_vivo",
+                    "phantom_source": "in_vivo",
+                },
             }
             with h5py.File(h5_path, "w") as hf:
                 hf.create_dataset("h5_schema_version", data=3)
                 hf.create_dataset("config_yaml", data=yaml.safe_dump(config))
                 hf.create_dataset("acquisition_id", data=["rf_sample"])
                 hf.create_dataset("body_region", data=["region"])
-                hf.create_dataset("rf", data=np.zeros((1, 1, 8, 4), dtype=np.float32))
+                hf.create_dataset("rf", data=np.zeros((1, 1, 32, 4), dtype=np.float32))
                 hf.create_dataset("rf_fs", data=20e6)
                 hf.create_dataset("rf_angles", data=[0.0])
                 hf.create_dataset("rf_t0", data=np.zeros((1, 1)))
-                hf.create_dataset("rf_length", data=[8])
+                hf.create_dataset("rf_length", data=[32])
                 hf.create_dataset("z_grid", data=[0.001, 0.002])
                 hf.create_dataset("x_grid", data=[-0.001, 0.001])
                 hf.create_dataset("c", data=1540.0)
@@ -926,6 +1356,30 @@ class AlgorithmAuditTests(unittest.TestCase):
                 hf.create_dataset("num_channels", data=4)
 
             info = inspect_h5(h5_path)
+            self.assertEqual(info["domains"], ["rf", "analytic_rf"])
+            self.assertEqual(info["default_domain"], "analytic_rf")
+            config["acquisition"] = {"fc_hz": 5e6}
+            config["generation"]["input_iq"] = {
+                "decimation_factor": 2,
+                "source_sampling_frequency_hz": 20e6,
+                "packed_sampling_frequency_hz": 10e6,
+                "normalization": {"mode": "none", "epsilon": 1e-8},
+                "ddc": {
+                    "phase_sign_q": -1,
+                    "mixing_gain": 1.0,
+                    "lowpass": "firwin_8_then_filtfilt",
+                    "resampling": "scipy_resample_poly_kaiser_12",
+                    "num_taps": 8,
+                    "cutoff_hz": 4e6,
+                },
+            }
+            with h5py.File(h5_path, "r+") as hf:
+                hf["config_yaml"][()] = yaml.safe_dump(config)
+                hf["rf_length"][0] = 24
+            self.assertNotIn("iq", inspect_h5(h5_path, sample_idx=0)["domains"])
+            with h5py.File(h5_path, "r+") as hf:
+                hf["rf_length"][0] = 32
+            info = inspect_h5(h5_path, sample_idx=0)
             self.assertEqual(info["domains"], ["rf", "analytic_rf", "iq"])
             self.assertEqual(info["default_domain"], "iq")
             for encoding in ("root_labels", "root_labels_with_path_template"):
@@ -942,7 +1396,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             config["source_samples"]["encoding"] = "unsupported"
             with h5py.File(h5_path, "r+") as hf:
                 hf["config_yaml"][()] = yaml.safe_dump(config)
-            with self.assertRaisesRegex(ValueError, "来源标识"):
+            with self.assertRaisesRegex(ValueError, "encoding"):
                 inspect_h5(h5_path)
 
 
@@ -973,9 +1427,7 @@ class PointTargetSceneConfigTests(unittest.TestCase):
             meta = generate_point_target_images.read_sample_meta(
                 scene["h5_path"], scene["sample_idx"]
             )
-            expected = (picmus_root / meta["phantom_path"]).resolve()
-            if not expected.is_file():
-                self.skipTest(f"phantom file unavailable: {expected}")
+            expected = resolve_picmus_path(picmus_root / meta["phantom_path"]).resolve()
             expected_phantoms[scene["id"]] = expected
 
         for scene in scenes:

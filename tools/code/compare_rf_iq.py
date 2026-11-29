@@ -19,6 +19,8 @@ from shared_core.h5_schema import require_h5_schema
 from shared_core.geometry import image_extent_mm
 from tools.shared.rf_beamforming import (
     estimate_stft_frequency_bands,
+    prepare_analytic_rf,
+    read_center_iq,
     rf_mv,
     rf_mv_signed_and_envelope,
     stft_frequency_mv,
@@ -43,8 +45,21 @@ def validate_time_axis(time_axis, sample_count, t0, fs):
         or abs(float(time_axis[0]) - t0) > 1e-9
         or not np.allclose(np.diff(time_axis), 1 / fs, rtol=1e-5, atol=1e-12)
     ):
-        raise ValueError("RF 与 IQ 时间轴不一致")
+        raise ValueError("RF 时间轴与原始 RF 采样设置不一致")
     return time_axis
+
+
+def raw_rf_timing(time_axis, sample_count):
+    axis = np.asarray(time_axis, dtype=np.float64)
+    if axis.ndim != 1 or not 2 <= sample_count <= axis.size:
+        raise ValueError("RF samples exceed or do not fit the configured time axis")
+    t0 = float(axis[0])
+    step = float((axis[sample_count - 1] - t0) / (sample_count - 1))
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("RF 时间轴必须有限且严格递增")
+    fs = 1.0 / step
+    validate_time_axis(axis, sample_count, t0, fs)
+    return fs, t0
 
 
 def main():
@@ -52,38 +67,38 @@ def main():
         description="Compare RF, analytic-RF, IQ and STFT frequency-domain MV from matching EPFL acquisitions",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--h5_path", type=Path, required=True)
+    parser.add_argument("--h5-path", type=Path, required=True)
     rf_source = parser.add_mutually_exclusive_group(required=True)
     rf_source.add_argument(
-        "--rf_root", type=Path, help="Directory containing region/acquisition.npz"
+        "--rf-root", type=Path, help="Directory containing region/acquisition.npz"
     )
-    rf_source.add_argument("--rf_path", type=Path, help="Explicit raw RF NPZ path")
+    rf_source.add_argument("--rf-path", type=Path, help="Explicit raw RF NPZ path")
     parser.add_argument(
-        "--settings_dir", type=Path, default=ROOT / "data/EPFL/settings"
+        "--settings-dir", type=Path, default=ROOT / "data/EPFL/settings"
     )
-    parser.add_argument("--sample_idx", type=int, default=0)
+    parser.add_argument("--sample-idx", type=int, default=0)
     parser.add_argument(
-        "--output_dir", type=Path
+        "--output-dir", type=Path
     )
-    parser.add_argument("--mv_dl", type=float, default=0.01)
-    parser.add_argument("--subarray_ratio", type=float, default=0.25)
-    parser.add_argument("--temporal_win", type=int, default=3)
-    parser.add_argument("--f_number", type=float, default=1.5)
-    parser.add_argument("--no_dynamic_aperture", action="store_true")
-    parser.add_argument("--no_fbss", action="store_true")
+    parser.add_argument("--mv-dl", type=float, default=0.01)
+    parser.add_argument("--subarray-ratio", type=float, default=0.25)
+    parser.add_argument("--temporal-win", type=int, default=3)
+    parser.add_argument("--f-number", type=float, default=1.5)
+    parser.add_argument("--no-dynamic-aperture", action="store_true")
+    parser.add_argument("--no-fbss", action="store_true")
     parser.add_argument("--interp", choices=("linear", "cubic"), default="cubic")
     parser.add_argument("--dr", type=float, default=60.0)
     parser.add_argument(
-        "--display_scale", choices=("independent", "shared"), default="independent"
+        "--display-scale", choices=("independent", "shared"), default="independent"
     )
     parser.add_argument(
-        "--iq_gain",
+        "--iq-gain",
         type=float,
         default=2.0,
         help="IQ amplitude correction for shared display",
     )
     parser.add_argument(
-        "--stft_window",
+        "--stft-window",
         type=int,
         default=16,
         help="Axial STFT window length in RF samples",
@@ -125,38 +140,22 @@ def main():
     )
     with h5py.File(h5_path, "r") as f:
         require_h5_schema(f)
-        iq_fields = ("iq_angles", "iq_fs", "iq_t0", "iq_i", "iq_q", "linear_scale_ref")
-        missing = [name for name in iq_fields if name not in f]
-        if missing:
-            raise ValueError(
-                f"H5 lacks IQ fields required for comparison: {', '.join(missing)}"
-            )
         if args.sample_idx >= len(f["acquisition_id"]):
             parser.error("sample_idx exceeds H5 sample count")
         acquisition = decode_h5_text(f["acquisition_id"][args.sample_idx])
         region = decode_h5_text(f["body_region"][args.sample_idx])
         x = f["x_grid"][:].astype(np.float32)
         z = f["z_grid"][:].astype(np.float32)
-        angles_iq = f["iq_angles"][:]
-        selected = int(np.argmin(np.abs(angles_iq)))
-        angle = float(angles_iq[selected])
-        fs, c, pitch, fc = (float(f[k][()]) for k in ("iq_fs", "c", "pitch", "fc"))
-        t0 = float(f["iq_t0"][args.sample_idx, selected])
-        scale = float(f["linear_scale_ref"][args.sample_idx])
+        c, pitch, fc = (float(f[k][()]) for k in ("c", "pitch", "fc"))
         channel_count = int(f["num_channels"][()])
-        i = (
-            f["iq_i"][args.sample_idx, selected : selected + 1].astype(np.float32)
-            * scale
-        )
-        q = (
-            f["iq_q"][args.sample_idx, selected : selected + 1].astype(np.float32)
-            * scale
-        )
+        i, q, angle, iq_fs, iq_t0 = read_center_iq(f, args.sample_idx, channel_count)
     path = (
         resolve(args.rf_path)
         if args.rf_path
         else resolve(args.rf_root) / region / (acquisition + ".npz")
     )
+    if path.stem.casefold() != acquisition.casefold():
+        raise ValueError(f"RF NPZ 采集 ID {path.stem!r} 与 H5 样本 {acquisition!r} 不一致")
     angles = np.load(settings / "steering_angles.npy")
     angle_idx = int(np.argmin(np.abs(angles - angle)))
     if abs(float(angles[angle_idx]) - angle) > 1e-6:
@@ -179,15 +178,14 @@ def main():
     if np.iscomplexobj(raw_data) or not np.isfinite(raw_data).all():
         raise ValueError("RF data 必须是有限实数数组")
     rf = raw_data[0, angle_idx].T.astype(np.float32, copy=True)
-    time_axis = np.load(settings / "time_axis.npy")
-    validate_time_axis(time_axis, len(rf), t0, fs)
+    rf_fs, rf_t0 = raw_rf_timing(np.load(settings / "time_axis.npy"), len(rf))
     output = ToolOutput("compare_rf_iq", output_root)
     output.log("prepare", f"H5：{h5_path}；样本：{args.sample_idx}。")
     output.log("info", f"RF 输入已验证：{path}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     loading, ratio, temporal_win = args.mv_dl, args.subarray_ratio, args.temporal_win
     dynamic, fbss = not args.no_dynamic_aperture, not args.no_fbss
-    spectral_bands = estimate_stft_frequency_bands(rf, fs, fc, args.stft_window)
+    spectral_bands = estimate_stft_frequency_bands(rf, rf_fs, fc, args.stft_window)
     for threshold, band in spectral_bands.items():
         output.log(
             "info",
@@ -201,10 +199,10 @@ def main():
         x,
         z,
         angle,
-        fs,
+        rf_fs,
         c,
         pitch,
-        t0,
+        rf_t0,
         loading,
         ratio,
         temporal_win,
@@ -216,15 +214,16 @@ def main():
     )
     output.log("progress", f"实 RF MV 完成，用时 {time.time() - start:.1f} s。")
     start = time.time()
+    analytic = prepare_analytic_rf(rf)
     analytic_rf_result = rf_mv(
         rf,
         x,
         z,
         angle,
-        fs,
+        rf_fs,
         c,
         pitch,
-        t0,
+        rf_t0,
         loading,
         ratio,
         temporal_win,
@@ -234,6 +233,7 @@ def main():
         args.interp,
         fbss,
         complex_weights=True,
+        prepared_analytic=analytic,
     )
     output.log("progress", f"解析 RF MV 完成，用时 {time.time() - start:.1f} s。")
     options = SimpleNamespace(
@@ -249,12 +249,12 @@ def main():
     )
     angles_rad = np.array([angle], dtype=np.float32)
     beamformer = build_beamformer(
-        mv.RowDynamicMVBeamformerIQ, z, x, rf.shape[1], pitch, c, fc, fs,
-        t0, angles_rad, options, device,
+        mv.RowDynamicMVBeamformerIQ, z, x, rf.shape[1], pitch, c, fc, iq_fs,
+        iq_t0, angles_rad, options, device,
     )
     with torch.no_grad():
         i_out, q_out, _ = run_beamformer(
-            beamformer, i, q, angles_rad, t0, fs, device
+            beamformer, i, q, angles_rad, iq_t0, iq_fs, device
         )
     iq_result = i_out + 1j * q_out
     stft_results = {}
@@ -265,11 +265,11 @@ def main():
             x,
             z,
             angle,
-            fs,
+            rf_fs,
             fc,
             c,
             pitch,
-            t0,
+            rf_t0,
             loading,
             ratio,
             temporal_win,
@@ -280,6 +280,7 @@ def main():
             dynamic_aperture=dynamic,
             interp=args.interp,
             fbss=fbss,
+            prepared_analytic=analytic,
         )
         output.log(
             "progress",
@@ -354,6 +355,10 @@ def main():
         source_h5=str(h5_path),
         angle_rad=angle,
         channels=rf.shape[1],
+        rf_sampling_frequency_hz=rf_fs,
+        rf_time_origin_sec=rf_t0,
+        iq_sampling_frequency_hz=iq_fs,
+        iq_time_origin_sec=iq_t0,
         aperture="dynamic" if dynamic else "full",
         f_number=args.f_number,
         interpolation=args.interp,
@@ -369,7 +374,7 @@ def main():
         display_reference=(
             "RF MV peak" if args.display_scale == "shared" else "peak of each image"
         ),
-        rf_mv="ordinary MV on signed RF; saved signed RF output, envelope from beamformed RF sampled at dz=c/(2*fs)",
+        rf_mv="ordinary MV on signed RF; dense envelope grid bisects native depth intervals and resamples to z_grid",
         analytic_rf_mv="Hilbert analytic RF covariance and complex weights",
         iq_mv="complex baseband IQ covariance and complex weights",
         stft_fd_mv="local STFT of analytic RF; per-bin complex MV; inverse spectral sum at window center",

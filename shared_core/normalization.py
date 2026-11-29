@@ -20,6 +20,9 @@ def storage_normalization_mode(inputs):
 
 
 def normalization_statistic(real, imag, mode, epsilon=1e-12):
+    target_dtype = np.result_type(np.asarray(real).dtype, np.asarray(imag).dtype, np.float32)
+    real = np.asarray(real, dtype=target_dtype)
+    imag = np.asarray(imag, dtype=target_dtype)
     if mode == "rms":
         return float(np.sqrt(np.mean(real * real + imag * imag) + epsilon))
     if mode == "env_std":

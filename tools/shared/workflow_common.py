@@ -11,13 +11,12 @@ import yaml
 
 from algorithms.shared_core.labels import target_label
 from shared_core.h5_schema import require_h5_schema
-from evaluation.context import load_picmus_context
-from tools.shared.run_output import emit
+from evaluation.context import display_target_paths, load_picmus_context
+from tools.shared.run_output import TOOLS_OUTPUT_ROOT, emit
 
 SAMPLE_HELP = "一个 H5 里可以有多个样本。样本编号就是选择第几帧/第几个场景来成像。"
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLS_OUTPUT_ROOT = ROOT / "tools" / "output"
 
 DATA_DIR = ROOT / "data"
 
@@ -185,9 +184,9 @@ def list_h5_files():
     return [p for p in paths if p.is_file()]
 
 
-def inspect_h5(path):
+def inspect_h5(path, *, sample_idx=None):
     """Execute inspect h5."""
-    from shared_core.data import embedded_config, source_sample_details
+    from shared_core.data import ddc_settings, embedded_config, source_sample_details
 
     with h5py.File(path, "r") as hf:
         require_h5_schema(hf)
@@ -217,8 +216,17 @@ def inspect_h5(path):
         if "rf" in available:
             if "analytic_rf" not in available:
                 available.append("analytic_rf")
-            if "iq" not in available and isinstance(generation.get("input_iq"), dict):
-                available.append("iq")
+            if "iq" not in available:
+                try:
+                    _, _, coefficients, factor, _ = ddc_settings(hf, float(hf["rf_fs"][()]))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    lengths = hf["rf_length"][:]
+                    if sample_idx is not None:
+                        lengths = lengths[sample_idx:sample_idx + 1]
+                    if np.any((lengths > 3 * coefficients.size) & (lengths > factor)):
+                        available.append("iq")
         if not available:
             raise ValueError("H5 未保存可用的 rf、analytic_rf 或 iq 输入")
         default_domain = next((d for d in ("iq", "analytic_rf", "rf") if d in available), available[0])
@@ -279,56 +287,30 @@ def inspect_h5(path):
         for domain in ("rf", "analytic_rf", "iq"):
             algorithm = ground_truth["algorithm"]
             entry = target_domains.get(domain, {}).get(algorithm, {}) if isinstance(target_domains, dict) else {}
-            paths = [entry.get(name) for name in ("db", "envelope") if isinstance(entry, dict) and entry.get(name)]
-            if not paths and domain != "rf" and isinstance(entry, dict):
-                signal = entry.get("signal", {})
-                if isinstance(signal, dict):
-                    paths = [signal.get("real"), signal.get("imag")]
-            gt_by_domain[domain] = bool(paths and all(path and path in hf for path in paths))
+            paths = display_target_paths(domain, entry)
+            gt_by_domain[domain] = bool(paths and all(path in hf and hf[path].shape and hf[path].shape[0] == n for path in paths))
         main_domain = ground_truth["signal_domain"]
         gt = "有" if gt_by_domain.get(main_domain, False) else "无"
         angles = a
         fs = scalar_values[fs_name]
         fc = scalar_values["fc"]
-        samples = config.get("source_samples", [])
-        if isinstance(samples, list):
-            if len(samples) != n:
-                raise ValueError("config_yaml.source_samples 数量必须与 H5 样本数一致")
-            if not all(isinstance(sample, dict) for sample in samples):
-                raise ValueError("config_yaml.source_samples 必须是对象列表")
-            names = [
-                sample.get("id") or sample.get("acquisition_id") for sample in samples
-            ]
-            if any(name is None or not str(name).strip() for name in names):
-                raise ValueError(
-                    "config_yaml.source_samples 每个样本都必须包含 id 或 acquisition_id"
-                )
-            names = [str(name) for name in names]
-            in_vivo = [
-                sample.get("phantom_mode") == "in_vivo"
-                or sample.get("phantom_source") == "in_vivo"
-                for sample in samples
-            ]
-        elif (
-            isinstance(samples, dict)
-            and samples.get("encoding") in ("root_labels", "root_labels_with_path_template")
-            and samples.get("count") == n
-        ):
-            id_dataset = str(samples["acquisition_id_dataset"])
-            if id_dataset not in hf or hf[id_dataset].shape != (n,):
-                raise ValueError("EPFL 紧凑样本元数据缺少有效 acquisition_id 标签")
-            names = [
-                str(value.decode("utf-8") if isinstance(value, bytes) else value)
-                for value in hf[id_dataset][:]
-            ]
-            dataset = config["dataset"]
-            in_vivo = [
-                (sample.get("phantom_mode") or samples.get("phantom_mode") or dataset.get("phantom_mode")) == "in_vivo"
-                or (sample.get("phantom_source") or samples.get("phantom_source") or dataset.get("phantom_source")) == "in_vivo"
-                for sample in source_sample_details(samples, n)
-            ]
-        else:
-            raise ValueError("H5 必须声明每个样本的来源标识")
+        samples = config.get("source_samples")
+        if not isinstance(samples, dict):
+            raise ValueError("config_yaml.source_samples 必须是 schema v3 来源映射")
+        sample_details = source_sample_details(samples, n)
+        id_dataset = str(samples["acquisition_id_dataset"])
+        if id_dataset not in hf or hf[id_dataset].shape != (n,):
+            raise ValueError("紧凑样本元数据缺少有效 acquisition_id 标签")
+        names = [
+            str(value.decode("utf-8") if isinstance(value, bytes) else value)
+            for value in hf[id_dataset][:]
+        ]
+        dataset = config["dataset"]
+        in_vivo = [
+            (sample.get("phantom_mode") or samples.get("phantom_mode") or dataset.get("phantom_mode")) == "in_vivo"
+            or (sample.get("phantom_source") or samples.get("phantom_source") or dataset.get("phantom_source")) == "in_vivo"
+            for sample in sample_details
+        ]
     return {
         "n": n,
         "a": a,
@@ -348,9 +330,15 @@ def inspect_h5(path):
     }
 
 
-def sample_can_be_evaluated(h5_path, sample_idx):
-    context = load_picmus_context(h5_path, sample_idx)
+def sample_can_be_evaluated(h5_path, sample_idx, *, signal_domain=None):
+    context = load_picmus_context(h5_path, sample_idx, signal_domain=signal_domain)
     return context is not None and context["meta"]["has_gt"]
+
+
+def supported_signal_domain(preferred, info):
+    if preferred not in ("iq", "rf", "analytic_rf"):
+        raise ValueError(f"不支持的 signal_domain={preferred!r}")
+    return preferred if preferred in info["domains"] else info["default_domain"]
 
 
 def choose_h5():

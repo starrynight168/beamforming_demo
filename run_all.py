@@ -38,6 +38,11 @@ def parse_args():
 def main():
     """Run the command-line workflow."""
     args = parse_args()
+    if any(
+        argument == "--scene" or argument.startswith("--scene=")
+        for argument in args.extra_algorithm_args
+    ):
+        raise ValueError("run_all selects scenes with --only; do not pass --scene")
     config = load_comparison_config(resolve_path(args.config))
     all_scenes = scene_ids(config)
     scenes = (

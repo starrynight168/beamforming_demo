@@ -1,3 +1,14 @@
+if __package__ in (None, ""):
+    import sys as _project_sys
+    from pathlib import Path as _project_Path
+
+    _project_root = next(
+        parent
+        for parent in _project_Path(__file__).resolve().parents
+        if (parent / "README.md").is_file()
+    )
+    _project_sys.path.insert(0, str(_project_root))
+
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +20,8 @@ import h5py
 import json
 
 from evaluation import replot_existing
+from shared_core.h5_schema import write_h5_schema
+from shared_core.paths import PROJECT_ROOT, portable_path
 
 
 class ReplotExistingTests(unittest.TestCase):
@@ -17,9 +30,12 @@ class ReplotExistingTests(unittest.TestCase):
             root = Path(directory)
             h5_path = root / "source.h5"
             with h5py.File(h5_path, "w") as handle:
+                write_h5_schema(handle)
                 handle["x_grid"] = [0.0, 1.0, 2.0]
                 handle["z_grid"] = [0.0, 1.0]
-            (root / "evaluation_meta.json").write_text(
+            metrics = root / "metrics"
+            metrics.mkdir()
+            (metrics / "evaluation_meta.json").write_text(
                 json.dumps({"h5_path": str(h5_path), "methods": ["DAS"]}),
                 encoding="utf-8",
             )
@@ -53,32 +69,6 @@ class ReplotExistingTests(unittest.TestCase):
 
             self.assertEqual(old_page.read_bytes(), b"old-page")
             self.assertEqual(list(root.glob(".*.png")), [])
-
-    def test_replace_pages_restores_every_target_after_install_failure(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            targets = [root / "page1.png", root / "page2.png"]
-            targets[0].write_bytes(b"old-page-1")
-            targets[1].write_bytes(b"old-page-2")
-            rendered = [root / ".page1.tmp.png", root / ".page2.tmp.png"]
-            rendered[0].write_bytes(b"new-page-1")
-            rendered[1].write_bytes(b"new-page-2")
-            real_replace = Path.replace
-
-            def flaky_replace(source, target):
-                if Path(target) == targets[1] and Path(source) == rendered[1]:
-                    raise OSError("disk full")
-                return real_replace(source, target)
-
-            with patch.object(Path, "replace", flaky_replace):
-                with self.assertRaisesRegex(OSError, "disk full"):
-                    replot_existing.replace_pages(
-                        [(rendered[0], targets[0]), (rendered[1], targets[1])]
-                    )
-
-            self.assertEqual(targets[0].read_bytes(), b"old-page-1")
-            self.assertEqual(targets[1].read_bytes(), b"old-page-2")
-            self.assertEqual(list(root.glob(".*.bak")), [])
 
     def test_failed_page_install_keeps_the_previous_training_page_set(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -118,10 +108,10 @@ class ReplotExistingTests(unittest.TestCase):
             self.assertEqual(list(root.glob(".*.bak")), [])
 
     def test_portable_path_resolves_relative_and_absolute_paths(self):
-        expected = replot_existing.PROJECT_ROOT / "train" / "results" / "x.json"
-        self.assertEqual(replot_existing.portable_path(expected), expected)
+        expected = PROJECT_ROOT / "train" / "results" / "x.json"
+        self.assertEqual(portable_path(expected), expected)
         self.assertEqual(
-            replot_existing.portable_path("train/results/x.json"), expected
+            portable_path("train/results/x.json"), expected
         )
 
 

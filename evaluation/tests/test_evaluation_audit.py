@@ -26,14 +26,19 @@ from evaluation.context import (
     picmus_reference_path,
     read_phantom,
     read_sample_meta,
+    validate_picmus_geometry,
 )
 from evaluation.metrics import picmus_distortion_pass, target_resolution
+from shared_core.images import RF_ENVELOPE_OPERATION, RF_IMAGING_GRID_SUBDIVISIONS
+from shared_core.paths import resolve_picmus_path
 from evaluation.evaluate import (
     main as evaluate_main,
 )
 from evaluation.plot_metrics import (
     build_page_method_colors,
     infer_repeat_references,
+    is_reference_method,
+    method_sort_key,
     save_lateral_profile_plot,
 )
 from evaluation.plot_metrics import (
@@ -50,6 +55,62 @@ from evaluation.tests.picmus_fixtures import (
 
 
 class EvaluationInputTests(unittest.TestCase):
+    def test_picmus_path_prefers_canonical_spelling_and_requires_a_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            preferred = Path(directory) / "resolution_distortion.hdf5"
+            alternate = Path(directory) / "resolution_distorsion.hdf5"
+            alternate.touch()
+            self.assertEqual(resolve_picmus_path(preferred), alternate)
+            preferred.touch()
+            self.assertEqual(resolve_picmus_path(alternate), preferred)
+            preferred.unlink()
+            alternate.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "distortion.*distorsion"):
+                resolve_picmus_path(preferred)
+
+    def test_picmus_path_resolves_mixed_directory_and_filename_spelling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "resolution_distortion_archive" / "resolution_distortion"
+            folder.mkdir(parents=True)
+            mixed = folder / "resolution_distorsion_simu_phantom.hdf5"
+            mixed.touch()
+
+            self.assertEqual(resolve_picmus_path(mixed), mixed)
+            self.assertEqual(resolve_picmus_path(folder / "resolution_distortion_simu_phantom.hdf5"), mixed)
+
+    def test_distortion_geometry_rejects_unsampled_inner_windows(self):
+        phantom = read_phantom(picmus_reference_path("resolution_distortion", "simulation"))
+        x_mm = np.arange(-25.0, 26.0)
+        z_mm = np.arange(5.5, 56.0)
+
+        with self.assertRaisesRegex(ValueError, "distortion_inner:1"):
+            validate_picmus_geometry(
+                phantom, "resolution_distortion", "simulation", x_mm, z_mm, 1.8, 0.2
+            )
+
+    def test_resolution_geometry_rejects_target_windows_without_samples(self):
+        targets = [
+            {"x_mm": -45.0 + 5.0 * index, "z_mm": 0.0}
+            for index in range(20)
+        ]
+        phantom = {
+            "lateral_resolution_mm": 0.1,
+            "axial_resolution_mm": 0.1,
+            "resolution_targets": targets,
+        }
+        grid = np.array([-1000.0, 1000.0])
+
+        with self.assertRaisesRegex(ValueError, "缺少 PICMUS 分辨率目标采样点"):
+            validate_picmus_geometry(
+                phantom,
+                "resolution_distortion",
+                "simulation",
+                grid,
+                grid,
+                1.8,
+                0.2,
+            )
+
     def test_method_loader_uses_root_algorithm_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -216,11 +277,113 @@ class EvaluationInputTests(unittest.TestCase):
             self.assertEqual(meta["signal_domains"], ["rf"])
             self.assertEqual(resolve_signal_domain(None, meta["signal_domains"]), "rf")
 
+    def test_metrics_use_target_for_requested_signal_domain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = write_picmus_sample(root)
+            with h5py.File(path, "r+") as handle:
+                config = yaml.safe_load(handle["config_yaml"][()])
+                targets = config["generation"]["training_targets"]["domain_targets"]
+                targets["analytic_rf"] = {"mv": {"signal": {"real": "/partial"}}}
+                targets["rf"] = {"mv": {"db": "/mv_iq_db", "kind": "image_reference"}}
+                handle["config_yaml"][()] = yaml.safe_dump(config)
+                handle["partial"] = np.zeros((1, 1, 201, 201))
+
+            cases = (("analytic_rf", False), ("rf", True))
+            for domain, has_gt in cases:
+                with self.subTest(domain=domain):
+                    context = load_picmus_context(path, 0, signal_domain=domain)
+                    self.assertNotIn("signal_domain", context)
+                    self.assertEqual(context["meta"]["signal_domain"], "iq")
+                    self.assertEqual(context["meta"]["has_gt"], has_gt)
+                    comparison = root / "comparison.npy"
+                    np.save(comparison, np.zeros((1 + has_gt, 201, 201)))
+                    output = root / domain
+                    argv = [
+                        "evaluate.py", "--h5_path", str(path), "--comparison_npy", str(comparison),
+                        "--signal_domain", domain, "--methods", "DAS", "--out_dir", str(output),
+                    ]
+                    with patch.object(sys, "argv", argv):
+                        evaluate_main()
+                    report = json.loads((output / "evaluation_meta.json").read_text(encoding="utf-8"))
+                    self.assertEqual(report["has_gt"], has_gt)
+                    self.assertEqual(report["methods"], ["GT", "DAS"] if has_gt else ["DAS"])
+
+    def test_run_one_checks_picmus_and_gt_in_the_requested_rf_domain(self):
+        import run_one
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = write_picmus_sample(root, domain="iq")
+            with h5py.File(path, "r+") as handle:
+                config = yaml.safe_load(handle["config_yaml"][()])
+                targets = config["generation"]["training_targets"]["domain_targets"]
+                del handle["mv_iq_db"]
+                handle["mv_iq_db"] = np.zeros((0, 1, 201, 201))
+                handle["rf_reference"] = np.zeros((1, 1, 201, 201))
+                targets["rf"] = {"mv": {"db": "/rf_reference", "kind": "image_reference"}}
+                handle["config_yaml"][()] = yaml.safe_dump(config)
+            scene = {"id": "requested", "h5_path": str(path), "sample_idx": 0}
+            config_path = root / "scene.yaml"
+            config_path.write_text(yaml.safe_dump({
+                "algorithms": ["das"],
+                "params": {"signal_domain": "rf"},
+                "scenes": [scene],
+            }), encoding="utf-8")
+            args = SimpleNamespace(
+                config=str(config_path), scene="requested", algorithms=None,
+                output_root=str(root / "reconstruction"), python_exe=sys.executable,
+                no_evaluate=False, no_individual_images=True, keep_existing=False,
+                extra_algorithm_args=[],
+            )
+            with (
+                patch.object(run_one, "parse_args", return_value=args),
+                patch.object(run_one, "load_picmus_context", wraps=load_picmus_context) as context,
+                patch.object(run_one, "scene_has_gt", wraps=run_one.scene_has_gt) as has_gt,
+                patch.object(run_one, "run_subprocess", return_value=SimpleNamespace(returncode=1)) as process,
+                self.assertRaisesRegex(RuntimeError, "Algorithm failed or output missing"),
+            ):
+                run_one.main()
+            context.assert_called_once_with(path, 0, signal_domain="rf")
+            has_gt.assert_called_once_with(scene, "rf")
+            process.assert_called_once()
+
+    def test_metrics_default_to_stored_rf_before_validating_primary_iq_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = write_picmus_sample(root, domain="rf")
+            with h5py.File(path, "r+") as handle:
+                config = yaml.safe_load(handle["config_yaml"][()])
+                generation = config["generation"]
+                generation["ground_truth"]["signal_domain"] = "iq"
+                generation["training_targets"]["domain_targets"]["iq"] = {"mv": {"db": "/truncated"}}
+                handle["truncated"] = np.zeros((0, 1, 201, 201))
+                handle["config_yaml"][()] = yaml.safe_dump(config)
+            comparison = root / "comparison.npy"
+            np.save(comparison, np.zeros((2, 201, 201)))
+            output = root / "metrics"
+            argv = ["evaluate.py", "--h5_path", str(path), "--comparison_npy", str(comparison),
+                    "--methods", "DAS", "--out_dir", str(output)]
+            with patch.object(sys, "argv", argv):
+                evaluate_main()
+            report = json.loads((output / "evaluation_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual((report["signal_domain"], report["has_gt"]), ("rf", True))
+
     def test_page_model_colors_distinguish_same_prefix_models(self):
         colors = build_page_method_colors(["PTQ W4", "PTQ W8", "QAT", "QAT8"])
 
         self.assertNotEqual(colors["PTQ W4"], colors["PTQ W8"])
         self.assertNotEqual(colors["QAT"], colors["QAT8"])
+
+    def test_reference_methods_share_matching_and_sort_order(self):
+        methods = ["FDMAS", "gcfmv", "MV", "DAS", "QAT"]
+
+        self.assertEqual(
+            sorted(methods, key=method_sort_key),
+            ["DAS", "MV", "gcfmv", "FDMAS", "QAT"],
+        )
+        self.assertTrue(is_reference_method("F-DMAS"))
+        self.assertFalse(is_reference_method("QAT"))
 
     def test_non_picmus_sample_skips_without_reading_comparison(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -508,14 +671,44 @@ class EvaluationInputTests(unittest.TestCase):
                     "config_yaml",
                     data=yaml.safe_dump({
                         "dataset": [],
-                        "generation": {"storage": {"inputs": {"iq": {"dtype": "float32", "normalization": "none"}}},
-                                       "ground_truth": {"signal_domain": "iq", "algorithm": "mv"},
-                                       "training_targets": {"domain_targets": {"iq": {"mv": {}}}}},
-                        "source_samples": [{"id": "sample"}],
+                        "schema_version": 3,
+                        "generation": {
+                            "reconstruction_config": {
+                                "reconstruction": {}, "algorithm_params": {},
+                                "outputs": {}, "storage": {}, "compression": {},
+                            },
+                            "storage": {"inputs": {"iq": {"dtype": "float32", "normalization": "none"}}},
+                            "ground_truth": {"signal_domain": "iq", "algorithm": "mv"},
+                            "training_targets": {"domain_targets": {"iq": {"mv": {}}}},
+                        },
+                        "source_samples": {
+                            "encoding": "root_labels", "count": 1,
+                            "acquisition_id_dataset": "/acquisition_id", "records": [{"id": "sample"}],
+                        },
                     }),
                 )
 
             with self.assertRaisesRegex(ValueError, "dataset must be a mapping"):
+                read_sample_meta(path, sample_idx=0)
+
+    def test_sample_metadata_rejects_legacy_list_and_metadata_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_picmus_sample(Path(directory))
+            with h5py.File(path, "r+") as handle:
+                config = yaml.safe_load(handle["config_yaml"][()])
+                config["schema_version"] = 2
+                config["source_samples"] = [{"id": "renamed_sample"}]
+                del handle["config_yaml"]
+                handle["config_yaml"] = yaml.safe_dump(config)
+            with self.assertRaisesRegex(ValueError, "schema_version=3"):
+                read_sample_meta(path, sample_idx=0)
+
+            with h5py.File(path, "r+") as handle:
+                config = yaml.safe_load(handle["config_yaml"][()])
+                config["schema_version"] = 3
+                del handle["config_yaml"]
+                handle["config_yaml"] = yaml.safe_dump(config)
+            with self.assertRaisesRegex(ValueError, "schema v3 mapping"):
                 read_sample_meta(path, sample_idx=0)
 
     def test_sample_metadata_rejects_truncated_ground_truth(self) -> None:
@@ -529,40 +722,61 @@ class EvaluationInputTests(unittest.TestCase):
             }
             with h5py.File(path, "w") as handle:
                 handle["h5_schema_version"] = 3
+                handle["acquisition_id"] = np.array([b"sample0", b"sample1"])
                 handle.create_dataset("iq_i", data=np.zeros((2, 1, 1, 1)))
                 handle.create_dataset("iq_fs", data=20e6)
                 handle.create_dataset("mv_iq_db", data=np.zeros((1, 1, 2, 2)))
                 handle.create_dataset(
                     "config_yaml",
                     data=yaml.safe_dump({
+                        "schema_version": 3,
                         "generation": {
+                            "reconstruction_config": {
+                                "reconstruction": {}, "algorithm_params": {},
+                                "outputs": {}, "storage": {}, "compression": {},
+                            },
                             "storage": {"inputs": {"iq": {"dtype": "float32", "normalization": "none"}}},
                             "ground_truth": {"signal_domain": "iq", "algorithm": "mv"},
                             "training_targets": {"domain_targets": {"iq": {"mv": {"db": "/mv_iq_db"}}}},
                         },
-                        "source_samples": [sample_meta, sample_meta],
+                        "source_samples": {
+                            "encoding": "root_labels", "count": 2,
+                            "acquisition_id_dataset": "/acquisition_id",
+                            "records": [sample_meta, sample_meta],
+                        },
                     }),
                 )
-            with self.assertRaisesRegex(ValueError, "样本数必须与 iq_i 一致"):
+            with self.assertRaisesRegex(ValueError, "样本数必须与 acquisition_id 一致"):
                 read_sample_meta(path, sample_idx=1)
             with h5py.File(path, "r+") as handle:
                 del handle["mv_iq_db"]
                 handle["mv_iq_db"] = 0.0
-            with self.assertRaisesRegex(ValueError, "样本数必须与 iq_i 一致"):
+            with self.assertRaisesRegex(ValueError, "样本数必须与 acquisition_id 一致"):
                 read_sample_meta(path, sample_idx=1)
 
     def test_sample_metadata_supports_rf_only_h5_and_rf_display_target(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "rf_only.h5"
             config = {
+                "schema_version": 3,
                 "dataset": {"phantom_mode": "in_vivo", "phantom_source": "in_vivo"},
                 "source_samples": {"encoding": "root_labels_with_path_template", "count": 1,
                                    "acquisition_id_dataset": "/acquisition_id",
                                    "phantom_mode": "in_vivo", "phantom_source": "in_vivo"},
                 "generation": {
+                    "reconstruction_config": {
+                        "reconstruction": {}, "algorithm_params": {}, "outputs": {},
+                        "storage": {}, "compression": {},
+                    },
                     "storage": {"inputs": {"rf": {"dtype": "float32", "normalization": "none"}}},
                     "ground_truth": {"algorithm": "mv", "signal_domain": "rf"},
-                    "training_targets": {"domain_targets": {"rf": {"mv": {"db": "/mv_rf_db"}}}},
+                    "training_targets": {
+                        "domain_targets": {"rf": {"mv": {"db": "/mv_rf_db"}}},
+                        "rf_envelope_method": {
+                            "operation": RF_ENVELOPE_OPERATION,
+                            "non_fdmas_min_native_interval_subdivisions": RF_IMAGING_GRID_SUBDIVISIONS,
+                        },
+                    },
                 },
             }
             with h5py.File(path, "w") as handle:
@@ -589,6 +803,13 @@ class EvaluationInputTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "config_yaml.evaluation must be a mapping"):
                 picmus_distortion_z_offset_mm(path, "simulation")
+
+            with h5py.File(path, "r+") as handle:
+                del handle["config_yaml"]
+                handle.create_dataset(
+                    "config_yaml", data=b"evaluation:\n  picmus_distortion_z_offset_mm: 1.25\n"
+                )
+            self.assertEqual(picmus_distortion_z_offset_mm(path, "simulation"), 1.25)
 
     def test_evaluation_and_plotting_smoke(self):
         project_root = Path(__file__).resolve().parents[2]
@@ -830,6 +1051,22 @@ class PlotOutputTests(unittest.TestCase):
                 plot_main()
             self.assertFalse(roi_path.exists())
 
+    def test_profile_render_failure_keeps_published_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing = root / "point_profile.png"
+            existing.write_bytes(b"previous figure")
+            grid = np.linspace(-5.0, 5.0, 21)
+            with (
+                patch("evaluation.plot_metrics.save_figure", side_effect=OSError("render failed")),
+                self.assertRaisesRegex(OSError, "render failed"),
+            ):
+                save_lateral_profile_plot(
+                    root, np.zeros((1, 21, 21)), grid, grid, rois=[],
+                    targets=[{"x_mm": 0.0, "z_mm": 0.0}], methods=["DAS"],
+                )
+            self.assertEqual(existing.read_bytes(), b"previous figure")
+
     def test_point_profile_uses_peak_inside_target_window_as_reference(self) -> None:
         from matplotlib.axes import Axes
 
@@ -930,6 +1167,25 @@ class PlotOutputTests(unittest.TestCase):
                 )
 
             self.assertEqual([path.read_bytes() for path in existing], [b"keep"] * 3)
+
+    def test_load_picmus_context_serializes_resolved_distortion_phantom_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            h5_path = write_picmus_sample(
+                Path(directory),
+                mode="resolution_distortion",
+                source="simulation",
+            )
+            update_sample_metadata(
+                h5_path,
+                phantom_path="database/simulation/resolution_distortion/resolution_distortion_simu_phantom.hdf5",
+            )
+            context = load_picmus_context(h5_path, 0, phantom_path="auto")
+        self.assertIsNotNone(context)
+        self.assertTrue(Path(context["phantom_path"]).is_file())
+        self.assertTrue(
+            "resolution_distorsion" in context["phantom_path"]
+            or "resolution_distortion" in context["phantom_path"]
+        )
 
 
 if __name__ == "__main__":

@@ -1,3 +1,14 @@
+if __package__ in (None, ""):
+    import sys as _project_sys
+    from pathlib import Path as _project_Path
+
+    _project_root = next(
+        parent
+        for parent in _project_Path(__file__).resolve().parents
+        if (parent / "README.md").is_file()
+    )
+    _project_sys.path.insert(0, str(_project_root))
+
 import contextlib
 import importlib
 import io
@@ -124,3 +135,6 @@ class AlgorithmSignalEntryTests(unittest.TestCase):
         db=beamformed_image_db(real,np.zeros_like(real),dense,z,5e6,False,.5,'rf')
         self.assertEqual(db.shape,(5,3))
         self.assertTrue(np.isfinite(db).all())
+
+if __name__ == "__main__":
+    unittest.main()

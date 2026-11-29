@@ -39,18 +39,8 @@ TICK_LENGTH = 3.5
 LINE_WIDTH = 1.1
 MARKER_SIZE = 3.2
 
-# Canvas presets.  Figures with a bespoke layout may still pass an explicit
-# ``figsize``; the presets are the default vocabulary for new plots.
-FIGSIZE_SINGLE = (3.54, 2.60)
+# Shared two-panel figure size.
 FIGSIZE_DOUBLE = (7.16, 3.40)
-FIGSIZE_WIDE = (9.5, 3.4)
-FIGSIZE_TALL = (7.16, 5.25)
-CANVAS = {
-    "single": FIGSIZE_SINGLE,
-    "double": FIGSIZE_DOUBLE,
-    "wide": FIGSIZE_WIDE,
-    "tall": FIGSIZE_TALL,
-}
 
 # Method colours shared by paper and evaluation figures.
 METHOD_COLORS = {
@@ -249,7 +239,11 @@ def check_figure_glyphs(
         content = text.get_text()
         if not content:
             continue
-        chain = tuple(text.get_fontfamily()) or _family_chain(families)
+        chain = (
+            _family_chain(families)
+            if families is not None
+            else (tuple(text.get_fontfamily()) or _family_chain(None))
+        )
         chains.update(chain)
         for char in find_missing_glyphs(
             content,
@@ -453,19 +447,6 @@ def draw_gray_image(
     return axis.imshow(image, **options)
 
 
-def style_legend(legend, *, fontsize: float | None = None) -> None:
-    """Normalise a legend created with per-call settings."""
-
-    legend.set_frame_on(True)
-    frame = legend.get_frame()
-    frame.set_edgecolor("black")
-    frame.set_facecolor("white")
-    frame.set_alpha(1.0)
-    if fontsize is not None:
-        for text in legend.get_texts():
-            text.set_fontsize(fontsize)
-
-
 def panel_label(
     axis: plt.Axes,
     letter: str,
@@ -508,9 +489,13 @@ def save_figure(
     """
 
     path = Path(path)
+    supported_formats = {
+        ext.lower() for ext in fig.canvas.get_supported_filetypes()
+    }
+    suffix = path.suffix.lstrip(".")
+    has_format_suffix = suffix.lower() in supported_formats
     if formats is None:
-        suffix = path.suffix.lstrip(".")
-        formats = (suffix,) if suffix else profile.formats
+        formats = (suffix,) if has_format_suffix else profile.formats
     if not formats:
         raise ValueError("no output format selected")
 
@@ -519,7 +504,11 @@ def save_figure(
     try:
         check_figure_glyphs(fig)
         for extension in formats:
-            target = path.with_suffix(f".{extension.lstrip('.')}")
+            clean_extension = extension.lstrip(".")
+            if has_format_suffix:
+                target = path.with_suffix(f".{clean_extension}")
+            else:
+                target = path.with_name(f"{path.name}.{clean_extension}")
             temporary = target.with_name(
                 f".{target.stem}.{uuid.uuid4().hex}{target.suffix}"
             )
@@ -542,16 +531,12 @@ def save_figure(
 
 __all__ = [
     "AXES_LINE_WIDTH",
-    "CANVAS",
     "CJK_FONT_FAMILY",
     "DIAGNOSTIC",
     "DIAGNOSTIC_DPI",
     "FONT_FAMILY",
     "FONT_SIZE",
     "FIGSIZE_DOUBLE",
-    "FIGSIZE_SINGLE",
-    "FIGSIZE_TALL",
-    "FIGSIZE_WIDE",
     "LINE_WIDTH",
     "MARKER_SIZE",
     "METHOD_COLORS",
@@ -571,5 +556,4 @@ __all__ = [
     "require_glyphs",
     "save_figure",
     "style_axes",
-    "style_legend",
 ]

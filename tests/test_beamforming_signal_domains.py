@@ -10,7 +10,7 @@ from scipy.signal import filtfilt, firwin, hilbert, resample_poly
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from algorithms import mv
-from shared_core.signals import rf_to_analytic, rf_to_iq
+from shared_core.signals import rf_tensor_to_iq, rf_to_analytic, rf_to_iq
 
 
 class SignalConversionTests(unittest.TestCase):
@@ -55,6 +55,26 @@ class SignalConversionTests(unittest.TestCase):
             rf_to_iq(source, 20e6, 12e6, 0.0, coefficients)
         with self.assertRaisesRegex(ValueError, "positive integer"):
             rf_to_iq(source, 20e6, 5e6, 0.0, coefficients, 1.5)
+
+    def test_numpy_and_tensor_iq_paths_share_filter_constraints(self):
+        source = np.ones((1, 24, 1), dtype=np.float32)
+        converters = (
+            lambda fc, coefficients: rf_to_iq(source, 20e6, fc, 0.0, coefficients),
+            lambda fc, coefficients: rf_tensor_to_iq(
+                torch.from_numpy(source), 20e6, fc, 0.0, coefficients
+            ),
+        )
+
+        for convert in converters:
+            with self.subTest(converter=convert):
+                with self.assertRaisesRegex(ValueError, "fc < fs/2"):
+                    convert(12e6, firwin(8, 0.3))
+                with self.assertRaisesRegex(ValueError, "lpf_coeffs"):
+                    convert(5e6, [0.5])
+                with self.assertRaisesRegex(ValueError, "lpf_coeffs"):
+                    convert(5e6, [True, True])
+                with self.assertRaisesRegex(ValueError, "filtfilt padding"):
+                    convert(5e6, firwin(8, 0.3))
 
 
 class MVSignalDomainTests(unittest.TestCase):

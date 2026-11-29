@@ -52,6 +52,7 @@ def emit(run_dir, stage, message, *, flush=True):
 def run_process(command, cwd, run_dir):
     environment = os.environ.copy()
     environment["PYTHONUNBUFFERED"] = "1"
+    environment["PYTHONIOENCODING"] = "utf-8"
     process = subprocess.Popen(
         command,
         cwd=cwd,
@@ -64,10 +65,11 @@ def run_process(command, cwd, run_dir):
         bufsize=1,
     )
     if process.stdout is not None:
-        for line in process.stdout:
-            message = line.rstrip("\r\n")
-            if message:
-                emit(run_dir, "progress", message)
+        with process.stdout as stream:
+            for line in stream:
+                message = line.rstrip("\r\n")
+                if message:
+                    emit(run_dir, "progress", message)
     return process.wait()
 
 

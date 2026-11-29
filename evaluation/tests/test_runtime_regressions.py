@@ -23,6 +23,7 @@ from evaluation.tests.picmus_fixtures import (
     write_picmus_sample,
 )
 from evaluation.evaluate import load_method_names
+from evaluation.plot_metrics import build_page_method_colors
 from run_one import (
     can_reuse_existing,
     run_evaluation,
@@ -276,6 +277,10 @@ class WizardFlowTests(unittest.TestCase):
                 handle["mv_iq_db"] = np.zeros((1, 1, 2, 5), dtype=np.float32)
                 handle["config_yaml"] = yaml.safe_dump(
                     {
+                        "dataset": {
+                            "phantom_mode": "in_vitro",
+                            "phantom_source": "in_vitro",
+                        },
                         "generation": {
                             "storage": {
                                 "inputs": {"iq": {"dtype": "float32", "normalization": "none"}},
@@ -286,9 +291,12 @@ class WizardFlowTests(unittest.TestCase):
                                 "domain_targets": {"iq": {"mv": {"db": "/mv_iq_db"}}}
                             },
                         },
-                        "source_samples": [
-                            {"acquisition_id": "sample", "phantom_mode": "in_vitro"}
-                        ]
+                        "source_samples": {
+                            "encoding": "root_labels",
+                            "count": 1,
+                            "acquisition_id_dataset": "/acquisition_id",
+                            "records": [{"acquisition_id": "sample", "phantom_mode": "in_vitro"}],
+                        }
                     }
                 )
 
@@ -303,6 +311,17 @@ class BeamformingEdgeTests(unittest.TestCase):
         for window in ("tukey", "hann", "hamming", "blackman", "kaiser"):
             values = aperture_window_1d(2, window, torch.device("cpu"))
             self.assertTrue(torch.equal(values, torch.ones_like(values)), window)
+
+    def test_build_page_method_colors_avoids_duplicate_colors(self):
+        for methods in (
+            ["FP32", "PTQ W4", "PTQ W8"],
+            ["FP32", "MBAN"],
+            ["roi05", "QAT", "m0", "m1"],
+        ):
+            with self.subTest(methods=methods):
+                colors = build_page_method_colors(methods)
+                normalized = [color.lower() for color in colors.values()]
+                self.assertEqual(len(normalized), len(set(normalized)))
 
 
 if __name__ == "__main__":

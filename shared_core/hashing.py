@@ -7,6 +7,8 @@ def sha256_bytes(value):
 
 
 def sha256_file(path, chunk_size=8 * 1024 * 1024):
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer")
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
         for chunk in iter(lambda: stream.read(chunk_size), b""):

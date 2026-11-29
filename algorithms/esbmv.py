@@ -18,7 +18,7 @@ from algorithms.shared_core.common import (
     resolve_device,
     closed_unit_interval_float,
     beamforming_depth_grid,
-    beamformed_image_db,
+    beamformed_image,
     nonnegative_int,
     prepare_beamforming_input,
     print_physical_summary,
@@ -107,7 +107,7 @@ def main(argv=None):
     )
     sample = input_data.sample
     c, fc, fs, pitch, n_elem = (
-        sample.c,
+        sample.c if args.c is None else args.c,
         sample.fc,
         sample.fs,
         sample.pitch,
@@ -181,7 +181,9 @@ def main(argv=None):
         fs,
         device,
     )
-    mv_db = beamformed_image_db(i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain)
+    envelope, mv_db = beamformed_image(
+        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
+    )
     mv_db = validate_db_output(mv_db, (height, width), METHOD_NAME)
 
     # ========== 生成图标题(所有参数简写) ==========
@@ -223,6 +225,7 @@ def main(argv=None):
         METHOD_NAME,
         title_params,
         dt,
+        linear_envelope=envelope,
     )
 
     print(f"  GPU Time: {dt:.2f}s | Saved -> {METHOD_NAME}")

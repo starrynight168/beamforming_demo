@@ -25,10 +25,10 @@ from evaluation.context import (
     resolve,
 )
 from evaluation.metrics import (
+    PICMUS_DISTORTION_HALF_WIDTH_MM,
     TARGET_MIN_PROMINENCE_DB,
     build_square_label_map,
     contrast_roi_metrics,
-    db_to_display,
     db_to_envelope,
     local_ssim,
     mean_or_nan,
@@ -38,6 +38,7 @@ from evaluation.metrics import (
     standard_speckle_quality,
     target_resolution,
 )
+from shared_core.images import db_to_display
 from shared_core.paths import relative_path
 
 
@@ -238,32 +239,30 @@ def rows_for_method_index(rows, method, index_key):
     return out
 
 
-def speckle_penalty_for_method(roi_rows, method):
-    """Execute speckle penalty for method."""
-    passes = [
-        row["speckle_pass"]
-        for row in roi_rows
-        if row.get("method") == method and "speckle_pass" in row and np.isfinite(row["speckle_pass"])
+def _pass_values(rows, method, field):
+    return [
+        row[field]
+        for row in rows
+        if row.get("method") == method and field in row and np.isfinite(row[field])
     ]
-    if not passes:
+
+
+def _pass_penalty(values):
+    if not values:
         return np.nan
-    return -40.0 if any(value < PASS_THRESHOLD for value in passes) else 0.0
+    return -40.0 if any(value < PASS_THRESHOLD for value in values) else 0.0
+
+
+def speckle_penalty_for_method(roi_rows, method):
+    """Return the official PICMUS speckle penalty."""
+    return _pass_penalty(_pass_values(roi_rows, method, "speckle_pass"))
 
 
 def distortion_penalty_for_method(target_rows, method, source):
     """Return the official PICMUS simulated distortion penalty."""
     if source != "simulation":
         return np.nan
-    passes = [
-        row["distortion_pass"]
-        for row in target_rows
-        if row.get("method") == method
-        and "distortion_pass" in row
-        and np.isfinite(row["distortion_pass"])
-    ]
-    if not passes:
-        return np.nan
-    return -40.0 if any(value < PASS_THRESHOLD for value in passes) else 0.0
+    return _pass_penalty(_pass_values(target_rows, method, "distortion_pass"))
 
 
 def build_resolution_group_rows(target_rows, source, target_count, methods):
@@ -276,13 +275,9 @@ def build_resolution_group_rows(target_rows, source, target_count, methods):
             selected = [indexed[i] for i in indices if i in indexed]
             if not selected:
                 continue
-            pass_values = [
-                row["distortion_pass"]
-                for row in selected
-                if np.isfinite(row.get("distortion_pass", np.nan))
-            ]
+            pass_values = _pass_values(selected, method, "distortion_pass")
             if source == "simulation" and pass_values:
-                penalty = -40.0 if any(value < PASS_THRESHOLD for value in pass_values) else 0.0
+                penalty = _pass_penalty(pass_values)
                 pass_rate = mean_or_nan(pass_values)
             else:
                 penalty = np.nan
@@ -457,21 +452,22 @@ def main():
     comparison_path = resolve(args.comparison_npy)
     h5_path = resolve(args.h5_path)
     out_dir = resolve(args.out_dir)
+    requested_domain = getattr(args, "signal_domain", None)
     context = load_picmus_context(
         h5_path, args.h5_sample_idx, phantom_path=args.phantom_path,
         phantom_mode=args.phantom_mode, phantom_source=args.phantom_source,
-        fwhm_window_mm=args.fwhm_window_mm,
+        fwhm_window_mm=args.fwhm_window_mm, signal_domain=requested_domain, infer_signal_domain=True,
     )
     if context is None:
         print("Non-PICMUS sample: skipped phantom metric export.")
         return
     meta_from_h5 = context["meta"]
-    has_gt = bool(meta_from_h5.get("has_gt", False))
     mode, source = context["mode"], context["source"]
     signal_domain = resolve_signal_domain(
-        getattr(args, "signal_domain", None),
+        requested_domain,
         context.get("signal_domains") or [meta_from_h5.get("signal_domain")],
     )
+    has_gt = meta_from_h5["has_gt_by_domain"][signal_domain]
 
     comparison = np.load(comparison_path).astype(np.float64)
     x_mm, z_mm = context["x_mm"], context["z_mm"]
@@ -521,7 +517,7 @@ def main():
                 x_mm,
                 z_mm,
                 targets,
-                0.29570,
+                PICMUS_DISTORTION_HALF_WIDTH_MM,
                 z_offset_mm=distortion_z_offset_mm,
             )
 

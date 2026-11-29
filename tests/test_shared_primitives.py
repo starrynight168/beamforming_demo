@@ -1,5 +1,16 @@
 """Regression tests for the shared numerical primitives used across layers."""
 
+if __package__ in (None, ""):
+    import sys as _project_sys
+    from pathlib import Path as _project_Path
+
+    _project_root = next(
+        parent
+        for parent in _project_Path(__file__).resolve().parents
+        if (parent / "README.md").is_file()
+    )
+    _project_sys.path.insert(0, str(_project_root))
+
 import unittest
 
 import numpy as np
@@ -9,6 +20,7 @@ from scipy.signal import firwin
 
 from shared_core.geometry import aperture_channel_count, element_positions, image_extent_mm
 from shared_core.images import (
+    apply_tgc,
     db_to_display,
     display_to_db,
     envelope_from_db,
@@ -16,8 +28,14 @@ from shared_core.images import (
     tgc_gain_from_depth,
     tgc_gain_from_depth_tensor,
 )
+from shared_core.normalization import normalization_scale, normalization_statistic
 from shared_core.selection import select_angle_indices
 from shared_core.signals import ddc_lowpass_coefficients
+
+try:
+    from train.shared_core.operators import converter_qmax
+except ModuleNotFoundError:
+    converter_qmax = None
 
 
 class DisplayMappingTests(unittest.TestCase):
@@ -65,6 +83,37 @@ class TgcTests(unittest.TestCase):
             torch.from_numpy(expected),
         )
 
+    def test_disabled_tgc_returns_unit_gain_without_using_parameters(self):
+        depth = np.array([0.01, 0.02])
+        np.testing.assert_array_equal(
+            tgc_gain_from_depth(depth, np.nan, -1.0, False), np.ones_like(depth)
+        )
+        torch.testing.assert_close(
+            tgc_gain_from_depth_tensor(torch.from_numpy(depth), np.nan, -1.0, False),
+            torch.ones_like(torch.from_numpy(depth)),
+        )
+
+    def test_apply_tgc_validates_depth_axis_and_accepts_numpy_depth_for_tensor(self):
+        depth = np.array([0.01, 0.02, 0.03], dtype=np.float32)
+        envelope = torch.ones((3, 4), dtype=torch.float32)
+        out = apply_tgc(envelope, depth, 5e6, 0.5)
+        expected = torch.from_numpy(
+            tgc_gain_from_depth(depth, 5e6, 0.5).astype(np.float32)[:, None]
+        ).expand_as(envelope)
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(apply_tgc(envelope.half(), depth, 5e6, 0.5), expected)
+        with self.assertRaisesRegex(ValueError, "TGC 深度长度"):
+            apply_tgc(np.ones((4, 3), dtype=np.float32), depth, 5e6, 0.5)
+        with self.assertRaisesRegex(ValueError, "TGC 深度长度"):
+            apply_tgc(np.ones((3, 3), dtype=np.float32), depth[:2], 5e6, 0.5)
+
+    def test_normalization_statistic_avoids_float16_overflow(self):
+        real = np.array([300.0, 400.0], dtype=np.float16)
+        imag = np.zeros_like(real)
+        stat = normalization_statistic(real, imag, "rms")
+        self.assertTrue(np.isfinite(stat))
+        self.assertAlmostEqual(stat, normalization_scale(real, imag, "rms"), places=3)
+
 
 class AngleSelectionTests(unittest.TestCase):
     def test_modes_use_zero_centered_center_and_endpoint_inclusive_counts(self):
@@ -81,8 +130,14 @@ class AngleSelectionTests(unittest.TestCase):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 select_angle_indices(angles, selection)
 
+    def test_nonfinite_angles_are_rejected_for_every_selection(self):
+        angles = np.array([-0.1, np.nan, 0.1])
+        for selection in ("all", "center", 2):
+            with self.subTest(selection=selection), self.assertRaisesRegex(ValueError, "有限"):
+                select_angle_indices(angles, selection)
 
-class ApertureAndFilterTests(unittest.TestCase):
+
+class ApertureAndConverterTests(unittest.TestCase):
     def test_image_extent_is_millimetres_with_inverted_depth_axis(self):
         self.assertEqual(
             image_extent_mm(np.array([-0.01, 0.01]), np.array([0.0, 0.02])),
@@ -115,6 +170,14 @@ class ApertureAndFilterTests(unittest.TestCase):
             ddc_lowpass_coefficients(fs, fc, taps=129, window=("kaiser", 8.0)).astype(np.float32),
             firwin(129, 0.8 * fc, window=("kaiser", 8.0), fs=fs).astype(np.float32),
         )
+
+    def test_converter_code_limits_are_symmetric_or_unsigned(self):
+        if converter_qmax is None:
+            self.skipTest("train module is not available in demo environment")
+        self.assertEqual(converter_qmax(4, False), 7)
+        self.assertEqual(converter_qmax(4, True), 15)
+        self.assertEqual(converter_qmax(8, False), 127)
+        self.assertEqual(converter_qmax(8, True), 255)
 
 
 if __name__ == "__main__":

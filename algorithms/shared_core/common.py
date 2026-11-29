@@ -20,6 +20,7 @@ from matplotlib import patches
 from matplotlib.gridspec import GridSpec
 
 from shared_core.images import (
+    RF_IMAGING_GRID_SUBDIVISIONS,
     apply_tgc,
     ground_truth_db as _ground_truth_db,
     to_db,
@@ -34,7 +35,6 @@ from shared_core.data import (
     load_input_from_h5,
     load_target as load_target,
 )
-from shared_core.h5_schema import require_h5_schema as require_h5_schema
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WINDOW_CHOICES = ["rect", "tukey", "hann", "hamming", "blackman", "kaiser"]
@@ -68,6 +68,7 @@ class PackedSample(NamedTuple):
     gt_data: np.ndarray | None
     has_gt: bool
     signal_domain: str = "iq"
+    input_scale: float = 1.0
 
 
 class BeamformingInput(NamedTuple):
@@ -169,49 +170,53 @@ def add_common_arguments(
     params=None,
     select_help="角度选择: all, center, N(数量)",
     window_help="窗函数",
+    kebab_case=False,
 ):
     params = load_common_params() if params is None else params
-    parser.add_argument("--signal_domain", choices=("rf", "analytic_rf", "iq"),
+    def option(name):
+        return f"--{name.replace('_', '-') if kebab_case else name}"
+
+    parser.add_argument(option("signal_domain"), choices=("rf", "analytic_rf", "iq"),
                         default=params.get("signal_domain", "iq"), help="输入和成像信号域；优先读取同域缓存，缺失时从 RF 派生")
     parser.add_argument(
-        "--select_angles",
+        option("select_angles"),
         type=str,
         default=params["select_angles"],
         help=select_help,
     )
     parser.add_argument(
-        "--f_number",
+        option("f_number"),
         type=positive_float,
         default=positive_float(params["f_number"]),
         help="F-Number",
     )
     parser.add_argument(
-        "--dr",
+        option("dr"),
         type=positive_float,
         default=positive_float(params["dr"]),
         help="动态范围 dB",
     )
     parser.add_argument(
-        "--dynamic_aperture",
+        option("dynamic_aperture"),
         action="store_true",
         default=bool(params["dynamic_aperture"]),
         help="启用动态孔径",
     )
     parser.add_argument(
-        "--no_dynamic_aperture",
+        option("no_dynamic_aperture"),
         dest="dynamic_aperture",
         action="store_false",
         help="禁用动态孔径",
     )
     parser.add_argument(
-        "--tgc",
+        option("tgc"),
         action="store_true",
         default=bool(params["tgc"]),
         help="启用 TGC",
     )
-    parser.add_argument("--no_tgc", dest="tgc", action="store_false", help="禁用 TGC")
+    parser.add_argument(option("no_tgc"), dest="tgc", action="store_false", help="禁用 TGC")
     parser.add_argument(
-        "--tgc_alpha",
+        option("tgc_alpha"),
         type=nonnegative_float,
         default=nonnegative_float(params["tgc_alpha"]),
         help="TGC 衰减系数",
@@ -241,12 +246,34 @@ def add_io_arguments(parser, save_gt_help="保存GT图像"):
     )
     parser.add_argument("--h5_sample_idx", type=int, default=0, help="H5 样本索引")
     parser.add_argument("--output_dir", type=str, default="results", help="输出目录")
+    parser.add_argument("--save_envelope", action="store_true", help="保存原始输入尺度的线性包络")
     parser.add_argument(
         "--save_gt",
         action="store_true",
         default=False,
         help=save_gt_help,
     )
+
+
+def resolve_beamformer_parameters(alg, params, alg_params):
+    import importlib
+
+    mod = importlib.import_module(f"algorithms.{alg}")
+    parser = mod.build_parser()
+    non_compute = {
+        "help", "output_dir", "h5_sample_idx", "save_gt", "h5_path",
+        "select_angles", "save_envelope",
+    }
+    resolved = {
+        action.dest: parser.get_default(action.dest)
+        for action in parser._actions
+        if action.dest not in non_compute
+    }
+    resolved.update({key: value for key, value in params.items() if key in resolved})
+    resolved.update(alg_params)
+    if "interp" in resolved and "interp_by_domain" in params:
+        resolved["interp"] = params["interp_by_domain"][resolved["signal_domain"]]
+    return resolved
 
 
 def resolve_project_path(path, project_root):
@@ -258,15 +285,11 @@ def ground_truth_db(hf, sample_idx, signal_domain=None):
     return _ground_truth_db(hf, sample_idx, signal_domain=signal_domain)[None]
 
 
-def _algorithm_channels(hf, sample_idx, signal_domain):
-    values = load_input_from_h5(hf, sample_idx, domain=signal_domain)
-    return (values["real"], values["imag"], values["angles"].astype(np.float32),
-            values["t0"].astype(np.float32), values["fs"])
-
-
 def load_from_h5(h5_path, sample_idx=0, signal_domain="iq"):
     with h5py.File(h5_path, "r") as hf:
-        i_data, q_data, angles, t0_vec, fs = _algorithm_channels(hf, sample_idx, signal_domain)
+        values = load_input_from_h5(hf, sample_idx, domain=signal_domain)
+        i_data, q_data, fs = values["real"], values["imag"], values["fs"]
+        angles, t0_vec = values["angles"].astype(np.float32), values["t0"].astype(np.float32)
         c = float(hf["c"][()])
         fc = float(hf["fc"][()])
         pitch = float(hf["pitch"][()])
@@ -327,6 +350,7 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq"):
             gt_data=gt_data,
             has_gt=has_gt,
             signal_domain=signal_domain,
+            input_scale=values["scale"],
         )
 
 
@@ -378,9 +402,29 @@ def envelope_to_db(i_output, q_output, z_grid, fc, tgc_enabled, tgc_alpha):
     return beamformed_image_db(i_output, q_output, z_grid, z_grid, fc, tgc_enabled, tgc_alpha, "iq")
 
 
+def rf_sample_depth_grid(z_bounds, c, fs):
+    count = int(np.ceil((z_bounds[-1] - z_bounds[0]) * 2 * fs / c)) + 1
+    return np.linspace(z_bounds[0], z_bounds[-1], max(2, count), dtype=np.float32)
+
+
 def rf_imaging_depth_grid(z_grid, c, fs):
-    count = int(np.ceil((z_grid[-1] - z_grid[0]) * 2 * fs / c)) + 1
-    return np.linspace(z_grid[0], z_grid[-1], max(2, count), dtype=np.float32)
+    """Subdivide native intervals while keeping every original depth row."""
+    z_grid = np.asarray(z_grid, dtype=np.float64)
+    if z_grid.ndim != 1 or z_grid.size < 2 or not np.isfinite(z_grid).all():
+        raise ValueError("RF imaging depth grid must be a finite 1D grid with at least two points")
+    spacing = np.diff(z_grid)
+    if np.any(spacing <= 0) or not np.isfinite([c, fs]).all() or c <= 0 or fs <= 0:
+        raise ValueError("RF imaging depth grid and sampling parameters must be positive and increasing")
+
+    subdivisions = max(RF_IMAGING_GRID_SUBDIVISIONS, int(np.ceil(spacing.max() * 2 * fs / c)))
+    dense = np.empty(subdivisions * (z_grid.size - 1) + 1, dtype=np.float64)
+    dense[::subdivisions] = z_grid
+    for offset in range(1, subdivisions):
+        fraction = offset / subdivisions
+        dense[offset::subdivisions] = (
+            (1 - fraction) * z_grid[:-1] + fraction * z_grid[1:]
+        )
+    return dense.astype(np.float32)
 
 
 def beamforming_depth_grid(z_grid, c, fs, signal_domain):
@@ -395,14 +439,16 @@ def resample_depth(values, computed_z, image_z):
     image_z = np.asarray(image_z, dtype=np.float32)
     if values.ndim != 2 or computed_z.shape != (values.shape[0],) or image_z.ndim != 1:
         raise ValueError("depth grids must match a 2D beamformer output")
-    if values.shape[0] < 2 or image_z.size < 1:
-        raise ValueError("depth resampling requires at least two source rows and one target row")
+    if values.shape[0] < 1 or image_z.size < 1:
+        raise ValueError("depth resampling requires at least one source row and one target row")
     if not np.isfinite(values).all() or not np.isfinite(computed_z).all() or not np.isfinite(image_z).all():
         raise ValueError("depth resampling inputs must be finite")
     if np.any(np.diff(computed_z) <= 0):
         raise ValueError("computed_z must be strictly increasing")
     if computed_z.shape == image_z.shape and np.allclose(computed_z, image_z, rtol=0, atol=1e-9):
         return values
+    if values.shape[0] < 2:
+        raise ValueError("depth resampling requires at least two source rows and one target row")
     return np.column_stack([np.interp(image_z, computed_z, column) for column in values.T])
 
 
@@ -516,14 +562,12 @@ def build_beamformer(
         "t0_all": t0,
         "angles_rad": angles_rad,
     }
-    kwargs = {key: value for key, value in geometry.items() if key in accepted}
-    kwargs.update(
-        {
-            key: value
-            for key, value in vars(options).items()
-            if key in accepted and (value is not None or key not in kwargs)
-        }
-    )
+    kwargs = {
+        key: value
+        for key, value in vars(options).items()
+        if key in accepted and value is not None
+    }
+    kwargs.update({key: value for key, value in geometry.items() if key in accepted})
     if "options" in accepted:
         kwargs["options"] = options
     if "device" in accepted:
@@ -558,6 +602,8 @@ def save_algorithm_result(
     runtime_sec,
     extra_arrays=None,
     extra_params=None,
+    *,
+    linear_envelope=None,
 ):
     """Save the standard algorithm artifacts and return the method directory."""
     method_dir = Path(args.output_dir) / method_name
@@ -573,6 +619,9 @@ def save_algorithm_result(
         method_name=method_name,
     )
     sample = input_data.sample
+    if getattr(args, "save_envelope", False) and linear_envelope is not None:
+        envelope = np.asarray(linear_envelope, dtype=np.float32) * sample.input_scale
+        np.save(method_dir / f"{method_name}_envelope.npy", envelope)
     if sample.has_gt and args.save_gt:
         with h5py.File(resolve_project_path(args.h5_path, PROJECT_ROOT), "r") as hf:
             gt_db = ground_truth_db(hf, args.h5_sample_idx, signal_domain=args.signal_domain)
@@ -590,7 +639,11 @@ def save_algorithm_result(
     params = {**vars(args), "method": method_name, "runtime_sec": float(runtime_sec)}
     if isinstance(sample, PackedSample):
         params["image_depth_rows"] = len(sample.z_grid)
-        params["beamforming_depth_rows"] = len(beamforming_depth_grid(sample.z_grid, sample.c, sample.fs, sample.signal_domain))
+        sound_speed = getattr(args, "c", None)
+        c = sample.c if sound_speed is None else sound_speed
+        params["beamforming_depth_rows"] = len(
+            beamforming_depth_grid(sample.z_grid, c, sample.fs, sample.signal_domain),
+        )
     params.update(extra_params or {})
     params["cache_signature"] = result_cache_signature(
         args.h5_path, method_name, vars(args)
@@ -904,7 +957,6 @@ def algorithm_source_paths(method_name, train_root=None):
         "shared_core/hardware.py",
         "shared_core/hardware_config.py",
         "shared_core/hardware_layers.py",
-        "shared_core/hashing.py",
         "shared_core/interpolation.py",
         "shared_core/model.py",
         "shared_core/operators.py",
@@ -920,13 +972,11 @@ def algorithm_source_paths(method_name, train_root=None):
         "esbmv": (algorithm_dir / "mv.py",),
         "gcfmv": (algorithm_dir / "mv.py",),
         "cmsaw": (algorithm_dir / "mv.py",),
-        "mban": tuple(train_root / source for source in mban_sources),
+        "mban": (
+            *tuple(train_root / source for source in mban_sources),
+            PROJECT_ROOT / "shared_core/reconstruction_metadata.py",
+        ),
     }
-    beamforming_sources = (
-        ()
-        if method_name == "mban"
-        else (algorithm_dir / "shared_core/beamforming.py",)
-    )
     return (
         algorithm_dir / f"{method_name}.py",
         script_path,
@@ -938,8 +988,9 @@ def algorithm_source_paths(method_name, train_root=None):
         PROJECT_ROOT / "shared_core/selection.py",
         PROJECT_ROOT / "shared_core/signals.py",
         PROJECT_ROOT / "shared_core/normalization.py",
+        PROJECT_ROOT / "shared_core/plot_style.py",
         PROJECT_ROOT / "shared_core/data.py",
         PROJECT_ROOT / "shared_core/h5_schema.py",
-        *beamforming_sources,
+        algorithm_dir / "shared_core/beamforming.py",
         *dependencies.get(method_name, ()),
     )

@@ -40,18 +40,29 @@ from tools.shared.run_output import (
     write_csv,
     write_json,
 )
+from tools.shared.scenes import (
+    STANDARD_SCENE_IDS as SCENE_IDS,
+    resolve_project_path as resolve_path,
+    scene_sample_index,
+)
 
 
 DEFAULT_OUTPUT = TOOLS_OUTPUT_ROOT / "rebeamform_invivo_grid"
 DEFAULT_SCENE = "simulation_contrast_speckle"
-from tools.shared.scenes import STANDARD_SCENE_IDS as SCENE_IDS, resolve_project_path as resolve_path
 
 
 def parse_args(argv=None) -> argparse.Namespace:
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    pre_args, _ = pre_parser.parse_known_args(argv)
+    from algorithms.shared_core.common import load_common_params
+
+    config_path = resolve_path(pre_args.config)
+    common_params = load_common_params(config_path) if config_path.is_file() else None
     parser = argparse.ArgumentParser(
         description="使用 DAS 扫描横向视野、深度范围和像素数。"
     )
-    add_common_arguments(parser)
+    add_common_arguments(parser, params=common_params, kebab_case=True)
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     parser.add_argument("--scene", choices=SCENE_IDS, default=DEFAULT_SCENE)
     parser.add_argument("--data", type=Path, help="显式指定 H5 时覆盖 config 场景。")
@@ -86,8 +97,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--row_block", type=int, default=24)
-    parser.add_argument("--aperture_mode", choices=("discrete", "geometry"), default="discrete")
+    parser.add_argument("--row-block", type=int, default=24)
+    parser.add_argument("--aperture-mode", choices=("discrete", "geometry"), default="discrete")
     return parser.parse_args(argv)
 
 
@@ -121,7 +132,7 @@ def configured_scene(config_path: Path, scene_id: str) -> tuple[Path, int]:
     if len(matches) != 1:
         raise ValueError(f"config.yaml 中必须恰好包含场景 {scene_id!r}")
     scene = matches[0]
-    return resolve_path(Path(scene["h5_path"])), int(scene.get("sample_idx", 0)) + 1
+    return resolve_path(Path(scene["h5_path"])), scene_sample_index(scene) + 1
 
 
 def make_grid(
@@ -252,11 +263,12 @@ def save_bmode(
     source_label: str,
     frame: int,
     output_dir: Path,
+    dr: float = 60.0,
 ) -> None:
     apply_style(PAPER)
     fig, axis = plt.subplots(figsize=(5.0, 4.0))
     extent = [x_range[0], x_range[1], z_range[1], z_range[0]]
-    handle = draw_bmode(axis, image, extent, 60.0, interpolation="nearest")
+    handle = draw_bmode(axis, image, extent, float(dr), interpolation="nearest")
     axis.set_xlim(x_range)
     axis.set_ylim(z_range[1], z_range[0])
     axis.set_xticks(ticks_with_limits(*x_range))
@@ -266,7 +278,8 @@ def save_bmode(
     axis.set_ylabel("Depth (mm)")
     axis.set_title(plot_title(source_label, frame, x_range, z_range))
     style_axes(axis)
-    colorbar = fig.colorbar(handle, ax=axis, ticks=(-60, -40, -20, 0), pad=0.04)
+    ticks = tuple(np.linspace(-float(dr), 0.0, 4))
+    colorbar = fig.colorbar(handle, ax=axis, ticks=ticks, pad=0.04)
     colorbar.set_label("dB")
     fig.tight_layout()
     save_figure(
@@ -279,7 +292,11 @@ def save_bmode(
 
 
 def save_grid_comparison(
-    results: list[dict], output_dir: Path, source_label: str, frame: int
+    results: list[dict],
+    output_dir: Path,
+    source_label: str,
+    frame: int,
+    dr: float = 60.0,
 ) -> None:
     apply_style(DIAGNOSTIC)
     cols = min(3, len(results))
@@ -295,7 +312,7 @@ def save_grid_comparison(
             axis,
             result["image"],
             [x_range[0], x_range[1], z_range[1], z_range[0]],
-            60.0,
+            float(dr),
             interpolation="nearest",
         )
         axis.set_xlim(x_range)
@@ -310,8 +327,9 @@ def save_grid_comparison(
         style_axes(axis)
     for axis in list(axes.flat)[len(results) :]:
         axis.set_visible(False)
+    ticks = tuple(np.linspace(-float(dr), 0.0, 4))
     fig.colorbar(
-        handle, ax=list(axes.flat), ticks=(-60, -40, -20, 0), fraction=0.025, pad=0.025
+        handle, ax=list(axes.flat), ticks=ticks, fraction=0.025, pad=0.025
     ).set_label("dB")
     save_figure(
         fig,
@@ -363,6 +381,7 @@ def das_config(args):
         "signal_domain": args.signal_domain,
         "select_angles": args.select_angles,
         "f_number": args.f_number,
+        "dr": args.dr,
         "dynamic_aperture": args.dynamic_aperture,
         "window": args.window,
         "interp": args.interp,
@@ -373,8 +392,8 @@ def das_config(args):
     }
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv=None) -> None:
+    args = parse_args(argv)
     if args.data is None:
         data_path, default_frame = configured_scene(args.config, args.scene)
         scene_id = args.scene
@@ -494,7 +513,7 @@ def main() -> None:
             "beamforming_seconds": elapsed,
         }
         write_json(output_dir / "run_config.json", run_config)
-        save_bmode(image_db, x_range, z_range, source_label, args.frame, figure_dir)
+        save_bmode(image_db, x_range, z_range, source_label, args.frame, figure_dir, dr=args.dr)
         results.append(
             {
                 "index": index,
@@ -520,7 +539,7 @@ def main() -> None:
     )
     write_csv(summary_path, ({key: result[key] for key in fields} for result in results), fields)
     if len(results) > 1:
-        save_grid_comparison(results, output_root / "figures", source_label, args.frame)
+        save_grid_comparison(results, output_root / "figures", source_label, args.frame, dr=args.dr)
     emit(output_root, "done", f"结果目录：{output_root}；汇总表：{summary_path}。")
 
 

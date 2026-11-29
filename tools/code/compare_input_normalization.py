@@ -206,6 +206,8 @@ def main(argv=None):
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+    if args.seed < 0:
+        parser.error("--seed must be nonnegative")
     if args.pixels < 1 or not np.isfinite(args.f_number) or args.f_number <= 0 or not 0 < args.whitening_epsilon < 1:
         parser.error("pixels and f-number must be positive; whitening-epsilon must be in (0,1)")
     if args.device == "cuda" and not torch.cuda.is_available():
