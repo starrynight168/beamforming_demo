@@ -31,6 +31,7 @@ from algorithms.shared_core.beamforming import (
 from algorithms.shared_core.common import (
     ground_truth_db,
     parse_selected_angles,
+    resolve_beamformer_parameters,
     result_cache_signature,
     save_algorithm_result,
 )
@@ -94,6 +95,17 @@ from tools.code.run_wizard import (
 
 
 class AlgorithmAuditTests(unittest.TestCase):
+    def test_parameter_resolver_rejects_algorithms_without_a_parser(self):
+        for alg in ("missing_beamformer_for_test", "missing_beamformer_for_test.variant", "shared_core"):
+            with self.subTest(alg=alg), self.assertRaisesRegex(ValueError, "不支持算法"):
+                resolve_beamformer_parameters(alg, {}, {})
+
+    def test_parameter_resolver_preserves_missing_dependency_error(self):
+        error = ModuleNotFoundError(name="beamformer_dependency_for_test")
+        with patch("importlib.import_module", side_effect=error), self.assertRaises(ModuleNotFoundError) as caught:
+            resolve_beamformer_parameters("das", {}, {})
+        self.assertIs(caught.exception, error)
+
     def test_tool_wrapper_does_not_create_output_before_child_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "pending-output"

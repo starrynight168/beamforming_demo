@@ -258,8 +258,17 @@ def add_io_arguments(parser, save_gt_help="保存GT图像"):
 def resolve_beamformer_parameters(alg, params, alg_params):
     import importlib
 
-    mod = importlib.import_module(f"algorithms.{alg}")
-    parser = mod.build_parser()
+    module_name = f"algorithms.{alg}"
+    try:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name == module_name or module_name.startswith(f"{exc.name}."):
+            raise ValueError(f"不支持算法 {alg}") from exc
+        raise
+    build_parser = getattr(module, "build_parser", None)
+    if not callable(build_parser):
+        raise ValueError(f"不支持算法 {alg}: 缺少 build_parser")
+    parser = build_parser()
     non_compute = {
         "help", "output_dir", "h5_sample_idx", "save_gt", "h5_path",
         "select_angles", "save_envelope",
