@@ -21,6 +21,11 @@ PICMUS_DISTORTION_TARGETS = (1, 5, 8, 9, 14, 15, 20)
 PICMUS_DISTORTION_HALF_WIDTH_MM = 0.29570
 
 
+def normalize_db_panels(comparison):
+    comparison = np.asarray(comparison, dtype=np.float64)
+    return comparison - np.max(comparison, axis=(1, 2), keepdims=True)
+
+
 def psnr(image, reference, data_range=1.0):
     """Execute psnr."""
     mse = float(np.mean((image - reference) ** 2))

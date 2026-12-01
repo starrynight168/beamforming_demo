@@ -12,17 +12,21 @@ from shared_core.images import to_db
 from tools.shared.run_output import emit, write_csv, write_json
 
 
-def complete_epfl_result(target, signature, shape):
+def complete_epfl_result(target, signature, shape, expected_options):
     try:
         params = json.loads((target / "params.json").read_text(encoding="utf-8"))
         if not isinstance(params, dict) or params.get("cache_signature") != signature:
             return False
+        if any(params.get(name) != value for name, value in expected_options.items()):
+            return False
         for name in ("das.npy", "das_envelope.npy"):
             array = np.load(target / name, mmap_mode="r", allow_pickle=False)
-            if not isinstance(array, np.ndarray) or array.shape != shape:
+            if not isinstance(array, np.ndarray) or array.shape != shape or not np.isfinite(array).all():
+                return False
+            if name == "das_envelope.npy" and np.any(array < 0):
                 return False
         return True
-    except (OSError, ValueError, EOFError):
+    except (OSError, ValueError, TypeError, EOFError):
         return False
 
 
@@ -69,9 +73,14 @@ def run_epfl_cases(scenes, domains, interps, run_root, config, resume):
         rf = None
         for domain in domains:
             targets = [run_root / domain / scene["id"] / f"interp{interp}" for interp in interps]
+            expected_options = [
+                {**params, "signal_domain": domain, "select_angles": "all",
+                 **(algorithm_params.get("das") or {}), "interp": interp}
+                for interp in interps
+            ]
             complete = [
-                resume and complete_epfl_result(target, signature, (len(z), len(x)))
-                for target in targets
+                resume and complete_epfl_result(target, signature, (len(z), len(x)), options)
+                for target, options in zip(targets, expected_options, strict=True)
             ]
             if not all(complete):
                 if rf is None:
@@ -107,6 +116,7 @@ def run_epfl_cases(scenes, domains, interps, run_root, config, resume):
                         real, imag, compute_z, z, fc, params["tgc"], params["tgc_alpha"], domain,
                     )
                     target.mkdir(parents=True, exist_ok=True)
+                    (target / "params.json").unlink(missing_ok=True)
                     np.save(target / "das.npy", validate_db_output(db, (len(z), len(x)), "das"))
                     np.save(target / "das_envelope.npy", envelope)
                     write_json(target / "params.json", {

@@ -10,11 +10,17 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from evaluation.metrics import contrast_roi_metrics, profile_sidelobe_metrics
+from evaluation.metrics import contrast_roi_metrics, normalize_db_panels, profile_sidelobe_metrics
 from shared_core.images import envelope_from_db
 
 
 class MetricCalculationTests(unittest.TestCase):
+    def test_normalize_db_panels_preserves_relative_shape(self):
+        panels = np.array([[[-5., -15.]], [[2., -8.]], [[0., -10.]]])
+        expected = np.array([[[0., -10.]], [[0., -10.]], [[0., -10.]]])
+        np.testing.assert_array_equal(normalize_db_panels(panels), expected)
+        self.assertEqual(panels[0, 0, 0], -5.)
+
     def test_cyst_residual_is_inverse_of_contrast_ratio(self):
         axis = np.arange(-8.0, 8.5, 0.5)
         distance = np.hypot(axis[None, :], axis[:, None])

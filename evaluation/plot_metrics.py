@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evaluation.context import load_grids, read_phantom, resolve
-from evaluation.metrics import cyst_lateral_profile, db_to_display
+from evaluation.metrics import cyst_lateral_profile, db_to_display, normalize_db_panels
 from shared_core.cli_logging import log
 from shared_core.csv_io import read_dict_csv
 from shared_core.file_sets import replace_file_set
@@ -1050,6 +1050,8 @@ def main():
             or len(methods) != len(set(methods))
         ):
             raise ValueError(f"comparison 数值/形状或 methods 非法: shape={comparison.shape}, methods={methods}")
+        if meta.get("comparison_peak_normalized") is True:
+            comparison = normalize_db_panels(comparison)
         phantom = (
             read_phantom(resolve(phantom_path))
             if phantom_path and phantom_path != "none"

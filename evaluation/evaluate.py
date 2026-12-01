@@ -32,6 +32,7 @@ from evaluation.metrics import (
     db_to_envelope,
     local_ssim,
     mean_or_nan,
+    normalize_db_panels,
     picmus_distortion_pass,
     psnr,
     standard_contrast_score,
@@ -476,6 +477,8 @@ def main(extra_metadata=None):
         bad_count = int(comparison.size - np.count_nonzero(np.isfinite(comparison)))
         raise ValueError(f"comparison 包含 {bad_count} 个 NaN/Inf,拒绝生成无效指标")
     methods = load_method_names(args, comparison_path, comparison.shape[0], has_gt)
+    peaks = comparison.max(axis=(1, 2))
+    comparison = normalize_db_panels(comparison)
 
     distortion_z_offset_mm = context["distortion_z_offset_mm"]
     os.makedirs(out_dir, exist_ok=True)
@@ -484,6 +487,7 @@ def main(extra_metadata=None):
     reference = meta_from_h5.get("reference_by_domain", {}).get(signal_domain)
     algorithm_sampling = recorded_algorithm_sampling(comparison_path, h5_path, args.h5_sample_idx, signal_domain)
     log(f"[EVAL] H5={h5_path} | frame={args.h5_sample_idx} | domain={signal_domain}", path=log_path)
+    log(f"[NORMALIZATION] input_peak_db={peaks.tolist()} | output_peak_db=0", path=log_path)
     standalone = os.environ.get("BEAMFORMING_SCENE_SUMMARY") != "1"
     log(f"[GRID] {format_grid(grid)}", path=log_path, console=standalone)
     if reference:
@@ -784,6 +788,8 @@ def main(extra_metadata=None):
             "MAE_dB_vs_GT": "clipped [-dr, 0] dB domain",
         },
         "normalization": "Each output and GT frame is independently peak-normalized to 0 dB before relative metrics.",
+        "comparison_peak_normalized": True,
+        "input_peak_db": peaks.tolist(),
         "note": "Standard metrics use the predefined phantom ROI and target definitions when available.",
     }
     meta.update(extra_metadata or {})

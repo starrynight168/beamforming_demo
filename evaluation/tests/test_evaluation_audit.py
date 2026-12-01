@@ -796,10 +796,11 @@ class EvaluationInputTests(unittest.TestCase):
             ) as file:
                 rows = list(csv.DictReader(file))
             model_row = next(row for row in rows if row["method"] != "GT")
-            self.assertAlmostEqual(
-                float(model_row["PSNR_dB_vs_GT"]), 20 * np.log10(60.0)
-            )
+            self.assertEqual(float(model_row["PSNR_dB_vs_GT"]), float("inf"))
             metadata = json.loads((metrics_dir / "evaluation_meta.json").read_text())
+            self.assertTrue(metadata["comparison_peak_normalized"])
+            self.assertEqual(metadata["input_peak_db"], [-5.0, -6.0])
+            np.testing.assert_array_equal(np.load(comparison_path), np.stack((image, image - 1.0)))
             self.assertEqual(
                 metadata["comparison_npy"], comparison_path.relative_to(project_root).as_posix()
             )
