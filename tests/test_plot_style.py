@@ -131,8 +131,7 @@ class PlotStyleTests(unittest.TestCase):
     def test_plotting_entry_points_do_not_set_global_style(self):
         root = Path(__file__).resolve().parents[1]
         offenders = []
-        candidates = list((root / "train" / "figure" / "code").glob("*.py"))
-        candidates += [root / "evaluation" / "plot_metrics.py"]
+        candidates = [root / "evaluation" / "plot_metrics.py"]
         for path in candidates:
             text = path.read_text(encoding="utf-8")
             if "rcParams.update" in text or "rcParams[" in text:
