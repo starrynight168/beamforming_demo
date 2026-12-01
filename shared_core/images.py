@@ -86,7 +86,7 @@ def db_to_display(db, dynamic_range):
     """Map dB values into the normalized [0, 1] display interval.
 
     NumPy arrays and torch tensors are both accepted so that one definition of
-    the display mapping serves generation, algorithms, training, and evaluation.
+    the display mapping serves generation, algorithms, and evaluation.
     """
     dynamic_range = _dynamic_range_value(dynamic_range)
     values = db if hasattr(db, "clamp") else np.asarray(db)

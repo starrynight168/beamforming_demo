@@ -1,4 +1,4 @@
-"""Angle-selection primitives shared by generation, algorithms, and training.
+"""Angle-selection primitives shared by generation and algorithms.
 
 Every entry point resolves ``all``/``center``/count selections through
 :func:`select_angle_indices` so that a change to the sampling rule (for example

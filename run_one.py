@@ -496,8 +496,6 @@ def run_evaluation(args, config, scene, scene_dir, comparison_path):
             str(metrics_dir),
             "--dr",
             str(params["dr"]),
-            "--reference-mode",
-            "algorithms",
         ]
         result = run_subprocess(plot_cmd)
         if result.returncode != 0:

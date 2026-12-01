@@ -187,23 +187,19 @@ def domain_input(hf, domain, sample_idx):
 def read_settings(hf):
     config = embedded_config(hf)
     generation = config.get("generation", {})
-    reconstruction_config = generation.get("reconstruction_config", {}) or {}
-    reconstruction = reconstruction_config.get("reconstruction", {}) or {}
-    ground_truth = generation.get("ground_truth", {}) or {}
+    reconstruction_config = generation.get("reconstruction_config")
+    if not isinstance(reconstruction_config, dict) or not isinstance(reconstruction_config.get("reconstruction"), dict):
+        raise ValueError("H5 缺少 generation.reconstruction_config.reconstruction")
+    reconstruction = reconstruction_config["reconstruction"]
+    required = ("f_number", "dr", "dynamic_aperture", "tgc", "tgc_alpha", "window", "interp_by_domain")
+    missing = [key for key in required if key not in reconstruction]
+    if missing:
+        raise ValueError(f"H5 重建配置缺少字段: {', '.join(missing)}")
+    interpolation = reconstruction["interp_by_domain"]
+    if not isinstance(interpolation, dict) or any(domain not in interpolation for domain in ("rf", "analytic_rf", "iq")):
+        raise ValueError("H5 重建配置必须声明所有信号域插值")
     algorithm_params = reconstruction_config.get("algorithm_params", {}).get("mv", {}) or {}
-    interpolation = dict(reconstruction.get("interp_by_domain", {}) or {})
-    interpolation.setdefault("rf", "sinc")
-    interpolation.setdefault("analytic_rf", "sinc")
-    interpolation.setdefault("iq", "cubic")
-    settings = {
-        "f_number": reconstruction.get("f_number", ground_truth.get("f_number", 1.5)),
-        "dr": reconstruction.get("dr", ground_truth.get("dynamic_range_db", 60.0)),
-        "dynamic_aperture": reconstruction.get("dynamic_aperture", ground_truth.get("dynamic_aperture", True)),
-        "tgc": reconstruction.get("tgc", ground_truth.get("tgc", True)),
-        "tgc_alpha": reconstruction.get("tgc_alpha", ground_truth.get("tgc_alpha_db_cm_mhz", 0.5)),
-        "window": reconstruction.get("window", ground_truth.get("window", "rect")),
-        "interp_by_domain": interpolation,
-    }
+    settings = {key: reconstruction[key] for key in required}
     settings["algorithm_params"] = dict(algorithm_params)
     return settings, config
 

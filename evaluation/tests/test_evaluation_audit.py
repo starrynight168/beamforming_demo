@@ -36,7 +36,6 @@ from evaluation.evaluate import (
 )
 from evaluation.plot_metrics import (
     build_page_method_colors,
-    infer_repeat_references,
     is_reference_method,
     method_sort_key,
     save_lateral_profile_plot,
@@ -370,20 +369,20 @@ class EvaluationInputTests(unittest.TestCase):
             self.assertEqual((report["signal_domain"], report["has_gt"]), ("rf", True))
 
     def test_page_model_colors_distinguish_same_prefix_models(self):
-        colors = build_page_method_colors(["PTQ W4", "PTQ W8", "QAT", "QAT8"])
+        colors = build_page_method_colors(["method W4", "method W8", "method", "method8"])
 
-        self.assertNotEqual(colors["PTQ W4"], colors["PTQ W8"])
-        self.assertNotEqual(colors["QAT"], colors["QAT8"])
+        self.assertNotEqual(colors["method W4"], colors["method W8"])
+        self.assertNotEqual(colors["method"], colors["method8"])
 
     def test_reference_methods_share_matching_and_sort_order(self):
-        methods = ["FDMAS", "gcfmv", "MV", "DAS", "QAT"]
+        methods = ["FDMAS", "gcfmv", "MV", "DAS", "method"]
 
         self.assertEqual(
             sorted(methods, key=method_sort_key),
-            ["DAS", "MV", "gcfmv", "FDMAS", "QAT"],
+            ["DAS", "MV", "gcfmv", "FDMAS", "method"],
         )
         self.assertTrue(is_reference_method("F-DMAS"))
-        self.assertFalse(is_reference_method("QAT"))
+        self.assertFalse(is_reference_method("method"))
 
     def test_non_picmus_sample_skips_without_reading_comparison(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -590,77 +589,6 @@ class EvaluationInputTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "顶层必须是对象"):
                 load_method_names(args, str(comparison), n_panels=1, has_gt=False)
 
-    def test_method_loader_rejects_non_object_evaluation_settings(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            comparison = Path(directory) / "comparison.npy"
-            params = comparison.parent / "run_params.json"
-            args = SimpleNamespace(methods=None, method_labels=None)
-
-            for metadata in (
-                {"models": {"model": {}}},
-                {"models": {"model": {}}, "evaluation": []},
-            ):
-                params.write_text(json.dumps(metadata), encoding="utf-8")
-                with self.subTest(metadata=metadata), self.assertRaisesRegex(
-                    ValueError, "evaluation 必须是对象"
-                ):
-                    load_method_names(args, str(comparison), n_panels=1, has_gt=False)
-
-    def test_method_loader_requires_boolean_skip_baselines(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            comparison = Path(directory) / "comparison.npy"
-            params = comparison.parent / "run_params.json"
-            params.write_text(
-                json.dumps({"models": {"model": {}}, "evaluation": {"skip_baselines": "false"}}),
-                encoding="utf-8",
-            )
-            args = SimpleNamespace(methods=None, method_labels=None)
-
-            with self.assertRaisesRegex(ValueError, "skip_baselines 必须是布尔值"):
-                load_method_names(args, str(comparison), n_panels=1, has_gt=False)
-
-    def test_method_loader_requires_skip_baselines_field(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            comparison = Path(directory) / "comparison.npy"
-            params = comparison.parent / "run_params.json"
-            params.write_text(
-                json.dumps({"models": {"model": {}}, "evaluation": {}}),
-                encoding="utf-8",
-            )
-            args = SimpleNamespace(methods=None, method_labels=None)
-
-            with self.assertRaisesRegex(ValueError, "skip_baselines 必须是布尔值"):
-                load_method_names(args, str(comparison), n_panels=1, has_gt=False)
-
-    def test_method_loader_uses_current_model_metadata(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            comparison = Path(directory) / "comparison.npy"
-            params = comparison.parent / "run_params.json"
-            args = SimpleNamespace(methods=None, method_labels=None)
-            for skip_baselines, expected in (
-                (False, ["GT", "DAS", "MV", "MODEL"]),
-                (True, ["GT", "MODEL"]),
-            ):
-                params.write_text(
-                    json.dumps(
-                        {
-                            "models": {"MODEL": "model.pth"},
-                            "evaluation": {"skip_baselines": skip_baselines},
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                with self.subTest(skip_baselines=skip_baselines):
-                    self.assertEqual(
-                        load_method_names(
-                            args,
-                            str(comparison),
-                            n_panels=len(expected),
-                            has_gt=True,
-                        ),
-                        expected,
-                    )
-
     def test_sample_metadata_rejects_non_object_dataset(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sample.h5"
@@ -819,7 +747,7 @@ class EvaluationInputTests(unittest.TestCase):
             comparison_path = root / "comparison.npy"
             metrics_dir = root / "metrics"
             (root / "run_params.json").write_text(
-                json.dumps({"models": {"model": "model.pth"}}), encoding="utf-8"
+                json.dumps({"algorithms": ["candidate"], "algorithm_labels": {"candidate": "CANDIDATE"}}), encoding="utf-8"
             )
             image = np.linspace(-50.0, -5.0, 201 * 201).reshape(201, 201)
             np.save(comparison_path, np.stack((image, image - 1.0)))
@@ -832,7 +760,7 @@ class EvaluationInputTests(unittest.TestCase):
                 "--h5_path",
                 str(h5_path),
                 "--methods",
-                "model",
+                "candidate",
                 "--out_dir",
                 str(metrics_dir),
             ]
@@ -890,7 +818,7 @@ class EvaluationInputTests(unittest.TestCase):
             comparison_path = root / "comparison.npy"
             metrics_dir = root / "metrics"
             (root / "run_params.json").write_text(
-                json.dumps({"models": {"model": "model.pth"}}), encoding="utf-8"
+                json.dumps({"algorithms": ["candidate"], "algorithm_labels": {"candidate": "CANDIDATE"}}), encoding="utf-8"
             )
             with h5py.File(h5_path, "r") as handle:
                 x = handle["x_grid"][:] * 1000
@@ -906,7 +834,7 @@ class EvaluationInputTests(unittest.TestCase):
             np.save(comparison_path, np.stack((image, image - 1.0)))
             args = SimpleNamespace(
                 comparison_npy=str(comparison_path),
-                methods="model",
+                methods="candidate",
                 method_labels=None,
                 h5_path=str(h5_path),
                 h5_sample_idx=0,
@@ -922,7 +850,7 @@ class EvaluationInputTests(unittest.TestCase):
             plot_args = SimpleNamespace(
                 metrics_dir=str(metrics_dir),
                 dr=None,
-                reference_mode="auto",
+                repeat_references=False,
                 profile_roi_index=None,
                 profile_target_index=None,
             )
@@ -955,34 +883,6 @@ class EvaluationInputTests(unittest.TestCase):
             self.assertAlmostEqual(float(targets[0]["FWHM_axial_mm"]), 13 * interval)
             self.assertAlmostEqual(float(targets[0]["FWHM_lateral_mm"]), 31 * interval)
 
-    def test_plot_reader_rejects_non_object_run_params(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            metrics = root / "metrics"
-            metrics.mkdir()
-            with self.assertRaisesRegex(FileNotFoundError, "auto reference mode requires"):
-                infer_repeat_references(metrics, "auto")
-            (root / "run_params.json").write_text("[]", encoding="utf-8")
-
-            with self.assertRaisesRegex(ValueError, "顶层必须是对象"):
-                infer_repeat_references(metrics, "auto")
-            (root / "run_params.json").write_text(
-                json.dumps({"models": {}, "algorithms": []}), encoding="utf-8"
-            )
-            with self.assertRaisesRegex(ValueError, "之一"):
-                infer_repeat_references(metrics, "auto")
-
-    def test_plot_reader_infers_algorithm_run_params(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            metrics = root / "metrics"
-            metrics.mkdir()
-            (root / "run_params.json").write_text(
-                json.dumps({"algorithms": ["das"]}), encoding="utf-8"
-            )
-
-            self.assertFalse(infer_repeat_references(metrics, "auto"))
-
     def test_plot_reader_rejects_non_object_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             metrics = Path(directory)
@@ -990,7 +890,7 @@ class EvaluationInputTests(unittest.TestCase):
             args = SimpleNamespace(
                 metrics_dir=str(metrics),
                 dr=None,
-                reference_mode="auto",
+                repeat_references=False,
                 profile_roi_index=None,
                 profile_target_index=None,
             )
@@ -1006,10 +906,10 @@ class PlotOutputTests(unittest.TestCase):
             metrics = root / "metrics"
             metrics.mkdir()
             (root / "run_params.json").write_text(
-                json.dumps({"models": {"model": "model.pth"}}), encoding="utf-8"
+                json.dumps({"algorithms": ["candidate"], "algorithm_labels": {"candidate": "CANDIDATE"}}), encoding="utf-8"
             )
             args = SimpleNamespace(
-                metrics_dir=str(metrics), dr=None, reference_mode="auto",
+                metrics_dir=str(metrics), dr=None, repeat_references=False,
                 profile_roi_index=None, profile_target_index=None,
             )
             with patch("evaluation.plot_metrics.parse_args", return_value=args):
@@ -1025,7 +925,7 @@ class PlotOutputTests(unittest.TestCase):
             comparison_path = root / "comparison.npy"
             np.save(comparison_path, np.zeros((1, 201, 201)))
             (root / "run_params.json").write_text(
-                json.dumps({"models": {"model": "model.pth"}}), encoding="utf-8"
+                json.dumps({"algorithms": ["candidate"], "algorithm_labels": {"candidate": "CANDIDATE"}}), encoding="utf-8"
             )
             (metrics / "summary_metrics.csv").write_text(
                 "status\nnot_applicable\n", encoding="utf-8"
@@ -1044,7 +944,7 @@ class PlotOutputTests(unittest.TestCase):
                 encoding="utf-8",
             )
             args = SimpleNamespace(
-                metrics_dir=str(metrics), dr=None, reference_mode="auto",
+                metrics_dir=str(metrics), dr=None, repeat_references=False,
                 profile_roi_index=None, profile_target_index=None,
             )
             with patch("evaluation.plot_metrics.parse_args", return_value=args):
@@ -1112,7 +1012,7 @@ class PlotOutputTests(unittest.TestCase):
             metrics = root / "metrics"
             metrics.mkdir()
             (root / "run_params.json").write_text(
-                json.dumps({"models": {"model": "model.pth"}}), encoding="utf-8"
+                json.dumps({"algorithms": ["candidate"], "algorithm_labels": {"candidate": "CANDIDATE"}}), encoding="utf-8"
             )
             (metrics / "evaluation_meta.json").write_text(
                 json.dumps({"comparison_npy": "missing.npy", "h5_path": "missing.h5"}),
@@ -1133,7 +1033,7 @@ class PlotOutputTests(unittest.TestCase):
             args = SimpleNamespace(
                 metrics_dir=str(metrics),
                 dr=None,
-                reference_mode="auto",
+                repeat_references=False,
                 profile_roi_index=None,
                 profile_target_index=None,
             )

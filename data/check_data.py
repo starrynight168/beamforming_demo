@@ -732,8 +732,13 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
             if key not in config
         )
         validate_config_schema(config, hf, problems)
-        samples = config.get("source_samples")
+        sample_metadata = config.get("source_samples")
         n_samples = hf["reference_iq_db"].shape[0] if "reference_iq_db" in hf else 0
+        if not isinstance(sample_metadata, dict) or sample_metadata.get("encoding") != "root_labels" or sample_metadata.get("count") != n_samples or sample_metadata.get("acquisition_id_dataset") != "/acquisition_id":
+            problems.append("config_yaml.source_samples 必须描述根级样本标签")
+            samples = None
+        else:
+            samples = sample_metadata.get("records")
         if not isinstance(samples, list) or len(samples) != n_samples:
             problems.append(
                 "config_yaml.source_samples 数量必须与 H5 样本数一致",

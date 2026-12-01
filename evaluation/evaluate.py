@@ -95,12 +95,6 @@ def parse_args():
         default=None,
         help="输入信号域；默认读取 H5 声明，显式值须与 H5 输入域一致。",
     )
-    parser.add_argument(
-        "--model_semantics_version",
-        type=int,
-        default=None,
-        help="评估所用 checkpoint 的 model_semantics_version。",
-    )
     return parser.parse_args()
 
 
@@ -165,7 +159,7 @@ def load_method_names(args, comparison_path, n_panels, has_gt):
             if not all(isinstance(name, str) and name for name in names):
                 raise ValueError("run_params.json 算法标签必须是非空字符串")
         else:
-            names = load_model_names(params, n_panels, has_gt, params_path)
+            raise ValueError("run_params.json 必须包含 algorithms 列表")
     if has_gt:
         names = ["GT", *names]
     if len(names) != n_panels:
@@ -174,28 +168,6 @@ def load_method_names(args, comparison_path, n_panels, has_gt):
         )
     if len(names) != len(set(names)):
         raise ValueError(f"Method labels must be unique: {names}")
-    return names
-
-
-def load_model_names(params, n_panels, has_gt, params_path):
-    model_map = params.get("models")
-    if not isinstance(model_map, dict) or not model_map:
-        raise ValueError(f"run_params.json 缺少当前格式的 models 字典: {params_path}")
-    model_names = list(model_map)
-    evaluation = params.get("evaluation")
-    if not isinstance(evaluation, dict):
-        raise ValueError(f"run_params.json evaluation 必须是对象: {params_path}")
-    skip_baselines = evaluation.get("skip_baselines")
-    if not isinstance(skip_baselines, bool):
-        raise ValueError(f"run_params.json evaluation.skip_baselines 必须是布尔值: {params_path}")
-    baseline_names = [] if skip_baselines else ["DAS", "MV"]
-    names = [*baseline_names, *model_names]
-    n_methods = n_panels - 1 if has_gt else n_panels
-    if len(names) != n_methods:
-        raise ValueError(
-            f"run_params.json 中的模型/基线数量与 comparison 不一致: "
-            f"expected={n_methods}, actual={len(names)}"
-        )
     return names
 
 
@@ -460,7 +432,7 @@ def write_csv(path, rows, fieldnames):
         writer.writerows(rows)
 
 
-def main():
+def main(extra_metadata=None):
     """Run the command-line workflow."""
     args = parse_args()
     positive_args = {
@@ -777,7 +749,6 @@ def main():
         "grid": grid,
         "reference": reference,
         "algorithm_depth_sampling": algorithm_sampling,
-        "model_semantics_version": getattr(args, "model_semantics_version", None),
         "contrast_roi_count": len(rois),
         "speckle_roi_count": len(speckle_rois),
         "resolution_target_count": len(targets),
@@ -815,6 +786,7 @@ def main():
         "normalization": "Each output and GT frame is independently peak-normalized to 0 dB before relative metrics.",
         "note": "Standard metrics use the predefined phantom ROI and target definitions when available.",
     }
+    meta.update(extra_metadata or {})
     with open(
         os.path.join(out_dir, "evaluation_meta.json"),
         "w",

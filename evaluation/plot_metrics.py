@@ -245,12 +245,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Plot evaluation CSV outputs.")
     parser.add_argument("--metrics_dir", default=os.path.join("results", "metrics"))
     parser.add_argument("--dr", type=float)
-    parser.add_argument(
-        "--reference-mode",
-        choices=("auto", "model", "algorithms"),
-        default="auto",
-        help="auto 从同目录 run_params.json 推断；也可显式指定 model 或 algorithms",
-    )
+    parser.add_argument("--repeat-references", action="store_true")
     parser.add_argument("--profile-roi-index", type=int, help="Cyst ROI编号，从1开始")
     parser.add_argument("--profile-target-index", type=int, help="Point target编号，从1开始")
     return parser.parse_args()
@@ -290,25 +285,6 @@ def select_profile_index(items, requested_index, label, center_x_mm=0.0, center_
         key=lambda index: (items[index]["x_mm"] - center_x_mm) ** 2
         + (items[index]["z_mm"] - center_z_mm) ** 2,
     )
-
-
-def infer_repeat_references(metrics_dir, reference_mode):
-    if reference_mode == "model":
-        return True
-    if reference_mode == "algorithms":
-        return False
-    params_path = Path(metrics_dir).parent / "run_params.json"
-    if not params_path.is_file():
-        raise FileNotFoundError(f"auto reference mode requires {params_path}")
-    with params_path.open(encoding="utf-8") as file:
-        params = json.load(file)
-    if not isinstance(params, dict):
-        raise ValueError(f"run_params.json 顶层必须是对象: {params_path}")
-    if isinstance(params.get("models"), dict) and "algorithms" not in params:
-        return True
-    if isinstance(params.get("algorithms"), list) and "models" not in params:
-        return False
-    raise ValueError(f"run_params.json 必须包含 models 或 algorithms 之一: {params_path}")
 
 
 def finite_value(value):
@@ -1004,7 +980,7 @@ def main():
     dr = float(meta.get("dr", 60.0) if args.dr is None else args.dr)
     if not np.isfinite(dr) or dr <= 0:
         raise ValueError("dr 必须是有限正数")
-    repeat_references = infer_repeat_references(metrics_dir, args.reference_mode)
+    repeat_references = args.repeat_references
 
     summary_path = os.path.join(metrics_dir, "summary_metrics.csv")
     if not os.path.isfile(summary_path):

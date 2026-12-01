@@ -228,7 +228,7 @@ def main(argv=None):
     output = ToolOutput("compare_input_normalization", args.output_dir)
     output.config({
         "tool": "compare_input_normalization",
-        "scope": "four standard scenes; aligned dynamic-aperture samples; no trained model or image-quality measurement",
+        "scope": "four standard scenes; aligned dynamic-aperture samples; no image-quality measurement",
         "signal_domain": args.signal_domain,
         "pixels_per_scene": args.pixels,
         "seed": args.seed,

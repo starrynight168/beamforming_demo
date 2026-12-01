@@ -60,15 +60,15 @@ class ResultCacheTests(unittest.TestCase):
             root = Path(directory)
             h5_path = root / "input.h5"
             h5_path.write_bytes(b"first")
-            checkpoint = root / "model.bin"
-            checkpoint.write_bytes(b"weights-v1")
+            artifact_path = root / "dependency.bin"
+            artifact_path.write_bytes(b"data-v1")
             scene = {"id": "custom", "h5_path": str(h5_path), "sample_idx": 0}
             config = {
                 "params": {"select_angles": "1"},
                 "algorithm_params": {
                     "das": {
                         "aperture_mode": "discrete",
-                        "checkpoint": str(checkpoint),
+                        "artifact_path": str(artifact_path),
                     }
                 },
             }
@@ -90,7 +90,7 @@ class ResultCacheTests(unittest.TestCase):
             self.assertTrue(
                 can_reuse_existing(root, config, scene, "das", args)[0]
             )
-            checkpoint.write_bytes(b"weights-v2")
+            artifact_path.write_bytes(b"weights-v2")
             self.assertFalse(
                 can_reuse_existing(root, config, scene, "das", args)[0]
             )
@@ -317,9 +317,9 @@ class BeamformingEdgeTests(unittest.TestCase):
 
     def test_build_page_method_colors_avoids_duplicate_colors(self):
         for methods in (
-            ["FP32", "PTQ W4", "PTQ W8"],
-            ["FP32", "MODEL"],
-            ["roi05", "QAT", "m0", "m1"],
+            ["method A", "method B4", "method B8"],
+            ["method A", "method B"],
+            ["method A", "method B", "m0", "m1"],
         ):
             with self.subTest(methods=methods):
                 colors = build_page_method_colors(methods)

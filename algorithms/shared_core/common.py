@@ -980,9 +980,9 @@ def result_cache_signature(h5_path, method_name, parameters=None, *, extra_args=
     dependencies = {}
     for name, value in effective_parameters.items():
         normalized_name = str(name).lower().replace("-", "_")
-        if normalized_name == "h5_path" or not any(
-            token in normalized_name
-            for token in ("_path", "_file", "config", "checkpoint", "weights")
+        if normalized_name == "h5_path" or not (
+            normalized_name in metadata.get("dependency_file_parameters", ())
+            or any(token in normalized_name for token in ("_path", "_file", "config"))
         ):
             continue
         if not isinstance(value, (str, Path)):

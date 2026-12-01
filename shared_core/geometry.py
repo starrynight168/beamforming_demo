@@ -20,7 +20,7 @@ def aperture_channel_count(depth, f_number, pitch):
     """Discrete dynamic-aperture channel count ``floor(depth / (F * pitch)) + 1``.
 
     NumPy scalars/arrays and torch tensors are both accepted so the classical
-    beamformers, training, and diagnostics share one aperture-size rule.
+    beamformers and diagnostics share one aperture-size rule.
     """
     ratio = depth / (f_number * pitch)
     floor = getattr(ratio, "floor", None)

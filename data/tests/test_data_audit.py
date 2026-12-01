@@ -502,7 +502,7 @@ class DataPipelineTests(unittest.TestCase):
             )
             with h5py.File(output, "r+") as handle:
                 config = yaml.safe_load(handle["config_yaml"][()])
-                sample = config["source_samples"][0]
+                sample = config["source_samples"]["records"][0]
                 for source in ("simulation", "experiments"):
                     for mode in ("contrast_speckle", "resolution_distortion"):
                         with self.subTest(mode=mode, source=source):
@@ -537,7 +537,7 @@ class DataPipelineTests(unittest.TestCase):
                 )
                 for field, value, message in cases:
                     with self.subTest(field=field, value=value):
-                        config["source_samples"][0] = {**valid_sample, field: value}
+                        config["source_samples"]["records"][0] = {**valid_sample, field: value}
                         handle["config_yaml"][()] = yaml.safe_dump(
                             config, sort_keys=False
                         )

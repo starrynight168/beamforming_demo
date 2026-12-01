@@ -313,15 +313,15 @@ class AlgorithmAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             h5_path = root / "input.h5"
-            checkpoint = root / "model.pth"
+            artifact_path = root / "dependency.bin"
             config = root / "model.yaml"
             h5_path.write_bytes(b"input")
-            checkpoint.write_bytes(b"weights")
+            artifact_path.write_bytes(b"content")
             config.write_bytes(b"config")
-            extra = ["--checkpoint", str(checkpoint), f"--eval-config={config}", "--no_fbss"]
+            extra = ["--artifact_path", str(artifact_path), f"--eval-config={config}", "--no_fbss"]
             first = result_cache_signature(h5_path, "das", extra_args=extra)
             self.assertEqual(len(first["dependencies"]), 2)
-            checkpoint.write_bytes(b"new weights")
+            artifact_path.write_bytes(b"new content")
             second = result_cache_signature(h5_path, "das", extra_args=extra)
             self.assertNotEqual(first["dependencies"], second["dependencies"])
 
@@ -621,7 +621,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             h5_path = root / "input.h5"
             dependency = root / "weights.bin"
             h5_path.write_bytes(b"h5 input")
-            dependency.write_bytes(b"weights")
+            dependency.write_bytes(b"content")
             params = {"weights_path": str(dependency)}
 
             first = result_cache_signature(h5_path, "das", params)
@@ -833,6 +833,11 @@ class AlgorithmAuditTests(unittest.TestCase):
                 hf["config_yaml"] = yaml.safe_dump({
                     "acquisition": {"fc_hz": 1e6},
                     "generation": {
+                        "reconstruction_config": {"reconstruction": {
+                            "f_number": 1.5, "dr": 60, "dynamic_aperture": True,
+                            "tgc": True, "tgc_alpha": 0.5, "window": "rect",
+                            "interp_by_domain": {"rf": "sinc", "analytic_rf": "sinc", "iq": "cubic"},
+                        }, "algorithm_params": {}},
                         "storage": {"inputs": {"rf": {"dtype": "float32", "normalization": "none"}}},
                         "ground_truth": {"tgc": True, "tgc_alpha_db_cm_mhz": 0.5},
                         "input_iq": {
@@ -989,6 +994,15 @@ class AlgorithmAuditTests(unittest.TestCase):
                         raw, fc=4., selected_bins=bins, prepared_analytic=analytic, **geometry
                     )
                     self.assertTrue(low < abs(result.item() / reference.item()) < high)
+
+    def test_rf_iq_grid_rejects_missing_reconstruction_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.h5"
+            with h5py.File(path, "w") as handle:
+                handle["h5_schema_version"] = 3
+                handle["config_yaml"] = yaml.safe_dump({"generation": {}})
+                with self.assertRaisesRegex(ValueError, "reconstruction_config"):
+                    compare_rf_iq_grid.read_settings(handle)
 
     def test_rf_iq_grid_zero_peak_uses_floor_but_nonfinite_data_is_rejected(self):
         np.testing.assert_array_equal(

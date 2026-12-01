@@ -756,8 +756,6 @@ def run_ablation_evaluation(
         "evaluation.plot_metrics",
         "--metrics_dir",
         str(metrics_dir),
-        "--reference-mode",
-        "algorithms",
     ]
     if run_process(plot_cmd, ROOT, out_dir) != 0:
         raise RuntimeError("消融统一指标绘图失败")

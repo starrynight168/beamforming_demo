@@ -678,6 +678,13 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
             },
         },
         "generation": {
+            "reconstruction_config": {
+                "reconstruction": {"reference_sources": ground_truth},
+                "algorithm_params": {},
+                "outputs": {"reference": "reference_iq_db", "dtype": output_dtype},
+                "storage": {"inputs": storage, "outputs": {"dtype": output_dtype}},
+                "compression": {"type": "gzip", "level": 4},
+            },
             "input_iq": {
                 "source": "PICMUS_baseband_iq",
                 "source_layout": ["angle", "channel", "time"],
@@ -713,7 +720,11 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
                 },
             },
         },
-        "source_samples": [
+        "source_samples": {
+            "encoding": "root_labels",
+            "count": len(items),
+            "acquisition_id_dataset": "/acquisition_id",
+            "records": [
             {
                 "sample_index": index,
                 "id": item["meta"]["name"],
@@ -737,7 +748,8 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
                 },
             }
             for index, item in enumerate(items)
-        ],
+            ],
+        },
         "path_convention": {
             "type": "relative",
             "base": "PICMUS_ROOT",
