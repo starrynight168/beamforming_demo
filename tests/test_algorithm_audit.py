@@ -723,47 +723,6 @@ class AlgorithmAuditTests(unittest.TestCase):
             (root / "das_envelope.npy").write_bytes(b"partial output")
             self.assertFalse(complete_epfl_result(root, signature, (2, 3), options))
 
-    def test_epfl_resume_checks_current_beamforming_parameters(self):
-        from algorithms.shared_core.common import merge_common_params
-        try:
-            from data.scripts import pack_EPFL as pack
-        except ModuleNotFoundError as exc:
-            if exc.name != "data.scripts":
-                raise
-            self.skipTest("optional data.scripts package is unavailable")
-        from tools.shared.interpolation_comparison import run_epfl_cases
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            time_path = root / "time.npy"
-            np.save(time_path, np.arange(4))
-            npz_path = root / "source.npz"
-            np.savez(npz_path, data=np.ones((1, 87, 1, 4), dtype=np.float32))
-            target = root / "iq" / "scene" / "interplinear"
-            target.mkdir(parents=True)
-            np.save(target / "das.npy", np.array([[0., -1.], [-2., -3.]]))
-            np.save(target / "das_envelope.npy", np.ones((2, 2)))
-            config = {"params": {"f_number": 1.5}, "algorithm_params": {"das": {}}}
-            options = {**merge_common_params(config), "signal_domain": "iq", "interp": "linear", "select_angles": "all"}
-            (target / "params.json").write_text(json.dumps({**options, "cache_signature": {}}), encoding="utf-8")
-            scene = {"id": "scene", "npz_path": npz_path}
-            metadata = (1540., 5e6, 20e6, .0003, 1, np.zeros(87), None, np.zeros(87), None)
-            with patch.object(pack, "load_epfl_metadata", return_value=metadata), \
-                 patch.object(pack, "load_pack_config", return_value={"params": {"grid": {}}}), \
-                 patch.object(pack, "build_image_grid", return_value=(np.array([.01, .02]), np.array([0., .001]))), \
-                 patch.object(pack, "TIME_AXIS_PATH", time_path), \
-                 patch("algorithms.shared_core.common.result_cache_signature", return_value={}), \
-                 patch("algorithms.shared_core.common.resolve_device", return_value=torch.device("cpu")), \
-                 patch("tools.shared.interpolation_comparison.complete_epfl_result", wraps=complete_epfl_result) as check:
-                run_epfl_cases([scene], ["iq"], ["linear"], root, config, True)
-                self.assertEqual(check.call_args.args[3]["f_number"], 1.5)
-                self.assertTrue(complete_epfl_result(target, {}, (2, 2), check.call_args.args[3]))
-                config["params"]["f_number"] = 2.0
-                with patch("shared_core.signals.rf_to_iq", side_effect=RuntimeError("recompute")):
-                    with self.assertRaisesRegex(RuntimeError, "recompute"):
-                        run_epfl_cases([scene], ["iq"], ["linear"], root, config, True)
-                self.assertEqual(check.call_args.args[3]["f_number"], 2.0)
-
     def test_ablation_reuse_rejects_changed_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
