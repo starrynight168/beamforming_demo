@@ -50,7 +50,6 @@ METHOD_COLORS = {
     "FP32": "#d62728",
     "QAT": "#e69f00",
     "PTQ": "#548235",
-    "roi05": "#d62728",
 }
 
 RASTER_DPI = 600
