@@ -20,6 +20,7 @@ import yaml
 
 from algorithms.shared_core.common import (
     add_common_arguments,
+    algorithm_metadata,
     configured_depth_subdivisions,
     DEPTH_GRID_ALGORITHMS,
     add_scale_bar,
@@ -228,8 +229,10 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
         "--dr",
         str(params["dr"]),
     ]
-    if algorithm != "mban":
-        cmd.extend(["--window", str(params["window"]), "--interp", str(params["interp"])])
+    omitted = algorithm_metadata(algorithm).get("omit_common_options", ())
+    for name in ("window", "interp"):
+        if name not in omitted:
+            cmd.extend([f"--{name}", str(params[name])])
     flag(
         cmd,
         bool(params["dynamic_aperture"]),

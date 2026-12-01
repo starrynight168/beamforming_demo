@@ -160,7 +160,7 @@ def get_color(method_name):
 
 
 def display_method(method):
-    return "MBAN" if str(method) == "roi05" else str(method)
+    return str(method)
 
 
 def _model_color(method):

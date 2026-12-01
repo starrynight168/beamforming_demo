@@ -638,13 +638,13 @@ class EvaluationInputTests(unittest.TestCase):
             params = comparison.parent / "run_params.json"
             args = SimpleNamespace(methods=None, method_labels=None)
             for skip_baselines, expected in (
-                (False, ["GT", "DAS", "MV", "MBAN"]),
-                (True, ["GT", "MBAN"]),
+                (False, ["GT", "DAS", "MV", "MODEL"]),
+                (True, ["GT", "MODEL"]),
             ):
                 params.write_text(
                     json.dumps(
                         {
-                            "models": {"MBAN": "model.pth"},
+                            "models": {"MODEL": "model.pth"},
                             "evaluation": {"skip_baselines": skip_baselines},
                         }
                     ),

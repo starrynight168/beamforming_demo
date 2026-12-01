@@ -28,11 +28,9 @@ def format_log_line(message: str, level: str = "INFO", *, timestamp: str | None 
 
 
 def _use_color() -> bool:
-    if os.environ.get("MBAN_NO_COLOR", "").strip().lower() in _TRUE:
-        return False
     if os.environ.get("NO_COLOR", "").strip().lower() in _TRUE:
         return False
-    if os.environ.get("MBAN_FORCE_COLOR", "").strip().lower() in _TRUE:
+    if os.environ.get("FORCE_COLOR", "").strip().lower() in _TRUE:
         return True
     return getattr(sys.stdout, "isatty", lambda: False)()
 

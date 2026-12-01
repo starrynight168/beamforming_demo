@@ -1,6 +1,7 @@
 """Shared runtime, numerical, data, and output helpers for algorithms."""
 
 import argparse
+import ast
 import inspect
 import json
 import math
@@ -687,6 +688,7 @@ def save_algorithm_result(
     *,
     linear_envelope=None,
     compute_z=None,
+    depth_sampling_mode=None,
 ):
     """Save the standard algorithm artifacts and return the method directory."""
     method_dir = Path(args.output_dir) / method_name
@@ -723,7 +725,7 @@ def save_algorithm_result(
     if isinstance(sample, PackedSample):
         params["grid"] = grid_metadata(sample.x_grid, sample.z_grid)
         params["image_depth_rows"] = len(sample.z_grid)
-        sampling = _reconstruction_sampling(sample, compute_z, args, method_name)
+        sampling = _reconstruction_sampling(sample, compute_z, args, method_name, depth_sampling_mode)
         if sampling is not None:
             params["depth_sampling"] = sampling
             params["beamforming_depth_rows"] = sampling["beamforming_depth_rows"]
@@ -751,11 +753,11 @@ def format_method_name(method_name):
     }.get(method_name, method_name.upper())
 
 
-def _reconstruction_sampling(sample, compute_z, args, method_name):
+def _reconstruction_sampling(sample, compute_z, args, method_name, depth_sampling_mode):
     if compute_z is None:
         return None
-    if method_name == "mban":
-        mode = DEFAULT_DEPTH_SUBDIVISIONS[sample.signal_domain]
+    if depth_sampling_mode is not None:
+        mode = depth_sampling_mode
     elif method_name == "fdmas" and sample.signal_domain == "rf":
         mode = "fdmas_filter"
     else:
@@ -763,7 +765,7 @@ def _reconstruction_sampling(sample, compute_z, args, method_name):
     return depth_sampling_metadata(sample.z_grid, compute_z, mode)
 
 
-def log_beamforming_start(method_name, args, device, sample, angles, t0, compute_z, parameters=()):
+def log_beamforming_start(method_name, args, device, sample, angles, t0, compute_z, parameters=(), *, depth_sampling_mode=None):
     method_dir = Path(args.output_dir) / method_name
     method_dir.mkdir(parents=True, exist_ok=True)
     path = method_dir / "algorithm.log"
@@ -788,7 +790,7 @@ def log_beamforming_start(method_name, args, device, sample, angles, t0, compute
         f"| t0={time_zero * 1e6:.3f} μs | has_gt={str(sample.has_gt).lower()}",
         path=path,
     )
-    sampling = _reconstruction_sampling(sample, compute_z, args, method_name)
+    sampling = _reconstruction_sampling(sample, compute_z, args, method_name, depth_sampling_mode)
     grid = format_grid(grid_metadata(sample.x_grid, sample.z_grid))
     internal = format_depth_sampling(sampling)
     log(f"[GRID] {grid} | internal_depth={internal}", path=path, console=not nested)
@@ -971,7 +973,9 @@ def result_cache_signature(h5_path, method_name, parameters=None, *, extra_args=
         elif index + 1 < len(extra_args) and not extra_args[index + 1].startswith("--"):
             effective_parameters[name] = extra_args[index + 1]
     sources = {}
-    for source_path in algorithm_source_paths(method_name, effective_parameters.get("train_root")):
+    metadata = algorithm_metadata(method_name)
+    root_parameter = metadata.get("dependency_root_parameter")
+    for source_path in algorithm_source_paths(method_name, effective_parameters.get(root_parameter)):
         sources[str(source_path.resolve())] = sha256_file(source_path)
     dependencies = {}
     for name, value in effective_parameters.items():
@@ -1007,45 +1011,30 @@ def result_cache_signature(h5_path, method_name, parameters=None, *, extra_args=
     }
 
 
-def algorithm_source_paths(method_name, train_root=None):
+def algorithm_metadata(method_name):
+    path = Path(__file__).resolve().parent.parent / f"{method_name}.py"
+    if not path.is_file():
+        return {}
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "ALGORITHM_METADATA" for target in node.targets):
+            return ast.literal_eval(node.value)
+    return {}
+
+
+def algorithm_source_paths(method_name, dependency_root=None):
     script_path = Path(__file__).resolve()
     algorithm_dir = script_path.parent.parent
-    mban_sources = (
-        "eval_core/inference.py",
-        "eval_core/models.py",
-        "eval_core/calibration.py",
-        "eval_core/hardware.py",
-        "shared_core/beamforming.py",
-        "shared_core/checkpoints.py",
-        "shared_core/config.py",
-        "shared_core/config_schema.py",
-        "shared_core/controls.py",
-        "shared_core/crossbar.py",
-        "shared_core/data.py",
-        "shared_core/geometry.py",
-        "shared_core/hardware.py",
-        "shared_core/hardware_config.py",
-        "shared_core/hardware_layers.py",
-        "shared_core/interpolation.py",
-        "shared_core/model.py",
-        "shared_core/operators.py",
-        "shared_core/runtime.py",
-        "shared_core/signal_chain.py",
-        "shared_core/signals.py",
-        "shared_core/images.py",
-        "shared_core/splits.py",
-    )
-    train_root = Path(resolve_project_path(train_root, PROJECT_ROOT)) if train_root else PROJECT_ROOT / "train"
+    metadata = algorithm_metadata(method_name)
+    dependency_root = Path(resolve_project_path(dependency_root, PROJECT_ROOT)) if dependency_root else PROJECT_ROOT / metadata.get("dependency_root_default", ".")
     dependencies = {
         "ccmv": (algorithm_dir / "mv.py",),
         "esbmv": (algorithm_dir / "mv.py",),
         "gcfmv": (algorithm_dir / "mv.py",),
         "cmsaw": (algorithm_dir / "mv.py",),
-        "mban": (
-            *tuple(train_root / source for source in mban_sources),
-            PROJECT_ROOT / "shared_core/reconstruction_metadata.py",
-        ),
     }
+    extra_sources = tuple(dependency_root / source for source in metadata.get("dependency_sources", ()))
+    extra_sources += tuple(PROJECT_ROOT / source for source in metadata.get("project_sources", ()))
     return (
         algorithm_dir / f"{method_name}.py",
         script_path,
@@ -1062,4 +1051,5 @@ def algorithm_source_paths(method_name, train_root=None):
         PROJECT_ROOT / "shared_core/h5_schema.py",
         algorithm_dir / "shared_core/beamforming.py",
         *dependencies.get(method_name, ()),
+        *extra_sources,
     )

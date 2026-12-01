@@ -318,7 +318,7 @@ class BeamformingEdgeTests(unittest.TestCase):
     def test_build_page_method_colors_avoids_duplicate_colors(self):
         for methods in (
             ["FP32", "PTQ W4", "PTQ W8"],
-            ["FP32", "MBAN"],
+            ["FP32", "MODEL"],
             ["roi05", "QAT", "m0", "m1"],
         ):
             with self.subTest(methods=methods):

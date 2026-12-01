@@ -58,7 +58,7 @@ def run_process(command, cwd, run_dir):
     environment = os.environ.copy()
     environment["PYTHONUNBUFFERED"] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
-    environment["MBAN_NO_COLOR"] = "1"
+    environment["NO_COLOR"] = "1"
     process = subprocess.Popen(
         command,
         cwd=cwd,

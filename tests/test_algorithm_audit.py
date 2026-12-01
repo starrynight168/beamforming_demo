@@ -467,10 +467,8 @@ class AlgorithmAuditTests(unittest.TestCase):
                         },
                     }
                 }))
-            has_mban = (Path(__file__).resolve().parents[1] / "algorithms" / "mban.py").is_file()
             config = {
-                "algorithms": ["das"] + (["mban"] if has_mban else []), "params": {"dr": 60, "interp": "cubic", "window": "hann"},
-                "algorithm_params": {"mban": {"kind": "fp32", "checkpoint": "unused.pth"}},
+                "algorithms": ["das"], "params": {"dr": 60, "interp": "cubic", "window": "hann"},
                 "scenes": [{"id": "sample", "h5_path": str(h5_path), "sample_idx": 0}],
             }
             config_path = root / "config.yaml"
@@ -478,8 +476,6 @@ class AlgorithmAuditTests(unittest.TestCase):
             scene_dir = root / "output" / "sample"
             (scene_dir / "das").mkdir(parents=True)
             np.save(scene_dir / "das" / "das.npy", [[0.0, -10.0], [-20.0, -30.0]])
-            (scene_dir / "mban").mkdir()
-            np.save(scene_dir / "mban" / "mban.npy", [[0.0, -11.0], [-21.0, -31.0]])
             args = argparse.Namespace(
                 config=str(config_path), scene="sample", algorithms=None,
                 output_root=str(root / "output"), python_exe=sys.executable,
@@ -497,12 +493,6 @@ class AlgorithmAuditTests(unittest.TestCase):
             self.assertEqual(command[command.index("--depth-subdivisions") + 1], "3")
             self.assertEqual(command[command.index("--interp") + 1], "cubic")
             self.assertEqual(command[command.index("--window") + 1], "hann")
-            if has_mban:
-                mban_command = process.call_args_list[1].args[0]
-                self.assertTrue({"--interp", "--window", "--depth-subdivisions"}.isdisjoint(mban_command))
-                from algorithms import mban
-                with patch("sys.argv", mban_command[2:]):
-                    self.assertEqual(mban.parse_args().kind, "fp32")
             params = json.loads((scene_dir / "run_params.json").read_text(encoding="utf-8"))
             self.assertEqual(params["params"]["dr"], 40)
             self.assertFalse(params["params"]["tgc"])
@@ -537,8 +527,6 @@ class AlgorithmAuditTests(unittest.TestCase):
         algorithms = [
             "das", "mv", "ccmv", "esbmv", "gcfmv", "fdmas", "cmsaw", "template_algorithm",
         ]
-        if (project_root / "algorithms" / "mban.py").is_file():
-            algorithms.append("mban")
         for name in algorithms:
             commands = (
                 ([sys.executable, f"{name}.py", "--help"], project_root / "algorithms"),
