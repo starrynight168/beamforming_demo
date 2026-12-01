@@ -71,7 +71,6 @@ from tools.code import (
     generate_point_target_images,
     run_ablation,
 )
-from tools.shared.interpolation_comparison import complete_epfl_result
 from tools.shared.rf_beamforming import (
     estimate_stft_frequency_bands, prepare_analytic_rf, read_center_iq, rf_mv, stft_frequency_mv,
 )
@@ -702,26 +701,6 @@ class AlgorithmAuditTests(unittest.TestCase):
             self.assertTrue(can_reuse_existing(root, config, scene, "das", args)[0])
             manifest.write_text("[]", encoding="utf-8")
             self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
-
-    def test_epfl_cache_rejects_changed_dependencies_and_bad_arrays(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            signature = {"dependencies": {"settings": 1}}
-            np.save(root / "das.npy", np.zeros((2, 3), dtype=np.float32))
-            np.save(root / "das_envelope.npy", np.zeros((2, 3), dtype=np.float32))
-            options = {"signal_domain": "iq", "interp": "linear", "f_number": 1.5, "tgc": True}
-            (root / "params.json").write_text(json.dumps({"cache_signature": signature, **options}), encoding="utf-8")
-            self.assertTrue(complete_epfl_result(root, signature, (2, 3), options))
-            self.assertFalse(complete_epfl_result(root, {"dependencies": {"settings": 2}}, (2, 3), options))
-            for field, value in (("f_number", 2.0), ("tgc", False), ("interp", "cubic"), ("signal_domain", "rf")):
-                self.assertFalse(complete_epfl_result(root, signature, (2, 3), {**options, field: value}))
-            np.save(root / "das.npy", np.full((2, 3), np.nan))
-            self.assertFalse(complete_epfl_result(root, signature, (2, 3), options))
-            np.save(root / "das.npy", np.zeros((2, 3), dtype=np.float32))
-            np.save(root / "das_envelope.npy", -np.ones((2, 3), dtype=np.float32))
-            self.assertFalse(complete_epfl_result(root, signature, (2, 3), options))
-            (root / "das_envelope.npy").write_bytes(b"partial output")
-            self.assertFalse(complete_epfl_result(root, signature, (2, 3), options))
 
     def test_ablation_reuse_rejects_changed_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:

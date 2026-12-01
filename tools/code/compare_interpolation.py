@@ -31,9 +31,9 @@ from shared_core.plot_style import (  # noqa: E402
     save_figure,
     style_axes,
 )
-from tools.shared.interactive import PromptCancelled, path_input  # noqa: E402
+from tools.shared.interactive import PromptCancelled  # noqa: E402
 from tools.shared.workflow_common import BackCommandError, ExitCommandError  # noqa: E402
-from tools.shared.interpolation_comparison import run_epfl_cases, write_pairwise_metrics  # noqa: E402
+from tools.shared.interpolation_comparison import write_pairwise_metrics  # noqa: E402
 from tools.shared.run_output import (  # noqa: E402
     emit,
     prepare_output_tree,
@@ -400,13 +400,9 @@ def parse_args(argv=None):
     )
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument(
-        "--npz", nargs="+", type=Path,
-        help="一个或多个 EPFL 原始 NPZ，使用全部 87 角度做 DAS。省略时使用 PICMUS 四场景。",
-    )
-    parser.add_argument(
         "--algorithm",
         choices=tuple(workflow.ALGORITHMS),
-        help="固定使用的波束合成算法（PICMUS 默认 MV，EPFL NPZ 使用 DAS）",
+        help="固定使用的波束合成算法（默认 MV）",
     )
     parser.add_argument(
         "--domains",
@@ -437,17 +433,7 @@ def main(argv=None):
     args = parse_args(argv)
     config = load_config(args.config)
     interactive = sys.stdin.isatty() and argv is None and len(sys.argv) == 1
-    npz_paths = getattr(args, "npz", None)
-    if npz_paths is None and interactive:
-        source = workflow.ask_choice("选择数据源", [
-            ("picmus", "PICMUS 四场景 H5"),
-            ("epfl", "EPFL 原始 NPZ（87 角 DAS）"),
-        ])
-        if source == "epfl":
-            npz_paths = [path_input("拖入 EPFL 原始 NPZ")]
-    algorithm = args.algorithm or ("das" if npz_paths else "mv")
-    if npz_paths and algorithm != "das":
-        raise ValueError("EPFL NPZ 模式使用 DAS，请传入 --algorithm das 或省略该参数。")
+    algorithm = args.algorithm or "mv"
 
     default_domains = ",".join(DEFAULT_DOMAINS)
     raw_domains = args.domains
@@ -457,7 +443,7 @@ def main(argv=None):
         )
     domains = parse_domains(raw_domains or default_domains)
 
-    default_interps = "linear,sinc" if npz_paths else ",".join(DEFAULT_INTERPS)
+    default_interps = ",".join(DEFAULT_INTERPS)
     raw_interps = args.interps
     if raw_interps is None and interactive:
         raw_interps = workflow.ask_text(
@@ -465,23 +451,13 @@ def main(argv=None):
         )
     interps = parse_interps(raw_interps or default_interps)
 
-    if npz_paths:
-        scenes = []
-        for path in map(resolve, npz_paths):
-            if path.suffix.lower() != ".npz" or not path.is_file():
-                raise ValueError(f"EPFL 输入必须是存在的 NPZ 文件: {path}")
-            scenes.append({"id": path.stem, "npz_path": path})
-        if len({scene["id"].casefold() for scene in scenes}) != len(scenes):
-            raise ValueError("EPFL NPZ 采集 ID 不能重复。")
-    else:
-        scenes = select_scenes(config, domains=domains)
+    scenes = select_scenes(config, domains=domains)
 
     metrics_enabled = args.metrics
     if metrics_enabled is None:
         metrics_enabled = (
             workflow.ask_yes_no(
-                "是否计算同尺度包络对比指标？" if npz_paths
-                else "是否计算 PICMUS 标准指标及同尺度包络对比？",
+                "是否计算 PICMUS 标准指标及同尺度包络对比？",
                 default=True,
             )
             if interactive
@@ -507,23 +483,10 @@ def main(argv=None):
         "interps": interps,
         "metrics_enabled": metrics_enabled,
     }
-    if npz_paths:
-        protocol.update(
-            angle_count=87,
-            params=config.get("params"),
-            algorithm_params=(config.get("algorithm_params") or {}).get("das"),
-            scenes=[
-                {"id": scene["id"], "npz_path": str(scene["npz_path"]),
-                 "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-                for scene in scenes
-                for stat in (scene["npz_path"].stat(),)
-            ],
-        )
-    else:
-        protocol["scenes"] = [
-            {"id": s["id"], "role": s["role"], "h5_path": str(s["h5_path"]),
-             "sample_idx": s["sample_idx"]} for s in scenes
-        ]
+    protocol["scenes"] = [
+        {"id": s["id"], "role": s["role"], "h5_path": str(s["h5_path"]),
+         "sample_idx": s["sample_idx"]} for s in scenes
+    ]
     if args.run_dir:
         if not protocol_path.is_file():
             raise FileNotFoundError("续跑目录中没有 protocol.json。")
@@ -538,13 +501,12 @@ def main(argv=None):
     write_json(run_root / "run_config.json", protocol)
 
     emit(run_root, "prepare", f"[SWEEP] algorithm={algorithm} | domains={domains} | interpolations={interps}")
-    source_label = "epfl_87_angles" if npz_paths else "picmus_four_scenes"
-    emit(run_root, "info", f"[SWEEP] source={source_label} | scenes={[s['id'] for s in scenes]}")
+    emit(run_root, "info", f"[SWEEP] source=picmus_four_scenes | scenes={[s['id'] for s in scenes]}")
     emit(run_root, "info", f"metrics={str(metrics_enabled).lower()}")
 
     dr = float((config.get("params", {}) or {}).get("dr", 60.0))
-    all_rows = run_epfl_cases(scenes, domains, interps, run_root, config, bool(args.run_dir)) if npz_paths else []
-    for domain in (() if npz_paths else domains):
+    all_rows = []
+    for domain in domains:
         domain_config = deepcopy(config)
         domain_config.setdefault("params", {})["signal_domain"] = domain
         if metrics_enabled:
@@ -629,7 +591,7 @@ def main(argv=None):
     pairwise_path = None
     if metrics_enabled:
         pairwise_path = write_pairwise_metrics(all_rows, run_root, algorithm, dr)
-    if metrics_enabled and not npz_paths:
+    if metrics_enabled:
         collected = collect_metrics(scenes, domains, run_root)
         if collected:
             metrics_path, records = collected

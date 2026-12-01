@@ -70,6 +70,10 @@ class SoundSpeedEvaluationTest(unittest.TestCase):
 
 
 class InterpolationMatrixEvaluationTest(unittest.TestCase):
+    def test_demo_interpolation_rejects_epfl_input(self):
+        with self.assertRaises(SystemExit):
+            interp_tool.parse_args(["--npz", "scene.npz"])
+
     def test_interpolation_cli_uses_kebab_case_options(self):
         args = interp_tool.parse_args(["--output-dir", "results", "--run-dir", "run"])
         self.assertEqual(args.output_dir, "results")
