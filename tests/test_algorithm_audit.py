@@ -331,7 +331,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             h5_path.write_bytes(b"input")
             before = result_cache_signature(h5_path, "das")
             path_open = Path.open
-            for name in ("geometry.py", "selection.py", "phase.py", "plot_style.py"):
+            for name in ("geometry.py", "selection.py", "phase.py", "plot_style.py", "interpolation.py"):
                 def changed(path, *args, **kwargs):
                     stream = path_open(path, *args, **kwargs)
                     mode = args[0] if args else kwargs.get("mode", "r")

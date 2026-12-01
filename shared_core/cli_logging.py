@@ -9,9 +9,9 @@ _LEVEL_COLORS = {
     "INFO": "\x1b[1;37m",
     "DEBUG": "\x1b[1;90m",
     "SUCCESS": "\x1b[1;92m",
-    "WARNING": "\x1b[1;93;43m",
-    "ERROR": "\x1b[1;91;41m",
-    "CRITICAL": "\x1b[1;97;41m",
+    "WARNING": "\x1b[1;93m",
+    "ERROR": "\x1b[1;91m",
+    "CRITICAL": "\x1b[1;4;91m",
 }
 _RESET = "\x1b[0m"
 _TIME_COLOR = "\x1b[37m"
@@ -60,3 +60,29 @@ def write_log_line(line: str, *, path=None, flush=True, console=True) -> None:
 
 def is_log_line(line: str) -> bool:
     return _LOG_LINE.match(line) is not None
+
+
+STAGES = {
+    "prepare": "PREPARE",
+    "run": "RUN",
+    "progress": "PROGRESS",
+    "evaluate": "EVAL",
+    "warning": "TOOL",
+    "error": "TOOL",
+    "done": "OUTPUT",
+    "info": "TOOL",
+}
+
+
+def emit(run_dir, stage, message, *, flush=True):
+    label = STAGES.get(stage, stage)
+    path = None
+    if run_dir is not None:
+        path = Path(run_dir) / "run.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if is_log_line(message):
+        write_log_line(message, path=path, flush=flush)
+    else:
+        level = {"done": "SUCCESS", "warning": "WARNING", "error": "ERROR"}.get(stage, "INFO")
+        event = message if message.startswith("[") else f"[{label}] {message}"
+        log(event, level, path=path, flush=flush)

@@ -5,20 +5,10 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from shared_core.cli_logging import is_log_line, log, write_log_line
+from shared_core.cli_logging import STAGES as STAGES, emit
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS_OUTPUT_ROOT = ROOT / "tools" / "output"
-STAGES = {
-    "prepare": "PREPARE",
-    "run": "RUN",
-    "progress": "PROGRESS",
-    "evaluate": "EVAL",
-    "warning": "TOOL",
-    "error": "TOOL",
-    "done": "OUTPUT",
-    "info": "TOOL",
-}
 
 
 def resolve_output_dir(tool_name, output_dir=None):
@@ -38,20 +28,6 @@ def prepare_output_tree(run_dir):
     for name in ("figures", "metrics", "data"):
         (run_dir / name).mkdir(parents=True, exist_ok=True)
     return run_dir
-
-
-def emit(run_dir, stage, message, *, flush=True):
-    label = STAGES.get(stage, stage)
-    path = None
-    if run_dir is not None:
-        path = Path(run_dir) / "run.log"
-        path.parent.mkdir(parents=True, exist_ok=True)
-    if is_log_line(message):
-        write_log_line(message, path=path, flush=flush)
-    else:
-        level = {"done": "SUCCESS", "warning": "WARNING", "error": "ERROR"}.get(stage, "INFO")
-        event = message if message.startswith("[") else f"[{label}] {message}"
-        log(event, level, path=path, flush=flush)
 
 
 def run_process(command, cwd, run_dir):

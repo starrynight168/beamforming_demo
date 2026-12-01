@@ -32,6 +32,7 @@ from shared_core.cli_logging import log
 from shared_core.geometry import image_extent_mm
 from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.hashing import sha256_file
+from shared_core.interpolation import INTERP_CHOICES as INTERP_CHOICES
 from shared_core.signals import rf_to_analytic as rf_to_analytic, rf_to_iq as rf_to_iq
 from shared_core.data import (
     embedded_config,
@@ -42,9 +43,8 @@ from shared_core.data import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WINDOW_CHOICES = ["rect", "tukey", "hann", "hamming", "blackman", "kaiser"]
-INTERP_CHOICES = ["nearest", "linear", "cubic", "catmull_rom", "quintic", "farrow", "sinc"]
 DEFAULT_DEPTH_SUBDIVISIONS = {"rf": RF_IMAGING_GRID_SUBDIVISIONS, "analytic_rf": 1, "iq": 1}
-DEPTH_GRID_ALGORITHMS = frozenset({"das", "mv", "ccmv", "esbmv", "gcfmv", "cmsaw", "fdmas"})
+DEPTH_GRID_ALGORITHMS = frozenset({"das", "mv", "ccmv", "esbmv", "gcfmv", "cmsaw", "fdmas", "mban"})
 
 COMMON_PARAMS = {
     "signal_domain": "iq",
@@ -1041,6 +1041,7 @@ def algorithm_source_paths(method_name, dependency_root=None):
         PROJECT_ROOT / "shared_core/geometry.py",
         PROJECT_ROOT / "shared_core/hashing.py",
         PROJECT_ROOT / "shared_core/images.py",
+        PROJECT_ROOT / "shared_core/interpolation.py",
         PROJECT_ROOT / "shared_core/numerics.py",
         PROJECT_ROOT / "shared_core/phase.py",
         PROJECT_ROOT / "shared_core/selection.py",

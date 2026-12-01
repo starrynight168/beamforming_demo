@@ -11,6 +11,8 @@ from shared_core.h5_schema import require_h5_schema
 from shared_core.normalization import normalization_scale, storage_normalization_mode
 from shared_core.paths import PROJECT_ROOT
 
+FULL_CHECK_SCHEMA = "mban-h5-full-check-v1"
+
 
 def _finite_real(value):
     return (
@@ -71,6 +73,29 @@ def embedded_config(hf, *, field="config_yaml"):
     if not isinstance(config, dict):
         raise ValueError(f"H5 {field} 必须是 YAML 映射")
     return config
+
+
+def decode_compact_sequence(value) -> np.ndarray:
+    if isinstance(value, list):
+        return np.asarray(value)
+    if not isinstance(value, dict):
+        raise ValueError("Expected an array or a compact sequence mapping")
+    encoding = value.get("encoding")
+    if encoding == "arithmetic_sequence":
+        count = int(value["count"])
+        return np.asarray(value["start"]) + np.arange(count) * np.asarray(value["step"])
+    if encoding == "symmetric_interleaved_arithmetic_sequence":
+        pair_count = int(value["pair_count"])
+        magnitudes = np.asarray(value["magnitude_start"]) + np.arange(
+            pair_count
+        ) * np.asarray(value["magnitude_step"])
+        result = np.empty(pair_count * 2 + 1, dtype=np.float64)
+        result[:-1:2] = -magnitudes
+        result[1:-1:2] = magnitudes
+        result[-1] = 0.0
+        return result
+    raise ValueError(f"Unsupported compact sequence encoding: {encoding}")
+
 
 
 def source_sample_details(samples, count):

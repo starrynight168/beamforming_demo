@@ -22,7 +22,7 @@ def require_reconstruction_config(config):
 
 
 def target_reconstruction(config, signal_domain, algorithm=None):
-    from algorithms.shared_core.common import INTERP_CHOICES
+    from shared_core.interpolation import INTERP_CHOICES
 
     require_reconstruction_config(config)
     generation = config["generation"]
