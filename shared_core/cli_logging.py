@@ -42,7 +42,7 @@ def log(message: str, level: str = "INFO", *, path=None, timestamp=None, flush=T
 
 def write_log_line(line: str, *, path=None, flush=True, console=True) -> None:
     if console:
-        display = line.rstrip("\n")
+        display = line.rstrip("\r\n")
         match = _LOG_LINE.match(display)
         if match and _use_color():
             color = _LEVEL_COLORS.get(match[1], _LEVEL_COLORS["INFO"])
@@ -54,8 +54,10 @@ def write_log_line(line: str, *, path=None, flush=True, console=True) -> None:
             encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
             print(display.encode(encoding, errors="replace").decode(encoding), flush=flush)
     if path:
-        with Path(path).open("a", encoding="utf-8") as stream:
-            stream.write(line.rstrip("\n") + "\n")
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(line.rstrip("\r\n") + "\n")
 
 
 def is_log_line(line: str) -> bool:
