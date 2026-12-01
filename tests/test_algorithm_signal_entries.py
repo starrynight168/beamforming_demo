@@ -105,7 +105,9 @@ class AlgorithmSignalEntryTests(unittest.TestCase):
             for method in ('das','mv','ccmv','esbmv','gcfmv','cmsaw','fdmas'):
                 module=importlib.import_module('algorithms.'+method)
                 for domain in ('iq','analytic_rf','rf'):
+                    mode = {"iq": 2, "analytic_rf": 3, "rf": "auto"}[domain]
                     argv=[method,'--h5_path',str(path),'--output_dir',str(root/domain),'--signal_domain',domain,'--no_tgc','--interp','linear']
+                    argv += ['--depth-subdivisions', str(mode)]
                     if method!='das' and method!='fdmas':
                         argv+=['--temporal_win','3','--subarray_ratio','0.5']
                     with self.subTest(method=method,domain=domain), patch.object(sys,'argv',argv), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -115,19 +117,25 @@ class AlgorithmSignalEntryTests(unittest.TestCase):
                         self.assertTrue(np.isfinite(image).all())
                         params=json.loads((root/domain/method/'params.json').read_text())
                         self.assertEqual(params['signal_domain'],domain)
-                        if domain=='rf':
-                            if method == 'fdmas':
-                                compute_z = module.fdmas_depth_grid(z, c, fc, fs, domain)
-                                expected_rows = compute_z.size
-                                self.assertEqual(compute_z[0], z[0])
-                                self.assertGreater(compute_z[-1], z[-1])
-                            else:
-                                expected_rows = beamforming_depth_grid(z, c, fs, domain).size
-                            self.assertEqual(params['beamforming_depth_rows'], expected_rows)
+                        if domain == "rf" and method == "fdmas":
+                            compute_z = module.fdmas_depth_grid(z, c, fc, fs, domain)
+                            actual = None
+                            expected_mode = "fdmas_filter"
+                            self.assertEqual(compute_z[0], z[0])
+                            self.assertGreater(compute_z[-1], z[-1])
+                        else:
+                            compute_z = beamforming_depth_grid(z, domain, subdivisions=mode, c=c, fs=fs)
+                            actual = (len(compute_z) - 1) // (len(z) - 1)
+                            expected_mode = mode
+                        self.assertEqual(params["beamforming_depth_rows"], len(compute_z))
+                        self.assertEqual(params["depth_sampling"], {
+                            "configured_subdivisions": expected_mode, "subdivisions": actual,
+                            "image_depth_rows": len(z), "beamforming_depth_rows": len(compute_z),
+                        })
 
     def test_rf_display_requires_real_output_and_dense_hilbert(self):
         z=np.linspace(.001,.002,5,dtype=np.float32)
-        dense=beamforming_depth_grid(z,1540.,20e6,'rf')
+        dense=beamforming_depth_grid(z,'rf')
         self.assertGreater(len(dense),len(z))
         real=np.cos(2*np.pi*5e6*2*dense/1540)[:,None]*np.ones((1,3))
         with self.assertRaisesRegex(ValueError,'虚部'):

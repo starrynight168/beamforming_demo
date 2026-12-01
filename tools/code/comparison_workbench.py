@@ -111,7 +111,7 @@ def main():
         try:
             handlers[selected]()
         except (PromptBack, BackCommandError):
-            emit(None, "info", "已返回成像对比工作台。")
+            emit(None, "info", "status=returned_to_comparison_workbench")
         except (PromptCancelled, ExitCommandError):
             return
 

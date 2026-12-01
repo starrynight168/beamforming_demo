@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evaluation.context import load_grids, read_phantom, resolve
 from evaluation.metrics import cyst_lateral_profile, db_to_display
+from shared_core.cli_logging import log
 from shared_core.csv_io import read_dict_csv
 from shared_core.file_sets import replace_file_set
 import matplotlib
@@ -1154,7 +1155,7 @@ def main():
     else:
         remove_profile_outputs(metrics_dir)
 
-    print(f"Saved plots in: {metrics_dir}")
+    log(f"[PLOTS] directory={metrics_dir}", "SUCCESS", path=Path(metrics_dir) / "evaluation.log")
 
 
 if __name__ == "__main__":

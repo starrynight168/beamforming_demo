@@ -7,7 +7,24 @@ from shared_core.numerics import component_magnitude
 
 
 RF_IMAGING_GRID_SUBDIVISIONS = 2
-RF_ENVELOPE_OPERATION = "beamformed RF envelope with symmetric depth-Hilbert zero-padding and linear resampling to z_grid; non-FDMAS RF grids subdivide native intervals to meet fs at the widest interval"
+RF_ENVELOPE_OPERATION = "beamformed RF envelope with symmetric depth-Hilbert zero-padding on an evenly spaced axis and linear resampling to z_grid"
+
+
+def rf_envelope_metadata(algorithm, subdivisions=RF_IMAGING_GRID_SUBDIVISIONS):
+    grid = (
+        {"depth_grid": "fdmas_filter"}
+        if algorithm == "fdmas"
+        else {"native_interval_subdivisions": subdivisions}
+    )
+    return {"operation": RF_ENVELOPE_OPERATION, "tgc_applied": False, **grid}
+
+
+def require_rf_envelope_method(entry, algorithm):
+    method = entry.get("rf_envelope_method")
+    subdivisions = method.get("native_interval_subdivisions") if isinstance(method, dict) else None
+    valid_subdivisions = algorithm == "fdmas" or (type(subdivisions) is int and subdivisions > 0)
+    if not valid_subdivisions or method != rf_envelope_metadata(algorithm, subdivisions):
+        raise ValueError(f"H5 RF 包络缓存已过期或方法元数据不匹配：{algorithm}，请重新打包")
 
 
 def to_envelope(real, imag=None, *, domain="iq"):
@@ -234,6 +251,8 @@ def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, signal_
     entry = targets.get("domain_targets", {}).get(domain, {}).get(algorithm, {})
     image_path = entry.get("db")
     envelope_path = entry.get("envelope")
+    if domain == "rf" and (image_path or envelope_path) and entry.get("kind") != "image_reference":
+        require_rf_envelope_method(entry, algorithm)
     if image_path is not None:
         image = _image(hf, image_path, sample_idx)
         if np.any((image < 0) | (image > 1)):

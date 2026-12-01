@@ -25,7 +25,7 @@ def main():
             print("已退出。")
             return
         if not selected.isdecimal() or not 1 <= int(selected) <= len(TOOLS):
-            emit(None, "warning", "选择无效，请重新输入。")
+            emit(None, "warning", "Invalid selection. Try again.")
             continue
         try:
             import_module(TOOLS[int(selected) - 1]["entry"]).main()
@@ -34,7 +34,7 @@ def main():
                 print(exc.code)
         except SystemExit as exc:
             if exc.code not in (None, 0):
-                emit(None, "error", f"工具退出码：{exc.code}")
+                emit(None, "error", f"exit_code={exc.code}")
         except (OSError, ValueError) as exc:
             emit(None, "error", str(exc))
         except (EOFError, KeyboardInterrupt):

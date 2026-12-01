@@ -30,11 +30,17 @@ def run_epfl_cases(scenes, domains, interps, run_root, config, resume):
     import torch
 
     from algorithms.shared_core.common import (
-        beamformed_image, beamforming_depth_grid, merge_common_params, resolve_device, result_cache_signature,
+        beamformed_image, beamforming_depth_grid, configured_depth_subdivisions, depth_sampling_metadata,
+        merge_common_params, resolve_device, result_cache_signature,
         run_beamformer, validate_db_output,
     )
-    from data.scripts import pack_EPFL as pack
-    from data.scripts.shared import common as pack_common
+    try:
+        from data.scripts import pack_EPFL as pack
+        from data.scripts.shared import common as pack_common
+    except ModuleNotFoundError as exc:
+        if not (exc.name == "data.scripts" or exc.name.startswith("data.scripts.")):
+            raise
+        raise RuntimeError("EPFL comparison requires the optional data.scripts package") from exc
     from shared_core.signals import ddc_lowpass_coefficients, rf_to_analytic, rf_to_iq
 
     c, fc, fs, pitch, channels, angles, _, t0, _ = pack.load_epfl_metadata(87)
@@ -47,6 +53,7 @@ def run_epfl_cases(scenes, domains, interps, run_root, config, resume):
     algorithm_params = config.get("algorithm_params") or {}
     dependencies = {
         **(algorithm_params.get("das") or {}),
+        "depth_subdivisions_by_domain": params["depth_subdivisions_by_domain"],
         "epfl_settings_file": pack.YAML_PATH,
         "epfl_angles_file": pack.ANGLES_PATH,
         "epfl_time_axis_file": pack.TIME_AXIS_PATH,
@@ -81,7 +88,8 @@ def run_epfl_cases(scenes, domains, interps, run_root, config, resume):
                     components = rf_to_analytic(rf, device=device)
                 else:
                     components = rf, np.zeros_like(rf)
-                compute_z = beamforming_depth_grid(z, c, fs, domain)
+                mode = configured_depth_subdivisions(params, domain)
+                compute_z = beamforming_depth_grid(z, domain, subdivisions=mode, c=c, fs=fs)
                 for interp, target, ready in zip(interps, targets, complete):
                     if ready:
                         continue
@@ -107,9 +115,10 @@ def run_epfl_cases(scenes, domains, interps, run_root, config, resume):
                         "cache_signature": signature,
                         "fs": fs, "t0": t0, "source_npz": scene["npz_path"],
                         "image_depth_rows": len(z), "beamforming_depth_rows": len(compute_z),
+                        "depth_sampling": depth_sampling_metadata(z, compute_z, mode),
                         "runtime_sec": elapsed,
                     })
-                    emit(run_root, "progress", f"{scene['id']}/{domain}/{interp} 完成，DAS {elapsed:.2f} 秒。")
+                    emit(run_root, "progress", f"[BEAMFORMING] algorithm=das | scene={scene['id']} | domain={domain} | interpolation={interp} | elapsed={elapsed:.2f}s")
                 del components
             rows.extend(
                 {

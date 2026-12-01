@@ -24,14 +24,15 @@ from algorithms.shared_core.beamforming import (
     discrete_receive_rows,
     interpolate_multi_angle_channel_samples,
 )
+from shared_core.cli_logging import log
 from algorithms.shared_core.common import (
     build_beamformer,
     resolve_device,
-    beamforming_depth_grid,
+    algorithm_depth_grid,
     beamformed_image,
     nearest_row_indices,
     prepare_beamforming_input,
-    print_physical_summary,
+    log_beamforming_start,
     resolve_project_path,
     resample_depth,
     run_beamformer,
@@ -427,7 +428,6 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     device = resolve_device()
     h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-    output_dir = Path(args.output_dir) / METHOD_NAME
 
     validate_cmsaw_params(
         args.lmax_ratio,
@@ -452,62 +452,35 @@ def main(argv=None):
         sample.pitch,
         sample.n_elem,
     )
-    angles_all, z_grid, x_grid = sample.angles, sample.z_grid, sample.x_grid
-    compute_z = beamforming_depth_grid(z_grid, c, fs, args.signal_domain)
+    z_grid, x_grid = sample.z_grid, sample.x_grid
+    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
     selected_angles = input_data.selected_angles
     i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    has_gt = sample.has_gt
 
     height, width = len(z_grid), len(x_grid)
-    dz, dx = z_grid[1] - z_grid[0], x_grid[1] - x_grid[0]
-    depth_min, depth_max = z_grid[0], z_grid[-1]
-    print_physical_summary(
-        method_name=METHOD_NAME,
-        h5_path=h5_path,
-        sample_idx=args.h5_sample_idx,
-        output_dir=output_dir,
-        device=device,
-        c=c,
-        fc=fc,
-        fs=fs,
-        pitch=pitch,
-        n_elem=n_elem,
-        angles=angles_all,
-        t0=t0_sub,
-        height=height,
-        width=width,
-        dz=dz,
-        dx=dx,
-        depth_min=depth_min,
-        depth_max=depth_max,
-        selected_angles=selected_angles,
-        has_gt=has_gt,
+    log_beamforming_start(
+        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
         parameters=[
-            ("Signal domain", args.signal_domain),
-            ("Computed depth rows", len(compute_z)),
-            ("MV axis", args.mv_axis),
-            ("F-Number", args.f_number),
-            ("Aperture", "Dynamic" if args.dynamic_aperture else "Fixed Full"),
-            ("FBSS", "Enabled" if args.fbss else "Disabled"),
-            ("DL factor", args.mv_dl),
-            ("Subarray", args.subarray_ratio),
-            ("Temporal win", args.temporal_win),
-            ("Window", args.window.upper()),
-            ("Interp", args.interp),
+            ("mv_axis", args.mv_axis),
+            ("f_number", args.f_number),
+            ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
+            ("FBSS", "true" if args.fbss else "false"),
+            ("diagonal_loading", args.mv_dl),
+            ("subarray_ratio", args.subarray_ratio),
+            ("temporal_window", args.temporal_win),
+            ("window", args.window.upper()),
+            ("interpolation", args.interp),
             ("Lmax", args.lmax_ratio),
-            ("Min subarray", args.min_subarray_len),
+            ("min_subarray_length", args.min_subarray_len),
             ("Delta max", args.delta_max),
             ("Gamma", args.gamma),
             ("Clip", f"{args.clip_percentile}%"),
-            ("TGC", "Enabled" if args.tgc else "Disabled"),
-            *([("TGC Alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
-            ("DR", f"{args.dr} dB"),
+            ("tgc", "true" if args.tgc else "false"),
+            *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
+            ("dynamic_range", f"{args.dr} dB"),
         ],
     )
 
-    print(
-        f"Processing CMSAW (Lmax={args.lmax_ratio}aperture_size, gamma={args.gamma})..."
-    )
     mv_bf = build_beamformer(
         CMSAWBeamformerIQ, compute_z, x_grid, n_elem, pitch, c, fc, fs,
         t0_sub, selected_angles, args, device,
@@ -561,6 +534,7 @@ def main(argv=None):
         title_params,
         dt,
         linear_envelope=envelope,
+        compute_z=compute_z,
         extra_arrays={"weight": weight_np, "subarray_length": dynamic_l_np},
         extra_params={
             "method_dir": str(Path(args.output_dir) / METHOD_NAME),
@@ -568,9 +542,8 @@ def main(argv=None):
         },
     )
 
-    print(f"  Weight p1/p50/p99 = {np.percentile(weight_np, [1, 50, 99])}")
-    print(f"  GPU Time: {dt:.2f}s | Saved -> {METHOD_NAME}")
-    print(f"\nDone | Output: {method_dir}")
+    p1, p50, p99 = np.percentile(weight_np, [1, 50, 99])
+    log(f"[WEIGHTS] p1={p1:.8g} | p50={p50:.8g} | p99={p99:.8g}", path=method_dir / "algorithm.log")
 
 
 if __name__ == "__main__":

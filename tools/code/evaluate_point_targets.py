@@ -434,7 +434,7 @@ def main():
                 "device": str(device),
             },
         )
-        output.log("prepare", f"H5：{h5_path}；设备：{device}。")
+        output.log("prepare", f"[EVAL] h5={h5_path} | device={device}")
         for n, (idx, (target_x, target_z), measured_snr) in enumerate(selected_targets, 1):
             frame = read_center_frame(handle, idx, primary_domain, geom["channels"])
             real, _, angle, fs, t0 = frame
@@ -506,7 +506,7 @@ def main():
                                 **dict(zip(METRICS[4:], axial_metrics)),
                             }
                         )
-            output.log("progress", f"点靶场景 {n}/{len(selected)}：{ids[idx]}")
+            output.log("progress", f"[POINT TARGETS] scene={n}/{len(selected)} | acquisition_id={ids[idx]}")
 
     output.csv("metrics", "point_target_metrics.csv", rows)
     summary = summarize(rows)
@@ -538,7 +538,7 @@ def main():
     ax.legend(ncol=2)
     fig.tight_layout()
     output.figure("lateral_fwhm_vs_grid.png", fig)
-    output.log("done", f"指标表和图像已保存到 {output_dir}。")
+    output.log("done", f"[OUTPUT] metrics_and_images={output_dir}")
 
 
 if __name__ == "__main__":

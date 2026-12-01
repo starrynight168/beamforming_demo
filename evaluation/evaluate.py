@@ -38,6 +38,8 @@ from evaluation.metrics import (
     standard_speckle_quality,
     target_resolution,
 )
+from shared_core.cli_logging import log
+from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.images import db_to_display
 from shared_core.paths import relative_path
 
@@ -195,6 +197,25 @@ def load_model_names(params, n_panels, has_gt, params_path):
             f"expected={n_methods}, actual={len(names)}"
         )
     return names
+
+
+def recorded_algorithm_sampling(comparison_path, h5_path, sample_index, signal_domain):
+    path = Path(comparison_path).with_name("run_params.json")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    scene, params = record.get("scene"), record.get("params")
+    if (
+        not isinstance(scene, dict) or not isinstance(params, dict)
+        or not isinstance(scene.get("h5_path"), str) or resolve(scene["h5_path"]) != h5_path
+        or scene.get("sample_idx") != sample_index or params.get("signal_domain") != signal_domain
+    ):
+        return {}
+    sampling = record.get("algorithm_depth_sampling")
+    return sampling if isinstance(sampling, dict) else {}
 
 
 def picmus_resolution_groups(source, target_count):
@@ -459,7 +480,7 @@ def main():
         fwhm_window_mm=args.fwhm_window_mm, signal_domain=requested_domain, infer_signal_domain=True,
     )
     if context is None:
-        print("Non-PICMUS sample: skipped phantom metric export.")
+        log("[EVAL] Skipped | non-PICMUS sample")
         return
     meta_from_h5 = context["meta"]
     mode, source = context["mode"], context["source"]
@@ -486,6 +507,21 @@ def main():
 
     distortion_z_offset_mm = context["distortion_z_offset_mm"]
     os.makedirs(out_dir, exist_ok=True)
+    log_path = os.path.join(out_dir, "evaluation.log")
+    grid = grid_metadata(x_mm / 1000.0, z_mm / 1000.0)
+    reference = meta_from_h5.get("reference_by_domain", {}).get(signal_domain)
+    algorithm_sampling = recorded_algorithm_sampling(comparison_path, h5_path, args.h5_sample_idx, signal_domain)
+    log(f"[EVAL] H5={h5_path} | frame={args.h5_sample_idx} | domain={signal_domain}", path=log_path)
+    standalone = os.environ.get("BEAMFORMING_SCENE_SUMMARY") != "1"
+    log(f"[GRID] {format_grid(grid)}", path=log_path, console=standalone)
+    if reference:
+        log(
+            f"[H5 TEACHER] algorithm={reference['algorithm']} | interpolation={reference['interpolation'] or 'not_recorded'} "
+            f"| internal_depth={format_depth_sampling(reference['depth_sampling'])}", path=log_path, console=standalone,
+        )
+    for method, sampling in algorithm_sampling.items():
+        log(f"[ALGORITHM GRID] algorithm={method} | internal_depth={format_depth_sampling(sampling)}",
+            path=log_path, console=standalone)
     phantom_path = context["phantom_path"]
     phantom = context["phantom"]
     rois = phantom["contrast_rois"]
@@ -738,6 +774,9 @@ def main():
         "has_gt": has_gt,
         "methods": methods,
         "signal_domain": signal_domain,
+        "grid": grid,
+        "reference": reference,
+        "algorithm_depth_sampling": algorithm_sampling,
         "model_semantics_version": getattr(args, "model_semantics_version", None),
         "contrast_roi_count": len(rois),
         "speckle_roi_count": len(speckle_rois),
@@ -783,21 +822,13 @@ def main():
     ) as file:
         json.dump(meta, file, indent=2, ensure_ascii=False)
 
-    print(f"Saved summary: {os.path.join(out_dir, 'summary_metrics.csv')}")
+    log(f"[OUTPUT] {os.path.join(out_dir, 'summary_metrics.csv')}", "SUCCESS", path=log_path)
     if contrast_group_rows:
-        print(
-            f"Saved contrast group metrics: {os.path.join(out_dir, 'contrast_group_metrics.csv')}",
-        )
+        log(f"[OUTPUT] {os.path.join(out_dir, 'contrast_group_metrics.csv')}", "SUCCESS", path=log_path)
     if resolution_group_rows:
-        print(
-            f"Saved resolution group metrics: {os.path.join(out_dir, 'resolution_group_metrics.csv')}",
-        )
-    print(
-        f"Saved evaluation protocol report: {os.path.join(out_dir, 'evaluation_protocol_summary.txt')}",
-    )
-    print(
-        f"Mode={mode}, source={source}, contrast_rois={len(rois)}, resolution_targets={len(targets)}",
-    )
+        log(f"[OUTPUT] {os.path.join(out_dir, 'resolution_group_metrics.csv')}", "SUCCESS", path=log_path)
+    log(f"[OUTPUT] {os.path.join(out_dir, 'evaluation_protocol_summary.txt')}", "SUCCESS", path=log_path)
+    log(f"[EVAL] mode={mode} | source={source} | contrast_rois={len(rois)} | resolution_targets={len(targets)}", path=log_path)
 
 
 if __name__ == "__main__":

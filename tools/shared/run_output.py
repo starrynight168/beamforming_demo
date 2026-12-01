@@ -5,17 +5,19 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+from shared_core.cli_logging import is_log_line, log, write_log_line
+
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS_OUTPUT_ROOT = ROOT / "tools" / "output"
 STAGES = {
-    "prepare": "准备",
-    "run": "运行",
-    "progress": "进度",
-    "evaluate": "评估",
-    "warning": "提示",
-    "error": "错误",
-    "done": "完成",
-    "info": "信息",
+    "prepare": "PREPARE",
+    "run": "RUN",
+    "progress": "PROGRESS",
+    "evaluate": "EVAL",
+    "warning": "TOOL",
+    "error": "TOOL",
+    "done": "OUTPUT",
+    "info": "TOOL",
 }
 
 
@@ -40,19 +42,23 @@ def prepare_output_tree(run_dir):
 
 def emit(run_dir, stage, message, *, flush=True):
     label = STAGES.get(stage, stage)
-    line = f"[{datetime.now().strftime('%H:%M:%S')}] [{label}] {message}"
-    print(line, flush=flush)
+    path = None
     if run_dir is not None:
         path = Path(run_dir) / "run.log"
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(line + "\n")
+    if is_log_line(message):
+        write_log_line(message, path=path, flush=flush)
+    else:
+        level = {"done": "SUCCESS", "warning": "WARNING", "error": "ERROR"}.get(stage, "INFO")
+        event = message if message.startswith("[") else f"[{label}] {message}"
+        log(event, level, path=path, flush=flush)
 
 
 def run_process(command, cwd, run_dir):
     environment = os.environ.copy()
     environment["PYTHONUNBUFFERED"] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
+    environment["MBAN_NO_COLOR"] = "1"
     process = subprocess.Popen(
         command,
         cwd=cwd,

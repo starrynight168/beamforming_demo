@@ -25,6 +25,7 @@ from evaluation.tests.picmus_fixtures import (
 from evaluation.evaluate import load_method_names
 from evaluation.plot_metrics import build_page_method_colors
 from run_one import (
+    algorithm_params,
     can_reuse_existing,
     run_evaluation,
     scene_ids,
@@ -71,14 +72,15 @@ class ResultCacheTests(unittest.TestCase):
                     }
                 },
             }
+            method_params = algorithm_params(config, "das")
             previous = {
                 "scene": scene,
                 "params": merge_common_params(config),
-                "algorithm_params": config["algorithm_params"],
+                "algorithm_params": {"das": method_params},
                 "extra_algorithm_args": [],
                 "cache_signatures": {
                     "das": result_cache_signature(
-                        h5_path, "das", config["algorithm_params"]["das"]
+                        h5_path, "das", method_params
                     )
                 },
             }
@@ -93,7 +95,7 @@ class ResultCacheTests(unittest.TestCase):
                 can_reuse_existing(root, config, scene, "das", args)[0]
             )
             previous["cache_signatures"]["das"] = result_cache_signature(
-                h5_path, "das", config["algorithm_params"]["das"]
+                h5_path, "das", method_params
             )
             (root / "run_params.json").write_text(json.dumps(previous), encoding="utf-8")
             h5_path.write_bytes(b"replacement with same path")
@@ -148,6 +150,7 @@ class ResultCacheTests(unittest.TestCase):
                 "h5_path": str(h5_path.resolve()),
                 "h5_sample_idx": 0,
                 "method": "das",
+                "depth_sampling": {"configured_subdivisions": 1},
                 "cache_signature": result_cache_signature(
                     h5_path, "das", config["algorithm_params"]["das"]
                 ),

@@ -18,12 +18,16 @@ from algorithms.shared_core.common import (
     add_common_arguments,
     build_beamformer,
     beamformed_image_db,
-    beamforming_depth_grid,
+    algorithm_depth_grid,
+    configured_depth_subdivisions,
+    depth_sampling_metadata,
     prepare_beamforming_input,
     run_beamformer,
     validate_db_output,
 )
 from evaluation.context import read_sample_meta
+from shared_core.cli_logging import log
+from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.plot_style import (
     DIAGNOSTIC,
     PAPER,
@@ -138,11 +142,10 @@ def configured_scene(config_path: Path, scene_id: str) -> tuple[Path, int]:
 def make_grid(
     native_grid: np.ndarray, requested_range: list[float] | None, count: int | None
 ) -> np.ndarray:
-    low_mm, high_mm = (
-        (float(native_grid[0] * 1000.0), float(native_grid[-1] * 1000.0))
-        if requested_range is None
-        else (float(requested_range[0]), float(requested_range[1]))
-    )
+    native_bounds = (float(native_grid[0]) * 1000.0, float(native_grid[-1]) * 1000.0)
+    low_mm, high_mm = native_bounds if requested_range is None else requested_range
+    if count is None and (low_mm, high_mm) == native_bounds:
+        return native_grid
     if not np.isfinite((low_mm, high_mm)).all() or high_mm <= low_mm:
         raise ValueError("网格范围必须是有限值且 MAX 大于 MIN")
     if count is None:
@@ -348,7 +351,7 @@ def numpy_grid(grid) -> np.ndarray:
 def run_das(input_data, x_grid, z_grid, args, device):
     sample = input_data.sample
     c = sample.c
-    compute_z = beamforming_depth_grid(z_grid, c, sample.fs, args.signal_domain)
+    compute_z = algorithm_depth_grid(z_grid, c, sample.fs, args)
     beamformer = build_beamformer(
         DASBeamformerIQ, compute_z, x_grid, sample.n_elem, sample.pitch, c,
         sample.fc, sample.fs, input_data.t0, sample.angles, args, device,
@@ -372,7 +375,9 @@ def run_das(input_data, x_grid, z_grid, args, device):
         args.tgc_alpha,
         args.signal_domain,
     )
-    return validate_db_output(image_db, (len(z_grid), len(x_grid)), "das"), elapsed
+    mode = configured_depth_subdivisions(vars(args), args.signal_domain)
+    sampling = depth_sampling_metadata(z_grid, compute_z, mode)
+    return validate_db_output(image_db, (len(z_grid), len(x_grid)), "das"), elapsed, sampling
 
 
 def das_config(args):
@@ -426,7 +431,7 @@ def main(argv=None) -> None:
     )
 
     input_data = prepare_beamforming_input(
-        data_path, args.frame - 1, args.select_angles, signal_domain=args.signal_domain
+        data_path, args.frame - 1, args.select_angles, signal_domain=args.signal_domain, load_gt=False
     )
     native_x, native_z = input_data.sample.x_grid, input_data.sample.z_grid
     x_ranges, z_ranges = make_ranges(native_x, native_z, args)
@@ -450,7 +455,7 @@ def main(argv=None) -> None:
     else:
         output_root = resolve_output_dir("rebeamform_invivo_grid", resolve_path(args.output_dir))
     prepare_output_tree(output_root)
-    emit(output_root, "prepare", f"DAS 扫描 {len(grids)} 个网格；样本 {sample_tag}，帧 {args.frame}。")
+    emit(output_root, "prepare", f"[GRID SWEEP] algorithm=das | cases={len(grids)} | sample={sample_tag} | frame={args.frame}")
     write_json(
         output_root / "run_config.json",
         {
@@ -476,7 +481,8 @@ def main(argv=None) -> None:
     for index, (x_range_requested, z_range_requested, width_count, depth_count) in enumerate(grids, 1):
         x_grid = make_grid(native_x, list(x_range_requested), width_count)
         z_grid = make_grid(native_z, list(z_range_requested), depth_count)
-        image_db, elapsed = run_das(input_data, x_grid, z_grid, args, device)
+        image_db, elapsed, sampling = run_das(input_data, x_grid, z_grid, args, device)
+        grid = grid_metadata(x_grid, z_grid)
         x_mm = x_grid.astype(np.float64) * 1000.0
         z_mm = z_grid.astype(np.float64) * 1000.0
         x_range = (round(float(x_mm[0]), 4), round(float(x_mm[-1]), 4))
@@ -508,12 +514,21 @@ def main(argv=None) -> None:
             "z_range_mm": list(z_range),
             "width_pixels": int(len(x_grid)),
             "depth_pixels": int(len(z_grid)),
+            "beamforming_depth_rows": sampling["beamforming_depth_rows"],
+            "depth_sampling": sampling,
+            "grid": grid,
             "dx_mm": round(float(np.diff(x_mm).mean()), 6),
             "dz_mm": round(float(np.diff(z_mm).mean()), 6),
             "beamforming_seconds": elapsed,
         }
         write_json(output_dir / "run_config.json", run_config)
         save_bmode(image_db, x_range, z_range, source_label, args.frame, figure_dir, dr=args.dr)
+        log(
+            f"[GRID SWEEP] case={index}/{len(grids)} | domain={args.signal_domain} | interpolation={args.interp} "
+            f"| {format_grid(grid)} | internal_depth={format_depth_sampling(sampling)} "
+            f"| elapsed={elapsed:.2f}s | output={output_dir}",
+            "SUCCESS", path=output_root / "run.log",
+        )
         results.append(
             {
                 "index": index,
@@ -530,7 +545,6 @@ def main(argv=None) -> None:
                 "output_dir": str(output_dir),
             }
         )
-        emit(output_root, "progress", f"DAS {index}/{len(grids)}：{folder}（{elapsed:.2f} 秒）。")
 
     summary_path = output_root / "metrics" / "grid_sweep_summary.csv"
     fields = (
@@ -540,7 +554,7 @@ def main(argv=None) -> None:
     write_csv(summary_path, ({key: result[key] for key in fields} for result in results), fields)
     if len(results) > 1:
         save_grid_comparison(results, output_root / "figures", source_label, args.frame, dr=args.dr)
-    emit(output_root, "done", f"结果目录：{output_root}；汇总表：{summary_path}。")
+    emit(output_root, "done", f"[OUTPUT] directory={output_root} | summary={summary_path}")
 
 
 if __name__ == "__main__":

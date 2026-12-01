@@ -537,10 +537,10 @@ def main(argv=None):
     prepare_output_tree(run_root)
     write_json(run_root / "run_config.json", protocol)
 
-    emit(run_root, "prepare", f"算法：{algorithm}；信号域：{domains}；插值：{interps}。")
-    source_label = "EPFL 87 角" if npz_paths else "PICMUS 四场景"
-    emit(run_root, "info", f"{source_label}：{[s['id'] for s in scenes]}。")
-    emit(run_root, "info", f"指标：{'开启' if metrics_enabled else '关闭'}。")
+    emit(run_root, "prepare", f"[SWEEP] algorithm={algorithm} | domains={domains} | interpolations={interps}")
+    source_label = "epfl_87_angles" if npz_paths else "picmus_four_scenes"
+    emit(run_root, "info", f"[SWEEP] source={source_label} | scenes={[s['id'] for s in scenes]}")
+    emit(run_root, "info", f"metrics={str(metrics_enabled).lower()}")
 
     dr = float((config.get("params", {}) or {}).get("dr", 60.0))
     all_rows = run_epfl_cases(scenes, domains, interps, run_root, config, bool(args.run_dir)) if npz_paths else []
@@ -574,7 +574,8 @@ def main(argv=None):
                 emit(
                     run_root,
                     "progress",
-                    f"{domain}/{scene['id']}：interp={interp}（{index}/{len(interps)}）。",
+                    f"[SWEEP] scene={scene['id']} | domain={domain} | interpolation={interp} "
+                    f"| progress={index}/{len(interps)}",
                 )
                 code, cmd = workflow.run_one(
                     config_path,
@@ -647,19 +648,19 @@ def main(argv=None):
             "scenes": [scene["id"] for scene in scenes],
         },
     )
-    emit(run_root, "done", f"汇总表：{all_rows_path}。")
+    emit(run_root, "done", f"[OUTPUT] summary={all_rows_path}")
     if pairwise_path:
-        emit(run_root, "info", f"同尺度包络指标：{pairwise_path}。")
+        emit(run_root, "info", f"[OUTPUT] shared_scale_envelope_metrics={pairwise_path}")
     if metrics_path:
-        emit(run_root, "info", f"四场景统一指标：{metrics_path}。")
+        emit(run_root, "info", f"[OUTPUT] four_scene_metrics={metrics_path}")
     if curve_path:
-        emit(run_root, "info", f"插值指标点线图：{curve_path}。")
+        emit(run_root, "info", f"[OUTPUT] interpolation_plot={curve_path}")
     if matrix_images:
-        emit(run_root, "info", f"组合矩阵成像图：{len(matrix_images)} 张，位于 {run_root / 'figures'}。")
+        emit(run_root, "info", f"[OUTPUT] matrix_images={len(matrix_images)} | directory={run_root / 'figures'}")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (ExitCommandError, BackCommandError, PromptCancelled):
-        print("已退出。")
+        emit(None, "info", "status=cancelled")

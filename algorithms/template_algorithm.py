@@ -22,6 +22,7 @@ contract.
 # ruff: noqa: E402
 
 import argparse
+import time
 
 if __package__:
     from algorithms.bootstrap import initialize_project_path
@@ -31,6 +32,7 @@ else:
 PROJECT_ROOT = initialize_project_path(__file__)
 
 from algorithms.shared_core.common import (
+    log_beamforming_start,
     add_common_arguments,
     add_io_arguments,
     prepare_beamforming_input,
@@ -95,7 +97,7 @@ def beamform(input_data, args):
     )
 
 
-def save_outputs(image_db, input_data, args):
+def save_outputs(image_db, input_data, args, elapsed):
     """Write the image, the figure and the parameter record."""
     return save_algorithm_result(
         image_db,
@@ -103,7 +105,7 @@ def save_outputs(image_db, input_data, args):
         args,
         METHOD_NAME,
         METHOD_NAME,
-        0.0,
+        elapsed,
     )
 
 
@@ -118,18 +120,16 @@ def main():
     )
     sample = input_data.sample
 
-    print(
-        f"{METHOD_NAME}: sample={args.h5_sample_idx}, "
-        f"angles={len(input_data.selected_angles)}/{len(sample.angles)}",
-    )
+    log_beamforming_start(METHOD_NAME, args, "auto", sample, input_data.selected_angles, input_data.t0, None)
+    started = time.perf_counter()
     image_db = beamform(input_data, args)
+    elapsed = time.perf_counter() - started
     image_db = validate_db_output(
         image_db,
         (len(sample.z_grid), len(sample.x_grid)),
         METHOD_NAME,
     )
-    method_dir = save_outputs(image_db, input_data, args)
-    print(f"Done | Output: {method_dir}")
+    save_outputs(image_db, input_data, args, elapsed)
 
 
 if __name__ == "__main__":

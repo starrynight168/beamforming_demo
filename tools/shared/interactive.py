@@ -95,6 +95,6 @@ def run(script, args):
     emit(None, "run", subprocess.list2cmdline(command))
     return_code = run_process(command, ROOT, None)
     if return_code:
-        emit(None, "error", f"进程退出码 {return_code}。")
+        emit(None, "error", f"exit_code={return_code}")
         raise SystemExit(return_code)
-    emit(None, "done", "工具运行结束。")
+    emit(None, "done", "status=completed")

@@ -20,13 +20,18 @@ import yaml
 
 from algorithms.shared_core.common import (
     add_common_arguments,
+    configured_depth_subdivisions,
+    DEPTH_GRID_ALGORITHMS,
     add_scale_bar,
     ground_truth_db,
     merge_common_params,
+    parse_depth_subdivisions,
     result_cache_signature,
     validate_db_output,
 )
 from evaluation.context import display_target_paths, load_picmus_context
+from shared_core.cli_logging import log
+from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.plot_style import (
     DIAGNOSTIC,
     FONT_SIZE,
@@ -47,9 +52,11 @@ ROOT = Path(__file__).resolve().parent
 MAX_COMPARISON_IMAGES_PER_PAGE = 8
 
 
-def run_subprocess(command):
+def run_subprocess(command, *, scene_summary=False):
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    if scene_summary:
+        env["BEAMFORMING_SCENE_SUMMARY"] = "1"
     return subprocess.run(
         command, cwd=ROOT, text=True, encoding="utf-8", errors="replace",
         env=env, check=False,
@@ -220,11 +227,9 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
         str(params["f_number"]),
         "--dr",
         str(params["dr"]),
-        "--window",
-        str(params["window"]),
-        "--interp",
-        str(params["interp"]),
     ]
+    if algorithm != "mban":
+        cmd.extend(["--window", str(params["window"]), "--interp", str(params["interp"])])
     flag(
         cmd,
         bool(params["dynamic_aperture"]),
@@ -233,6 +238,9 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
     )
     flag(cmd, bool(params["tgc"]), "--tgc", "--no_tgc")
     cmd.extend(["--tgc_alpha", str(params["tgc_alpha"])])
+    if algorithm in DEPTH_GRID_ALGORITHMS:
+        mode = configured_depth_subdivisions(params, params["signal_domain"])
+        cmd.extend(["--depth-subdivisions", str(mode)])
     for name, value in method_params.items():
         cmd.extend(value_to_cli_args(name, value))
     cmd.extend(args.extra_algorithm_args)
@@ -406,24 +414,24 @@ def can_reuse_existing(scene_dir, config, scene, method, args):
     """Execute can reuse existing."""
     params_path = scene_dir / "run_params.json"
     if not params_path.exists():
-        return False, "缺少 run_params.json,无法确认旧结果参数"
+        return False, "missing run_params.json"
     try:
         with open(params_path, encoding="utf-8") as f:
             previous = json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
-        return False, f"无法读取旧 run_params.json: {exc}"
+        return False, f"cannot read run_params.json: {exc}"
 
     if not isinstance(previous, dict) or any(
         not isinstance(previous.get(key, {}), dict)
         for key in ("algorithm_params", "cache_signatures")
     ):
-        return False, "旧 run_params.json 中的运行记录格式无效"
+        return False, "invalid run_params.json"
 
     method_params = algorithm_params(config, method)
     if (method_params.get("save_envelope") or "--save_envelope" in args.extra_algorithm_args) and not (
         scene_dir / method / f"{method}_envelope.npy"
     ).is_file():
-        return False, "缺少本次请求的包络文件"
+        return False, "missing requested envelope file"
 
     expected = {
         "scene": scene,
@@ -444,8 +452,8 @@ def can_reuse_existing(scene_dir, config, scene, method, args):
         "cache_signature": (previous.get("cache_signatures", {}) or {}).get(method),
     }
     if actual != expected:
-        return False, "旧结果参数与当前配置不一致"
-    return True, "参数一致"
+        return False, "existing result parameters differ from the request"
+    return True, "parameters match"
 
 
 def run_evaluation(args, config, scene, scene_dir, comparison_path):
@@ -472,7 +480,7 @@ def run_evaluation(args, config, scene, scene_dir, comparison_path):
         "--signal_domain",
         str(params["signal_domain"]),
     ]
-    result = run_subprocess(cmd)
+    result = run_subprocess(cmd, scene_summary=True)
     if result.returncode != 0:
         raise RuntimeError("Evaluation failed")
     metrics_dir = scene_dir / "metrics"
@@ -503,12 +511,16 @@ def main():
     scene = find_scene(config, args.scene)
     common_parser = argparse.ArgumentParser(add_help=False)
     add_common_arguments(common_parser, merge_common_params(config))
+    common_parser.add_argument("--depth-subdivisions", type=parse_depth_subdivisions)
     common_params, args.extra_algorithm_args = common_parser.parse_known_args(
         args.extra_algorithm_args
     )
     config["params"] = vars(common_params)
+    depth_override = config["params"].pop("depth_subdivisions")
     methods = select_algorithms(config, args.algorithms)
     signal_domain = config["params"]["signal_domain"]
+    if depth_override is not None:
+        config["params"]["depth_subdivisions_by_domain"][signal_domain] = depth_override
     evaluation_context = (
         load_picmus_context(
             resolve_path(scene["h5_path"]), scene["sample_idx"], signal_domain=signal_domain
@@ -519,7 +531,14 @@ def main():
     labels = validate_algorithm_labels(config, methods, has_gt)
     scene_dir = resolve_path(args.output_root) / scene["id"]
     scene_dir.mkdir(parents=True, exist_ok=True)
+    log_path = scene_dir / "run.log"
+    with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
+        x_grid, z_grid = hf["x_grid"][:], hf["z_grid"][:]
+    grid = grid_metadata(x_grid, z_grid)
+    log(f"[SCENE] id={scene['id']} | domain={signal_domain} | frame={scene['sample_idx']}", path=log_path)
+    log(f"[GRID] {format_grid(grid)}", path=log_path)
     start_all = time.time()
+    reused_methods = set()
     for method in methods:
         expected = scene_dir / method / f"{method}.npy"
         if args.keep_existing and expected.exists():
@@ -531,15 +550,22 @@ def main():
                 args,
             )
             if reusable:
-                print(f"Reuse {expected}")
+                reused_methods.add(method)
+                log(f"[CACHE] action=reuse | output={expected}", path=log_path)
                 continue
-            print(f"Ignore existing {expected}: {reason}")
+            log(f"[CACHE] action=recompute | algorithm={method} | reason={reason}", "WARNING", path=log_path)
         cmd = build_algorithm_cmd(args, config, scene, method, scene_dir)
-        print("\n" + "=" * 70)
-        print(f"Running {method}: {' '.join(cmd)}")
-        print("=" * 70)
-        result = run_subprocess(cmd)
+        log(
+            f"[ALGORITHM] algorithm={method} | log={expected.with_name('algorithm.log')} | command={' '.join(cmd)}",
+            path=log_path,
+        )
+        result = run_subprocess(cmd, scene_summary=True)
         if result.returncode != 0 or not expected.exists():
+            log(
+                f"[ALGORITHM] algorithm={method} | exit_code={result.returncode} "
+                f"| output_exists={str(expected.exists()).lower()}",
+                "ERROR", path=log_path,
+            )
             raise RuntimeError(f"Algorithm failed or output missing: {method}")
 
     params = merge_common_params(config)
@@ -550,22 +576,46 @@ def main():
         has_gt,
         signal_domain=params["signal_domain"],
     )
-    with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
-        expected_shape = (int(hf["z_grid"].size), int(hf["x_grid"].size))
+    expected_shape = (z_grid.size, x_grid.size)
 
     images = []
     titles = []
     image_names = []
+    rf_reference_method = None
+    reference_depth_sampling = None
     if has_gt and gt is not None:
         images.append(gt)
         with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
             metadata = embedded_config(hf)
         teacher = metadata["generation"]["ground_truth"]["algorithm"]
+        targets = metadata["generation"]["training_targets"]["domain_targets"]
+        reference = targets[params["signal_domain"]][teacher]
+        reference_depth_sampling = reference.get("depth_sampling")
+        log(
+            f"[H5 TEACHER] algorithm={teacher} | interpolation={reference.get('interpolation') or 'not_recorded'} "
+            f"| internal_depth={format_depth_sampling(reference_depth_sampling)}", path=log_path,
+        )
+        if params["signal_domain"] == "rf":
+            rf_reference_method = reference.get("rf_envelope_method")
         titles.append(target_label(metadata, params["signal_domain"], teacher))
         image_names.append("ground_truth")
+    algorithm_depth_sampling = {}
     for method, label in zip(methods, labels, strict=True):
         path = scene_dir / method / f"{method}.npy"
         image = validate_db_output(np.load(path), expected_shape, method)
+        record = path.with_name("params.json")
+        if record.is_file():
+            try:
+                metadata = json.loads(record.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                metadata = None
+            sampling = metadata.get("depth_sampling") if isinstance(metadata, dict) else None
+            if sampling is not None:
+                algorithm_depth_sampling[method] = sampling
+                log(
+                    f"[ALGORITHM GRID] algorithm={method} | internal_depth={format_depth_sampling(sampling)}",
+                    path=log_path, console=method in reused_methods,
+                )
         images.append(image)
         titles.append(label)
         image_names.append(method)
@@ -591,6 +641,10 @@ def main():
         "algorithms": methods,
         "algorithm_labels": dict(zip(methods, labels, strict=True)),
         "params": params,
+        "grid": grid,
+        "algorithm_depth_sampling": algorithm_depth_sampling,
+        "rf_reference_method": rf_reference_method,
+        "reference_depth_sampling": reference_depth_sampling,
         "algorithm_params": {
             method: algorithm_params(config, method) for method in methods
         },
@@ -613,13 +667,13 @@ def main():
     if not args.no_evaluate and has_gt and evaluation_context is not None:
         run_evaluation(args, config, scene, scene_dir, comparison_path)
     elif not args.no_evaluate and evaluation_context is None:
-        print("Skip evaluation: non-PICMUS sample.")
+        log("[EVAL] status=skipped | reason=non_picmus_sample", path=log_path)
     elif not args.no_evaluate:
-        print(f"Skip evaluation: H5 没有 {params['signal_domain']} 域的显示 GT。")
+        log(f"[EVAL] status=skipped | reason=missing_display_gt | domain={params['signal_domain']}", path=log_path)
 
-    print(f"\nDone: {scene_dir}")
+    log(f"[OUTPUT] directory={scene_dir}", "SUCCESS", path=log_path)
     if individual_dir is not None:
-        print(f"Individual images: {individual_dir}")
+        log(f"[OUTPUT] individual images={individual_dir}", path=log_path)
 
 
 if __name__ == "__main__":

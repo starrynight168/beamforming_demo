@@ -453,7 +453,7 @@ def main(argv=None):
                 },
             )
     output.csv("metrics", "normalization_summary.csv", summary_rows)
-    output.log("done", f"说明图和统计表已保存到 {output.root}。")
+    output.log("done", f"[OUTPUT] plots_and_statistics={output.root}")
 
 
 if __name__ == "__main__":

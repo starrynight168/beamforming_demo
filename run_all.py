@@ -7,6 +7,7 @@ from pathlib import Path
 
 from run_one import load_config as load_comparison_config
 from run_one import resolve_path, scene_ids, select_algorithms
+from shared_core.cli_logging import log
 
 
 ROOT = Path(__file__).resolve().parent
@@ -79,17 +80,15 @@ def main():
             cmd.append("--keep_existing")
         cmd.extend(args.extra_algorithm_args)
 
-        print("\n" + "#" * 70)
-        print(f"[{idx}/{len(scenes)}] {scene_id}")
-        print("#" * 70, flush=True)
+        log(f"[BATCH] scene={scene_id} | progress={idx}/{len(scenes)}")
         result = subprocess.run(cmd, cwd=ROOT, text=True, check=False)
         if result.returncode != 0:
             failed.append(scene_id)
 
     if failed:
-        print(f"Failed scenes: {failed}")
+        log(f"[BATCH] failed_scenes={failed}", "ERROR")
         raise SystemExit(1)
-    print("All scenes completed.")
+    log(f"[BATCH] completed={len(scenes)}", "SUCCESS")
 
 
 if __name__ == "__main__":

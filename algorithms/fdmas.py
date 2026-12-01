@@ -29,10 +29,12 @@ from algorithms.shared_core.common import (
     resolve_device,
     add_common_arguments,
     add_io_arguments,
+    algorithm_depth_grid,
     beamformed_image,
-    rf_sample_depth_grid,
+    adaptive_rf_depth_subdivisions,
+    subdivide_depth_grid,
     prepare_beamforming_input,
-    print_physical_summary,
+    log_beamforming_start,
     resolve_project_path,
     run_beamformer,
     save_algorithm_result,
@@ -47,7 +49,7 @@ def build_parser(params=None):
         description="F-DMAS beamforming for RF, analytic RF, and IQ data (H5)",
     )
     add_common_arguments(parser, params=params)
-    add_io_arguments(parser, save_gt_help="保存GT对比图")
+    add_io_arguments(parser, save_gt_help="保存GT对比图", depth_refinement=True)
     parser.add_argument(
         "--row_block",
         type=int,
@@ -86,7 +88,7 @@ class FDMASBeamformerIQ:
                     f"当前 fs={fs:.6g} Hz"
                 )
             # Interpolate RF onto the depth grid before the nonlinear pair operation.
-            depth_fs = c / (2.0 * float(np.diff(z_grid).mean()))
+            depth_fs = c / (2.0 * _uniform_depth_spacing(z_grid))
             self.rf_filter = design_rf_fdmas_filter(self.fc, depth_fs)
             self.rf_filter_padlen = 3 * (RF_FILTER_TAPS - 1)
             if self.height <= self.rf_filter_padlen:
@@ -225,17 +227,33 @@ def design_rf_fdmas_filter(fc, sample_rate):
     return firwin(RF_FILTER_TAPS, passband, pass_zero=False, fs=sample_rate, window=("kaiser", 8.6))
 
 
+def _uniform_depth_spacing(z_grid):
+    z_grid = np.asarray(z_grid, dtype=np.float64)
+    if z_grid.ndim != 1 or z_grid.size < 2 or not np.isfinite(z_grid).all():
+        raise ValueError("RF F-DMAS depth grid must be a finite 1D grid with at least two points")
+    spacing = np.diff(z_grid)
+    step = (z_grid[-1] - z_grid[0]) / spacing.size
+    # Allow rounding when a uniform grid is stored in float32.
+    tolerance = 2 * np.finfo(np.float32).eps * np.max(np.abs(z_grid))
+    if np.any(spacing <= 0) or np.any(np.abs(spacing - step) > tolerance):
+        raise ValueError("RF F-DMAS requires a strictly increasing, uniformly spaced depth grid")
+    return step
+
+
 def fdmas_depth_grid(z_grid, c, fc, fs, signal_domain):
     if signal_domain != "rf":
         return z_grid
+    _uniform_depth_spacing(z_grid)
     # Leave transition room above the 2.5fc filter edge.
     filter_sample_rate = 6.0 * fc
     dense_sample_rate = max(fs, np.nextafter(filter_sample_rate, np.inf))
+    subdivisions = adaptive_rf_depth_subdivisions(z_grid, c, dense_sample_rate, minimum=1)
+    dense = subdivide_depth_grid(z_grid, subdivisions)
+    step = _uniform_depth_spacing(dense)
     # Keep the deep image boundary away from filter edges; the shallow edge is reflected before filtering.
     pad_rows = 2 * 3 * (RF_FILTER_TAPS - 1)
-    end_margin = pad_rows * c / (2.0 * dense_sample_rate)
-    bounds = np.array([z_grid[0], z_grid[-1] + end_margin], dtype=np.float64)
-    return rf_sample_depth_grid(bounds, c, dense_sample_rate)
+    extension = float(dense[-1]) + step * np.arange(1, pad_rows + 1, dtype=np.float64)
+    return np.concatenate((dense, extension.astype(dense.dtype)))
 
 
 # ================= 主程序 =================
@@ -244,7 +262,6 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     device = resolve_device()
     h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-    output_dir = f"{args.output_dir}/{METHOD_NAME}"
 
     input_data = prepare_beamforming_input(
         h5_path,
@@ -261,46 +278,26 @@ def main(argv=None):
         sample.n_elem,
     )
     angles_all, z_grid, x_grid = sample.angles, sample.z_grid, sample.x_grid
-    compute_z = fdmas_depth_grid(z_grid, c, fc, fs, args.signal_domain)
+    compute_z = (
+        fdmas_depth_grid(z_grid, c, fc, fs, args.signal_domain)
+        if args.signal_domain == "rf"
+        else algorithm_depth_grid(z_grid, c, fs, args)
+    )
     selected_angles = input_data.selected_angles
     i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    has_gt = sample.has_gt
     height, width = len(z_grid), len(x_grid)
-    dz, dx = z_grid[1] - z_grid[0], x_grid[1] - x_grid[0]
-    depth_min, depth_max = z_grid[0], z_grid[-1]
 
-    print_physical_summary(
-        method_name=METHOD_NAME,
-        h5_path=h5_path,
-        sample_idx=args.h5_sample_idx,
-        output_dir=output_dir,
-        device=device,
-        c=c,
-        fc=fc,
-        fs=fs,
-        pitch=pitch,
-        n_elem=n_elem,
-        angles=angles_all,
-        t0=t0_sub,
-        height=height,
-        width=width,
-        dz=dz,
-        dx=dx,
-        depth_min=depth_min,
-        depth_max=depth_max,
-        selected_angles=selected_angles,
-        has_gt=has_gt,
+    log_beamforming_start(
+        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
         parameters=[
-            ("Signal domain", args.signal_domain),
-            ("Computed depth rows", len(compute_z)),
-            *([("RF output depth sampling", f"{c / (2.0 * np.diff(compute_z).mean()) / 1e6:.3f} MHz")] if args.signal_domain == "rf" else []),
-            ("F-Number", args.f_number),
-            ("Aperture", "Dynamic" if args.dynamic_aperture else "Fixed Full"),
-            ("Window", args.window.upper()),
-            ("Interp", args.interp),
-            ("TGC", "Enabled" if args.tgc else "Disabled"),
-            *([("TGC Alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
-            ("DR", f"{args.dr} dB"),
+            *([("rf_output_depth_sampling", f"{c / (2.0 * np.diff(compute_z).mean()) / 1e6:.3f} MHz")] if args.signal_domain == "rf" else []),
+            ("f_number", args.f_number),
+            ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
+            ("window", args.window.upper()),
+            ("interpolation", args.interp),
+            ("tgc", "true" if args.tgc else "false"),
+            *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
+            ("dynamic_range", f"{args.dr} dB"),
         ],
     )
 
@@ -309,7 +306,6 @@ def main(argv=None):
         t0_sub, angles_all, args, device,
     )
 
-    print("Processing F-DMAS...")
     i_out, q_out, dt = run_beamformer(
         beamformer,
         i_sub,
@@ -344,7 +340,7 @@ def main(argv=None):
         title_parts.append("Full")
     title_params = " | ".join(title_parts)
 
-    method_dir = save_algorithm_result(
+    save_algorithm_result(
         fdmas_db,
         input_data,
         args,
@@ -352,11 +348,9 @@ def main(argv=None):
         title_params,
         dt,
         linear_envelope=envelope,
-        extra_params={"beamforming_depth_rows": len(compute_z)},
+        compute_z=compute_z,
     )
 
-    print(f"  GPU Time: {dt:.2f}s | Saved -> {METHOD_NAME}")
-    print(f"\nDone | Output: {method_dir}")
 
 
 if __name__ == "__main__":

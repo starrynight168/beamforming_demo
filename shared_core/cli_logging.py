@@ -1,0 +1,64 @@
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+
+_LEVEL_COLORS = {
+    "INFO": "\x1b[1;37m",
+    "DEBUG": "\x1b[1;90m",
+    "SUCCESS": "\x1b[1;92m",
+    "WARNING": "\x1b[1;93;43m",
+    "ERROR": "\x1b[1;91;41m",
+    "CRITICAL": "\x1b[1;97;41m",
+}
+_RESET = "\x1b[0m"
+_TIME_COLOR = "\x1b[37m"
+_TRUE = {"1", "true", "yes", "on"}
+_LOG_LINE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[([A-Z]+)\] ")
+
+
+def format_log_line(message: str, level: str = "INFO", *, timestamp: str | None = None) -> str:
+    timestamp = timestamp or time.strftime("%Y-%m-%d %H:%M:%S")
+    message = " ".join(str(message).splitlines()).strip()
+    if not message.startswith("["):
+        message = f"[STATUS] {message}"
+    return f"[{timestamp}] [{level}] {message}\n"
+
+
+def _use_color() -> bool:
+    if os.environ.get("MBAN_NO_COLOR", "").strip().lower() in _TRUE:
+        return False
+    if os.environ.get("NO_COLOR", "").strip().lower() in _TRUE:
+        return False
+    if os.environ.get("MBAN_FORCE_COLOR", "").strip().lower() in _TRUE:
+        return True
+    return getattr(sys.stdout, "isatty", lambda: False)()
+
+
+def log(message: str, level: str = "INFO", *, path=None, timestamp=None, flush=True, console=True) -> None:
+    line = format_log_line(message, level, timestamp=timestamp)
+    write_log_line(line, path=path, flush=flush, console=console)
+
+
+def write_log_line(line: str, *, path=None, flush=True, console=True) -> None:
+    if console:
+        display = line.rstrip("\n")
+        match = _LOG_LINE.match(display)
+        if match and _use_color():
+            color = _LEVEL_COLORS.get(match[1], _LEVEL_COLORS["INFO"])
+            time_tag, separator, event = display.partition("] ")
+            display = f"{_TIME_COLOR}{time_tag}{separator.rstrip()}{_RESET} {color}{event}{_RESET}"
+        try:
+            print(display, flush=flush)
+        except UnicodeEncodeError:
+            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+            print(display.encode(encoding, errors="replace").decode(encoding), flush=flush)
+    if path:
+        with Path(path).open("a", encoding="utf-8") as stream:
+            stream.write(line.rstrip("\n") + "\n")
+
+
+def is_log_line(line: str) -> bool:
+    return _LOG_LINE.match(line) is not None

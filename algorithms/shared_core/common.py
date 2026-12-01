@@ -4,6 +4,7 @@ import argparse
 import inspect
 import json
 import math
+import os
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -26,7 +27,9 @@ from shared_core.images import (
     to_db,
     to_envelope,
 )
+from shared_core.cli_logging import log
 from shared_core.geometry import image_extent_mm
+from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.hashing import sha256_file
 from shared_core.signals import rf_to_analytic as rf_to_analytic, rf_to_iq as rf_to_iq
 from shared_core.data import (
@@ -39,6 +42,8 @@ from shared_core.data import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WINDOW_CHOICES = ["rect", "tukey", "hann", "hamming", "blackman", "kaiser"]
 INTERP_CHOICES = ["nearest", "linear", "cubic", "catmull_rom", "quintic", "farrow", "sinc"]
+DEFAULT_DEPTH_SUBDIVISIONS = {"rf": RF_IMAGING_GRID_SUBDIVISIONS, "analytic_rf": 1, "iq": 1}
+DEPTH_GRID_ALGORITHMS = frozenset({"das", "mv", "ccmv", "esbmv", "gcfmv", "cmsaw", "fdmas"})
 
 COMMON_PARAMS = {
     "signal_domain": "iq",
@@ -50,6 +55,7 @@ COMMON_PARAMS = {
     "tgc_alpha": 0.5,
     "window": "rect",
     "interp": "cubic",
+    "depth_subdivisions_by_domain": DEFAULT_DEPTH_SUBDIVISIONS,
 }
 
 
@@ -155,6 +161,9 @@ def merge_common_params(config):
             f"config.params contains unsupported fields: {sorted(unsupported)}"
         )
     params = COMMON_PARAMS | configured
+    params["depth_subdivisions_by_domain"] = normalize_depth_subdivisions(
+        params["depth_subdivisions_by_domain"]
+    )
     for name in ("dynamic_aperture", "tgc"):
         if not isinstance(params[name], bool):
             raise ValueError(f"config.params.{name} must be a boolean")
@@ -171,6 +180,7 @@ def add_common_arguments(
     select_help="角度选择: all, center, N(数量)",
     window_help="窗函数",
     kebab_case=False,
+    traditional=True,
 ):
     params = load_common_params() if params is None else params
     def option(name):
@@ -221,6 +231,11 @@ def add_common_arguments(
         default=nonnegative_float(params["tgc_alpha"]),
         help="TGC 衰减系数",
     )
+    if not traditional:
+        return
+    parser.set_defaults(
+        depth_subdivisions_by_domain=params.get("depth_subdivisions_by_domain", DEFAULT_DEPTH_SUBDIVISIONS)
+    )
     parser.add_argument(
         "--window",
         type=str,
@@ -237,7 +252,9 @@ def add_common_arguments(
     )
 
 
-def add_io_arguments(parser, save_gt_help="保存GT图像"):
+def add_io_arguments(parser, save_gt_help="保存GT图像", *, depth_refinement=False):
+    if depth_refinement:
+        parser.add_argument("--depth-subdivisions", type=parse_depth_subdivisions, help="当前域的内部深度倍率，正整数或 auto")
     parser.add_argument(
         "--h5_path",
         type=str,
@@ -271,7 +288,7 @@ def resolve_beamformer_parameters(alg, params, alg_params):
     parser = build_parser()
     non_compute = {
         "help", "output_dir", "h5_sample_idx", "save_gt", "h5_path",
-        "select_angles", "save_envelope",
+        "select_angles", "save_envelope", "depth_subdivisions",
     }
     resolved = {
         action.dest: parser.get_default(action.dest)
@@ -294,7 +311,7 @@ def ground_truth_db(hf, sample_idx, signal_domain=None):
     return _ground_truth_db(hf, sample_idx, signal_domain=signal_domain)[None]
 
 
-def load_from_h5(h5_path, sample_idx=0, signal_domain="iq"):
+def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
     with h5py.File(h5_path, "r") as hf:
         values = load_input_from_h5(hf, sample_idx, domain=signal_domain)
         i_data, q_data, fs = values["real"], values["imag"], values["fs"]
@@ -329,10 +346,10 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq"):
         algorithm = definition.get("algorithm")
         entry = targets.get("domain_targets", {}).get(signal_domain, {}).get(algorithm, {}) if algorithm else {}
         image_path = entry.get("db")
-        if image_path is not None and (image_path not in hf or len(hf[image_path]) <= sample_idx):
+        if load_gt and image_path is not None and (image_path not in hf or len(hf[image_path]) <= sample_idx):
             raise ValueError("GT 字段缺失或样本数少于输入样本数")
-        has_gt = bool(image_path or entry.get("envelope") or
-                      (signal_domain != "rf" and entry.get("signal")))
+        has_gt = load_gt and bool(image_path or entry.get("envelope") or
+                                 (signal_domain != "rf" and entry.get("signal")))
         if has_gt:
             gt_data = _ground_truth_db(
                 hf, sample_idx, signal_domain=signal_domain, normalized=True
@@ -363,8 +380,8 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq"):
         )
 
 
-def prepare_beamforming_input(h5_path, sample_idx, select_str, signal_domain="iq"):
-    sample = load_from_h5(h5_path, sample_idx, signal_domain=signal_domain)
+def prepare_beamforming_input(h5_path, sample_idx, select_str, signal_domain="iq", *, load_gt=True):
+    sample = load_from_h5(h5_path, sample_idx, signal_domain=signal_domain, load_gt=load_gt)
     selected_indices, selected_angles = parse_selected_angles(
         sample.angles,
         select_str,
@@ -411,21 +428,26 @@ def envelope_to_db(i_output, q_output, z_grid, fc, tgc_enabled, tgc_alpha):
     return beamformed_image_db(i_output, q_output, z_grid, z_grid, fc, tgc_enabled, tgc_alpha, "iq")
 
 
-def rf_sample_depth_grid(z_bounds, c, fs):
-    count = int(np.ceil((z_bounds[-1] - z_bounds[0]) * 2 * fs / c)) + 1
-    return np.linspace(z_bounds[0], z_bounds[-1], max(2, count), dtype=np.float32)
-
-
-def rf_imaging_depth_grid(z_grid, c, fs):
-    """Subdivide native intervals while keeping every original depth row."""
+def _validated_depth_axis(z_grid):
     z_grid = np.asarray(z_grid, dtype=np.float64)
     if z_grid.ndim != 1 or z_grid.size < 2 or not np.isfinite(z_grid).all():
         raise ValueError("RF imaging depth grid must be a finite 1D grid with at least two points")
-    spacing = np.diff(z_grid)
-    if np.any(spacing <= 0) or not np.isfinite([c, fs]).all() or c <= 0 or fs <= 0:
-        raise ValueError("RF imaging depth grid and sampling parameters must be positive and increasing")
+    if np.any(np.diff(z_grid) <= 0):
+        raise ValueError("RF imaging depth grid must be strictly increasing")
+    return z_grid
 
-    subdivisions = max(RF_IMAGING_GRID_SUBDIVISIONS, int(np.ceil(spacing.max() * 2 * fs / c)))
+
+def adaptive_rf_depth_subdivisions(z_grid, c, fs, *, minimum=RF_IMAGING_GRID_SUBDIVISIONS):
+    z_grid = _validated_depth_axis(z_grid)
+    if c is None or fs is None or not np.isfinite([c, fs]).all() or c <= 0 or fs <= 0:
+        raise ValueError("RF imaging sampling parameters must be finite and positive")
+    return max(minimum, int(np.ceil(np.diff(z_grid).max() * 2 * fs / c)))
+
+
+def subdivide_depth_grid(z_grid, subdivisions):
+    z_grid = _validated_depth_axis(z_grid)
+    if type(subdivisions) is not int or subdivisions < 1:
+        raise ValueError("深度细分倍率必须为正整数")
     dense = np.empty(subdivisions * (z_grid.size - 1) + 1, dtype=np.float64)
     dense[::subdivisions] = z_grid
     for offset in range(1, subdivisions):
@@ -436,10 +458,51 @@ def rf_imaging_depth_grid(z_grid, c, fs):
     return dense.astype(np.float32)
 
 
-def beamforming_depth_grid(z_grid, c, fs, signal_domain):
-    if signal_domain != "rf":
-        return z_grid
-    return rf_imaging_depth_grid(z_grid, c, fs)
+def parse_depth_subdivisions(value):
+    return "auto" if value == "auto" else positive_int(value)
+
+
+def normalize_depth_subdivisions(values):
+    if not isinstance(values, dict) or values.keys() - DEFAULT_DEPTH_SUBDIVISIONS.keys():
+        raise ValueError("depth_subdivisions_by_domain 只支持 rf、analytic_rf 和 iq")
+    for domain, mode in values.items():
+        if mode != "auto" and (type(mode) is not int or mode < 1):
+            raise ValueError(f"depth_subdivisions_by_domain.{domain} 必须是正整数或 auto")
+    return DEFAULT_DEPTH_SUBDIVISIONS | values
+
+
+def configured_depth_subdivisions(params, signal_domain):
+    explicit = params.get("depth_subdivisions")
+    if explicit is not None:
+        return explicit
+    return params.get("depth_subdivisions_by_domain", {}).get(
+        signal_domain, DEFAULT_DEPTH_SUBDIVISIONS[signal_domain]
+    )
+
+
+def beamforming_depth_grid(z_grid, signal_domain, *, subdivisions=None, c=None, fs=None):
+    if subdivisions is None:
+        subdivisions = DEFAULT_DEPTH_SUBDIVISIONS[signal_domain]
+    if subdivisions == "auto":
+        subdivisions = adaptive_rf_depth_subdivisions(z_grid, c, fs, minimum=DEFAULT_DEPTH_SUBDIVISIONS[signal_domain])
+    return z_grid if type(subdivisions) is int and subdivisions == 1 else subdivide_depth_grid(z_grid, subdivisions)
+
+
+def depth_sampling_metadata(z_grid, compute_z, configured):
+    actual = None
+    if configured != "fdmas_filter":
+        actual = 1 if len(z_grid) == len(compute_z) else (len(compute_z) - 1) // (len(z_grid) - 1)
+    return {
+        "configured_subdivisions": configured,
+        "subdivisions": actual,
+        "image_depth_rows": len(z_grid),
+        "beamforming_depth_rows": len(compute_z),
+    }
+
+
+def algorithm_depth_grid(z_grid, c, fs, args):
+    mode = configured_depth_subdivisions(vars(args), args.signal_domain)
+    return beamforming_depth_grid(z_grid, args.signal_domain, subdivisions=mode, c=c, fs=fs)
 
 
 def resample_depth(values, computed_z, image_z):
@@ -500,6 +563,16 @@ def beamformed_envelope(real, imag, computed_z, image_z, fc, tgc_enabled, tgc_al
 
         if np.any(imag != 0):
             raise ValueError("RF 成像输出必须为实数，不能丢弃非零虚部")
+        if computed_z.size > 2:
+            depth = computed_z.astype(np.float64)
+            spacing = np.diff(depth)
+            step = (depth[-1] - depth[0]) / spacing.size
+            tolerance = 2 * np.finfo(np.float32).eps * np.max(np.abs(depth))
+            if np.any(np.abs(spacing - step) > tolerance):
+                # The FFT Hilbert transform uses evenly spaced samples.
+                uniform_z = np.linspace(depth[0], depth[-1], depth.size, dtype=np.float32)
+                real = resample_depth(real, computed_z, uniform_z)
+                computed_z = uniform_z
         pad_before = real.shape[0] // 2
         pad_after = real.shape[0] - pad_before
         padded = np.pad(real, ((pad_before, pad_after), (0, 0)))
@@ -613,6 +686,7 @@ def save_algorithm_result(
     extra_params=None,
     *,
     linear_envelope=None,
+    compute_z=None,
 ):
     """Save the standard algorithm artifacts and return the method directory."""
     method_dir = Path(args.output_dir) / method_name
@@ -647,17 +721,21 @@ def save_algorithm_result(
         np.save(method_dir / f"{method_name}_{suffix}.npy", np.asarray(values))
     params = {**vars(args), "method": method_name, "runtime_sec": float(runtime_sec)}
     if isinstance(sample, PackedSample):
+        params["grid"] = grid_metadata(sample.x_grid, sample.z_grid)
         params["image_depth_rows"] = len(sample.z_grid)
-        sound_speed = getattr(args, "c", None)
-        c = sample.c if sound_speed is None else sound_speed
-        params["beamforming_depth_rows"] = len(
-            beamforming_depth_grid(sample.z_grid, c, sample.fs, sample.signal_domain),
-        )
+        sampling = _reconstruction_sampling(sample, compute_z, args, method_name)
+        if sampling is not None:
+            params["depth_sampling"] = sampling
+            params["beamforming_depth_rows"] = sampling["beamforming_depth_rows"]
     params.update(extra_params or {})
     params["cache_signature"] = result_cache_signature(
         args.h5_path, method_name, vars(args)
     )
     write_params(method_dir / "params.json", params)
+    log(
+        f"[BEAMFORMING] algorithm={format_method_name(method_name)} | elapsed={runtime_sec:.2f}s | output={image_path}",
+        "SUCCESS", path=method_dir / "algorithm.log",
+    )
     return method_dir
 
 
@@ -673,69 +751,51 @@ def format_method_name(method_name):
     }.get(method_name, method_name.upper())
 
 
-def print_physical_summary(
-    *,
-    method_name,
-    h5_path,
-    sample_idx,
-    output_dir,
-    device,
-    c,
-    fc,
-    fs,
-    pitch,
-    n_elem,
-    angles,
-    t0,
-    height,
-    width,
-    dz,
-    dx,
-    depth_min,
-    depth_max,
-    selected_angles,
-    has_gt,
-    parameters,
-):
-    wavelength = c / fc
-    fov_lateral = (n_elem - 1) * pitch * 1000
-    fov_depth = (depth_max - depth_min) * 1000
-    angle_display = f"{len(selected_angles)}"
-    if len(selected_angles) == 1:
-        angle_display += f" ({np.degrees(selected_angles[0]):.1f}°)"
-    t0_value = t0[0] if isinstance(t0, np.ndarray) else t0
-
-    print(f"\n{'=' * 70}")
-    print(f"  {format_method_name(method_name)} Beamforming")
-    print(f"{'=' * 70}")
-    print(f"  H5 file      : {h5_path} (sample {sample_idx})")
-    print(f"  GT           : {'Available' if has_gt else 'Not available'}")
-    print(f"  Angles       : {angle_display}")
-    print(f"{'=' * 70}")
-    print(f"  Hardware     : {device}", end="")
-    if torch.cuda.is_available():
-        gpu_mem = torch.cuda.get_device_properties(0).total_memory / 1e9
-        print(f" ({gpu_mem:.1f} GB)")
+def _reconstruction_sampling(sample, compute_z, args, method_name):
+    if compute_z is None:
+        return None
+    if method_name == "mban":
+        mode = DEFAULT_DEPTH_SUBDIVISIONS[sample.signal_domain]
+    elif method_name == "fdmas" and sample.signal_domain == "rf":
+        mode = "fdmas_filter"
     else:
-        print()
-    print(
-        f"  Transducer   : {n_elem}ch, fc={fc / 1e6:.1f}MHz, λ={wavelength * 1e3:.3f}mm, pitch={pitch * 1e3:.3f}mm",
+        mode = configured_depth_subdivisions(vars(args), sample.signal_domain)
+    return depth_sampling_metadata(sample.z_grid, compute_z, mode)
+
+
+def log_beamforming_start(method_name, args, device, sample, angles, t0, compute_z, parameters=()):
+    method_dir = Path(args.output_dir) / method_name
+    method_dir.mkdir(parents=True, exist_ok=True)
+    path = method_dir / "algorithm.log"
+    label = format_method_name(method_name)
+    device_info = str(device)
+    if device_info.startswith("cuda"):
+        memory = torch.cuda.get_device_properties(device).total_memory / 1e9
+        device_info = f"{device_info} ({memory:.1f} GB)"
+    nested = os.environ.get("BEAMFORMING_SCENE_SUMMARY") == "1"
+    log(
+        f"[BEAMFORMING] algorithm={label} | h5={args.h5_path} | frame={args.h5_sample_idx} "
+        f"| device={device_info} | output_dir={method_dir}",
+        path=path,
     )
-    print(
-        f"  Sampling     : fs={fs / 1e6:.1f}MHz, {len(angles)} angles, t0={t0_value * 1e6:.3f}μs"
+    angle = f" ({np.degrees(angles[0]):.1f}°)" if len(angles) == 1 else ""
+    time_zero = float(np.asarray(t0).flat[0])
+    log(
+        f"[SIGNAL] domain={sample.signal_domain} | angles={len(angles)}/{len(sample.angles)}{angle} "
+        f"| C={sample.n_elem} | fc={sample.fc / 1e6:.3f} MHz | fs={sample.fs / 1e6:.3f} MHz "
+        f"| c={sample.c:g} m/s | wavelength={sample.c / sample.fc * 1000:.3f} mm "
+        f"| pitch={sample.pitch * 1000:.3f} mm | probe_aperture={(sample.n_elem - 1) * sample.pitch * 1000:.3f} mm "
+        f"| t0={time_zero * 1e6:.3f} μs | has_gt={str(sample.has_gt).lower()}",
+        path=path,
     )
-    print(
-        f"  Grid         : {height}x{width}, dz={dz * 1e3:.4f}mm, dx={dx * 1e3:.4f}mm"
-    )
-    print(
-        f"  FOV          : {fov_depth:.1f}mm x {fov_lateral:.1f}mm "
-        f"(depth {depth_min * 1e3:.1f}~{depth_max * 1e3:.1f}mm)",
-    )
-    print(f"{'=' * 70}")
-    for label, value in parameters:
-        print(f"  {label:<12}: {value}")
-    print(f"  Output       : {output_dir}")
-    print(f"{'=' * 70}\n")
+    sampling = _reconstruction_sampling(sample, compute_z, args, method_name)
+    grid = format_grid(grid_metadata(sample.x_grid, sample.z_grid))
+    internal = format_depth_sampling(sampling)
+    log(f"[GRID] {grid} | internal_depth={internal}", path=path, console=not nested)
+    if nested:
+        log(f"[ALGORITHM GRID] algorithm={method_name} | internal_depth={internal}")
+    if parameters:
+        log("[PARAMETERS] " + " | ".join(f"{name}={value}" for name, value in parameters), path=path)
 
 
 def validate_db_output(image, expected_shape, method_name="algorithm"):

@@ -32,6 +32,7 @@ from evaluation.plot_metrics import (
     display_method as display_name,
 )
 from evaluation.context import load_grids
+from shared_core.cli_logging import log
 from shared_core.file_sets import replace_files
 from shared_core.paths import portable_path
 from shared_core.plot_style import (
@@ -159,9 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                 comparisons += 1
             else:
                 skipped += 1
-    print(
-        f"replotted training={training} comparisons={comparisons} skipped={skipped}"
-    )
+    log(f"[PLOTS] training={training} | comparisons={comparisons} | skipped={skipped}", "SUCCESS")
     return 0
 
 

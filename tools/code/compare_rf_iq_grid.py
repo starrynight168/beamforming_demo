@@ -18,16 +18,20 @@ if str(ROOT) not in sys.path:
 from algorithms.mv import RowDynamicMVBeamformerIQ
 from algorithms.shared_core.common import (
     INTERP_CHOICES,
+    beamforming_depth_grid,
     beamformed_envelope,
     build_beamformer,
+    depth_sampling_metadata,
     resolve_beamformer_parameters,
     run_beamformer,
+    subdivide_depth_grid,
 )
 from shared_core.data import embedded_config, load_input_from_h5
+from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.h5_schema import require_h5_schema
 from shared_core.images import apply_tgc, to_db
 from tools.shared.interactive import PromptCancelled, ask, choice, number, output_input, path_input, sample_input
-from tools.shared.run_output import ToolOutput
+from tools.shared.run_output import ToolOutput, emit
 
 
 DEFAULT_FACTORS = (1.0, 1.5, 2.0, 3.0, 4.0)
@@ -36,15 +40,46 @@ TOOL_NAME = "compare_rf_iq_grid"
 
 
 def parse_factors(value):
+    parts = [part.strip() for part in value.split(",") if part.strip()]
     try:
-        factors = tuple(float(item.strip()) for item in value.split(",") if item.strip())
+        factors = tuple("auto" if part == "auto" else float(part) for part in parts)
     except ValueError as error:
-        raise argparse.ArgumentTypeError("倍率请用逗号分隔的正数") from error
-    if not factors or not np.isfinite(factors).all() or any(factor < 1 for factor in factors):
+        raise argparse.ArgumentTypeError("倍率请用逗号分隔的数字或 auto") from error
+    numeric = [factor for factor in factors if factor != "auto"]
+    if not factors or not np.isfinite(numeric).all() or any(factor < 1 for factor in numeric):
         raise argparse.ArgumentTypeError("倍率必须是有限数，且不小于 1")
     if len(set(factors)) != len(factors):
         raise argparse.ArgumentTypeError("倍率不能重复")
-    return tuple(sorted(factors))
+    return (*sorted(numeric), *(("auto",) if "auto" in factors else ()))
+
+
+def subdivide_native_depth_grid(z_grid, factor):
+    z_grid = np.asarray(z_grid, dtype=np.float64)
+    if z_grid.ndim != 1 or z_grid.size < 2 or not np.isfinite(z_grid).all():
+        raise ValueError("深度网格必须是至少包含两个点的有限一维数组")
+    spacing = np.diff(z_grid)
+    if not np.isfinite(factor) or factor < 1 or np.any(spacing <= 0):
+        raise ValueError("倍率必须有限且不小于 1，深度网格必须严格递增")
+    if float(factor).is_integer():
+        return subdivide_depth_grid(z_grid, int(factor))
+
+    base = int(np.floor(factor))
+    target_intervals = int(np.ceil(spacing.size * factor))
+    subdivisions = np.full(spacing.size, base, dtype=np.int64)
+    extra = target_intervals - int(subdivisions.sum())
+    if extra:
+        if np.allclose(spacing, spacing[0], rtol=1e-6, atol=1e-12):
+            indices = np.floor(
+                (np.arange(extra, dtype=np.float64) + 0.5) * spacing.size / extra
+            ).astype(np.int64)
+        else:
+            indices = np.argsort(spacing, kind="stable")[-extra:]
+        subdivisions[indices] += 1
+
+    parts = [z_grid[:1]]
+    for start, end, count in zip(z_grid[:-1], z_grid[1:], subdivisions, strict=True):
+        parts.append(np.linspace(start, end, int(count) + 1, dtype=np.float64)[1:])
+    return np.concatenate(parts).astype(np.float32)
 
 
 def parse_domains(value):
@@ -78,7 +113,11 @@ def parse_args(argv=None):
     parser.add_argument("--domains", type=parse_domains)
     parser.add_argument("--interps", type=parse_interps,
                         help="所有所选信号域使用相同插值列表；省略时读取 H5 各域默认值")
-    parser.add_argument("--factors", type=parse_factors)
+    parser.add_argument(
+        "--factors",
+        type=parse_factors,
+        help="内部深度倍率，支持 auto；保留所有原始深度点",
+    )
     parser.add_argument("--x-mm", type=float)
     parser.add_argument("--depth-range-mm", type=float, nargs=2, metavar=("MIN", "MAX"))
     parser.add_argument("--iq-reference", choices=("recompute", "cached"), default="recompute")
@@ -118,7 +157,7 @@ def interactive_args(args):
         if choice("插值设置", [(False, "采用 H5 各信号域默认插值"), (True, "统一扫描插值方法")]):
             args.interps = _ask_parsed("插值方法", parse_interps, "linear,sinc")
     if args.factors is None:
-        args.factors = _ask_parsed("深度网格倍率", parse_factors, "1,1.5,2,3,4")
+        args.factors = _ask_parsed("内部深度倍率（支持 auto）", parse_factors, "1,2,3,4,auto")
     args.iq_reference = choice(
         "IQ 参考图来源",
         [("recompute", "调用公共 MV 代码重算（默认）"), ("cached", "使用 H5 已保存的 mv_iq_env")],
@@ -250,15 +289,19 @@ def run_comparison(args):
             domain: domain_input(hf, domain, args.sample_idx)
             for domain in args.domains
         }
-        iq_reference_interp = (
-            args.interps[0] if args.interps else settings["interp_by_domain"]["iq"]
+        targets = embedded.get("generation", {}).get("training_targets", {}).get("domain_targets", {})
+        iq_teacher = targets.get("iq", {}).get("mv", {})
+        iq_reference_interp = iq_teacher.get(
+            "interpolation",
+            settings["algorithm_params"].get("interp", settings["interp_by_domain"]["iq"]),
         )
         iq_reference_settings = dict(settings)
-        iq_reference_settings["interp_by_domain"] = dict(settings["interp_by_domain"])
-        iq_reference_settings["interp_by_domain"]["iq"] = iq_reference_interp
-        iq_reference_settings["interp"] = iq_reference_interp
+        iq_reference_settings["algorithm_params"] = (
+            settings["algorithm_params"] | iq_teacher.get("parameters", {}) | {"interp": iq_reference_interp}
+        )
+        iq_sampling = iq_teacher.get("depth_sampling") or {}
+        iq_reference_rows = iq_sampling.get("beamforming_depth_rows")
         if args.iq_reference == "cached":
-            iq_reference_interp = "cached"
             if "mv_iq_env" not in hf:
                 raise ValueError("选择了 H5 缓存 IQ 参考，但文件没有 mv_iq_env")
             cached = np.asarray(hf["mv_iq_env"][args.sample_idx], dtype=np.float32)
@@ -280,11 +323,15 @@ def run_comparison(args):
             iq_data = domain_inputs.get("iq")
             if iq_data is None:
                 iq_data = domain_input(hf, "iq", args.sample_idx)
+            iq_mode = iq_sampling.get("subdivisions", 1)
+            iq_z = beamforming_depth_grid(z_grid, "iq", subdivisions=iq_mode)
+            iq_sampling = depth_sampling_metadata(z_grid, iq_z, iq_mode)
+            iq_reference_rows = len(iq_z)
             iq_result, iq_imag, _ = build_mv(
-                "iq", z_grid, x_grid, geometry, iq_data, iq_reference_settings, device
+                "iq", iq_z, x_grid, geometry, iq_data, iq_reference_settings, device
             )
             iq_env = beamformed_envelope(
-                iq_result, iq_imag, z_grid, z_grid, geometry["fc"],
+                iq_result, iq_imag, iq_z, z_grid, geometry["fc"],
                 bool(settings["tgc"]), float(settings["tgc_alpha"]), "iq",
             )
             iq_source = "recomputed_with_shared_mv"
@@ -292,8 +339,11 @@ def run_comparison(args):
         if isinstance(acquisition, (bytes, np.bytes_)):
             acquisition = acquisition.decode("utf-8", errors="replace")
 
-    output.log("prepare", f"H5：{args.h5_path}；样本：{args.sample_idx}；设备：{device}。")
-    output.log("info", f"IQ 参考：{iq_source}（{iq_reference_interp}）；信号域：{', '.join(args.domains)}；图像网格：{len(z_grid)}×{len(x_grid)}。")
+    output.log("prepare", f"[GRID SWEEP] h5={args.h5_path} | frame={args.sample_idx} | device={device}")
+    grid = grid_metadata(x_grid, z_grid)
+    output.log("info", f"[GRID] {format_grid(grid)}")
+    output.log("info", f"[IQ REFERENCE] source={iq_source} | interpolation={iq_reference_interp} "
+               f"| internal_depth={format_depth_sampling(iq_sampling)} | compared={', '.join(args.domains)}")
     dr = float(settings["dr"])
     iq_db = db_image(iq_env, dr)
     np.savez_compressed(
@@ -320,15 +370,21 @@ def run_comparison(args):
     for domain, data in domain_inputs.items():
         result_images[domain] = {}
         depth_profiles[domain] = {}
-        domain_interps = args.interps or (settings["interp_by_domain"][domain],)
+        default_interp = settings["algorithm_params"].get("interp", settings["interp_by_domain"][domain])
+        domain_interps = args.interps or (default_interp,)
         for interp in domain_interps:
             domain_settings = dict(settings)
-            domain_settings["interp_by_domain"] = dict(settings["interp_by_domain"])
-            domain_settings["interp_by_domain"][domain] = interp
-            domain_settings["interp"] = interp
+            domain_settings["algorithm_params"] = settings["algorithm_params"] | {"interp": interp}
             for factor in args.factors:
-                intervals = int(np.ceil((len(z_grid) - 1) * factor))
-                compute_z = np.linspace(float(z_grid[0]), float(z_grid[-1]), intervals + 1, dtype=np.float32)
+                if factor == "auto":
+                    compute_z = beamforming_depth_grid(z_grid, domain, subdivisions="auto", c=geometry["c"], fs=data[2])
+                    subdivisions = (len(compute_z) - 1) // (len(z_grid) - 1)
+                    tag = "auto"
+                    label = f"{interp} · auto ({subdivisions}×)"
+                else:
+                    compute_z = subdivide_native_depth_grid(z_grid, factor)
+                    tag = f"{factor:g}x"
+                    label = f"{interp} · {factor:g}×"
                 real, imag, elapsed = build_mv(domain, compute_z, x_grid, geometry, data, domain_settings, device)
                 envelope = beamformed_envelope(
                     real, imag, compute_z, z_grid, geometry["fc"],
@@ -339,8 +395,7 @@ def run_comparison(args):
                     bool(settings["tgc"]), float(settings["tgc_alpha"]), domain,
                 )
                 image = db_image(envelope, dr)
-                key = f"{interp}_{factor:g}x"
-                label = f"{interp} · {factor:g}×"
+                key = f"{interp}_{tag}"
                 signal_real = np.asarray(real[:, x_index], dtype=np.float32)
                 signal_imag = np.asarray(imag[:, x_index], dtype=np.float32)
                 signal = signal_real.astype(np.complex64) + 1j * signal_imag
@@ -354,15 +409,24 @@ def run_comparison(args):
                     "frequency": frequency,
                     "spectrum": spectrum,
                 }
+                effective_factor = float((len(compute_z) - 1) / (len(z_grid) - 1))
                 timings.setdefault(domain, {})[label] = {
                     "interp": interp,
                     "factor": factor,
+                    "effective_factor": effective_factor,
                     "rows": len(compute_z),
                     "dz_mm": float(np.mean(np.diff(compute_z)) * 1000.0),
+                    "dz_max_mm": float(np.max(np.diff(compute_z)) * 1000.0),
                     "nyquist_cycles_per_mm": float(0.5 / (np.mean(np.diff(compute_z)) * 1000.0)),
                     "mv_sec": float(elapsed),
                 }
-                output.log("progress", f"{domain} {label}：{len(compute_z)} 行，MV {elapsed:.2f} 秒。")
+                requested = f" | requested_depth={factor}" if factor != effective_factor else ""
+                output.log(
+                    "progress",
+                    f"[GRID SWEEP] domain={domain} | interpolation={interp} "
+                    f"| internal_depth={effective_factor:g}× ({len(compute_z)} rows){requested} "
+                    f"| algorithm=mv | elapsed={elapsed:.2f}s",
+                )
                 np.savez_compressed(
                     output.path("data", f"{domain}_{key}.npz"),
                     z_grid=compute_z,
@@ -478,6 +542,10 @@ def run_comparison(args):
         "sample_idx": args.sample_idx,
         "acquisition_id": acquisition,
         "factors": list(args.factors),
+        "depth_grid_policy": (
+            "subdivide each native depth interval; retain every native row; "
+            "fractional-factor extra subdivisions go to widest intervals"
+        ),
         "x_requested_mm": args.x_mm,
         "x_used_mm": x_selected,
         "depth_range_mm": args.depth_range_mm,
@@ -489,6 +557,8 @@ def run_comparison(args):
         "iq_reference_mode": args.iq_reference,
         "iq_reference_source": iq_source,
         "iq_reference_interp": iq_reference_interp,
+        "iq_reference_beamforming_depth_rows": iq_reference_rows,
+        "iq_reference_depth_sampling": iq_sampling,
         "depth_spectrum": {
             "signal": "beamformer output at selected x before envelope detection",
             "window": "hann",
@@ -496,11 +566,12 @@ def run_comparison(args):
             "envelope_normalization": "shared peak across plotted grids",
         },
         "image_grid_shape": [len(z_grid), len(x_grid)],
+        "grid": grid,
         "settings": settings,
         "input_config": embedded,
     })
     output.json("metrics", "grid_comparison.json", metrics)
-    output.log("done", f"误差图、深度曲线和指标已写入：{output.root}。")
+    output.log("done", f"[OUTPUT] error_maps_profiles_and_metrics={output.root}")
 
 
 def main(argv=None):
@@ -526,4 +597,4 @@ if __name__ == "__main__":
     try:
         main()
     except PromptCancelled:
-        print("已退出。")
+        emit(None, "info", "status=cancelled")

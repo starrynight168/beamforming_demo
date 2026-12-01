@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from shared_core.cli_logging import log
 from shared_core.geometry import (
     aperture_channel_count,
     plane_wave_distance,
@@ -222,7 +223,7 @@ def main(argv=None):
             row = _normalize(i_data, q_data, mask, method, args.whitening_epsilon)
             row.update({"scene_id": scene["id"], "file": str(scene["h5_path"]), "sample_index": scene["sample_idx"]})
             records.append(row)
-        print(f"{scene['id']}: done", flush=True)
+        log(f"[SCENE] id={scene['id']} | status=completed", "SUCCESS")
     summary = summarize(records)
     output = ToolOutput("compare_input_normalization", args.output_dir)
     output.config({
@@ -245,7 +246,7 @@ def main(argv=None):
     output.json("metrics", "report.json", {"summary": summary, "scenes": scenes, "records": records})
     output.csv("metrics", "summary.csv", summary)
     output.csv("metrics", "scene_metrics.csv", records)
-    print(f"Results: {output.root.resolve()}")
+    output.log("done", f"[OUTPUT] directory={output.root.resolve()}")
 
 
 if __name__ == "__main__":

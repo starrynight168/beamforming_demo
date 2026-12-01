@@ -28,10 +28,10 @@ from algorithms.shared_core.common import (
     resolve_device,
     add_common_arguments,
     add_io_arguments,
-    beamforming_depth_grid,
+    algorithm_depth_grid,
     beamformed_image,
     prepare_beamforming_input,
-    print_physical_summary,
+    log_beamforming_start,
     resolve_project_path,
     run_beamformer,
     save_algorithm_result,
@@ -44,7 +44,7 @@ from algorithms.shared_core.common import (
 def build_parser(params=None):
     parser = argparse.ArgumentParser(description="DAS Beamforming - Baseband IQ Data (H5)")
     add_common_arguments(parser, params=params)
-    add_io_arguments(parser, save_gt_help="保存GT图像")
+    add_io_arguments(parser, save_gt_help="保存GT图像", depth_refinement=True)
     parser.add_argument(
         "--row_block",
         type=int,
@@ -183,7 +183,6 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     device = resolve_device()
     h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-    output_dir = f"{args.output_dir}/{METHOD_NAME}"
 
     input_data = prepare_beamforming_input(
         h5_path,
@@ -201,46 +200,22 @@ def main(argv=None):
         sample.n_elem,
     )
     z_grid, x_grid = sample.z_grid, sample.x_grid
-    compute_z = beamforming_depth_grid(z_grid, c, fs, args.signal_domain)
+    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
     i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
     angles_all = sample.angles
-    has_gt = sample.has_gt
     height, width = len(z_grid), len(x_grid)
-    dz, dx = z_grid[1] - z_grid[0], x_grid[1] - x_grid[0]
-    depth_min, depth_max = z_grid[0], z_grid[-1]
 
-    print_physical_summary(
-        method_name=METHOD_NAME,
-        h5_path=h5_path,
-        sample_idx=args.h5_sample_idx,
-        output_dir=output_dir,
-        device=device,
-        c=c,
-        fc=fc,
-        fs=fs,
-        pitch=pitch,
-        n_elem=n_elem,
-        angles=angles_all,
-        t0=t0_sub,
-        height=height,
-        width=width,
-        dz=dz,
-        dx=dx,
-        depth_min=depth_min,
-        depth_max=depth_max,
-        selected_angles=selected_angles,
-        has_gt=has_gt,
+    log_beamforming_start(
+        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
         parameters=[
-            ("Signal domain", args.signal_domain),
-            ("Computed depth rows", len(compute_z)),
-            ("F-Number", args.f_number),
-            ("Aperture", "Dynamic" if args.dynamic_aperture else "Fixed Full"),
-            ("Aperture mode", args.aperture_mode),
-            ("Window", args.window.upper()),
-            ("Interp", args.interp),
-            ("TGC", "Enabled" if args.tgc else "Disabled"),
-            *([("TGC Alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
-            ("DR", f"{args.dr} dB"),
+            ("f_number", args.f_number),
+            ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
+            ("aperture_mode", args.aperture_mode),
+            ("window", args.window.upper()),
+            ("interpolation", args.interp),
+            ("tgc", "true" if args.tgc else "false"),
+            *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
+            ("dynamic_range", f"{args.dr} dB"),
         ],
     )
 
@@ -249,7 +224,6 @@ def main(argv=None):
         t0_sub, angles_all, args, device,
     )
 
-    print("Processing DAS...")
     i_out, q_out, dt = run_beamformer(
         bf,
         i_sub,
@@ -285,7 +259,7 @@ def main(argv=None):
     title_params = " | ".join(title_parts)
 
     title = f"{title_params} | {args.aperture_mode}"
-    method_dir = save_algorithm_result(
+    save_algorithm_result(
         das_db,
         input_data,
         args,
@@ -293,10 +267,9 @@ def main(argv=None):
         title,
         dt,
         linear_envelope=envelope,
+        compute_z=compute_z,
     )
 
-    print(f"  GPU Time: {dt:.2f}s | Saved -> {METHOD_NAME}")
-    print(f"\nDone | Output: {method_dir}")
 
 
 if __name__ == "__main__":

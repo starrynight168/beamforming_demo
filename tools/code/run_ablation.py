@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from algorithms.shared_core.common import result_cache_signature
+from algorithms.shared_core.common import configured_depth_subdivisions, DEPTH_GRID_ALGORITHMS, result_cache_signature
 from evaluation.context import load_picmus_context
 from tools.shared.workflow_common import (
     ALGORITHMS,
@@ -309,6 +309,8 @@ def available_params(config, algorithm):
     """Execute available params."""
     params = []
     for name, value in (config.get("params", {}) or {}).items():
+        if name == "depth_subdivisions_by_domain":
+            continue
         params.append(("global", name, value, GLOBAL_PARAM_DESCRIPTIONS.get(name, "")))
     method_params = (config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {}
     for name, value in method_params.items():
@@ -461,6 +463,12 @@ def can_reuse_flat_result(config_path, scene_dir, algorithm):
         return False
     expected = dict(config.get("params", {}) or {})
     expected.update((config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {})
+    domain = expected.get("signal_domain", actual.get("signal_domain", "iq"))
+    if algorithm in DEPTH_GRID_ALGORITHMS:
+        mode = "fdmas_filter" if algorithm == "fdmas" and domain == "rf" else configured_depth_subdivisions(expected, domain)
+        if actual.get("depth_sampling", {}).get("configured_subdivisions") != mode:
+            return False
+    expected.pop("depth_subdivisions_by_domain", None)
     if "select_angles" in expected and expected["select_angles"] is not None:
         expected["select_angles"] = str(expected["select_angles"])
     if expected.get("save_envelope") and not (scene_dir / f"{algorithm}_envelope.npy").is_file():
@@ -505,7 +513,7 @@ def run_one(config_path, scene_id, output_root, keep_existing):
         [""],
     )[0]
     if keep_existing and can_reuse_flat_result(config_path, scene_dir, algorithm):
-        emit(scene_dir, "info", f"复用已有结果：{scene_dir / f'{algorithm}.npy'}。")
+        emit(scene_dir, "info", f"[CACHE] action=reuse | file={scene_dir / f'{algorithm}.npy'}")
         return 0, []
 
     cmd = [
@@ -524,7 +532,7 @@ def run_one(config_path, scene_id, output_root, keep_existing):
         cmd.append("--keep_existing")
 
     scene_dir.mkdir(parents=True, exist_ok=True)
-    emit(scene_dir, "run", f"运行场景：{scene_id}。")
+    emit(scene_dir, "run", f"[SCENE] id={scene_id}")
     emit(scene_dir, "run", subprocess.list2cmdline(cmd))
     return run_process(cmd, ROOT, scene_dir), cmd
 
@@ -824,7 +832,7 @@ def main():
         if domain != preferred:
             params["signal_domain"] = domain
             config["params"] = params
-            emit(None, "info", f"当前样本使用 {domain} 作为消融的默认信号域。")
+            emit(None, "info", f"default_domain={domain}")
         state.update(config=config, h5_info=info, signal_domain=domain)
 
     def step_algorithm():
@@ -989,7 +997,7 @@ def main():
             "evaluate": state["evaluate"],
         },
     )
-    emit(state["run_root"], "prepare", f"开始 {len(state['values'])} 组消融。")
+    emit(state["run_root"], "prepare", f"[ABLATION] groups={len(state['values'])}")
     rows = []
     for idx, value in enumerate(state["values"], 1):
         scene_id = value_scene_id(state["param_name"], value)
@@ -1035,7 +1043,7 @@ def main():
             },
         )
         if code != 0:
-            print("这一组运行失败,继续下一组。")
+            emit(state["run_root"], "warning", "status=group_failed | action=continue")
 
     summary_path = state["run_root"] / "metrics" / "ablation_summary.csv"
     write_summary(rows, summary_path)
@@ -1064,13 +1072,13 @@ def main():
         state["param_name"],
     )
 
-    emit(state["run_root"], "done", f"汇总表：{summary_path}。")
+    emit(state["run_root"], "done", f"[OUTPUT] summary={summary_path}")
     if metrics_dir:
-        emit(state["run_root"], "info", f"指标目录：{metrics_dir}。")
+        emit(state["run_root"], "info", f"[OUTPUT] metrics={metrics_dir}")
     if overview_path:
-        emit(state["run_root"], "info", f"总览图：{overview_path}。")
+        emit(state["run_root"], "info", f"[OUTPUT] overview={overview_path}")
     if individual_dir:
-        emit(state["run_root"], "info", f"单图目录：{individual_dir}。")
+        emit(state["run_root"], "info", f"[OUTPUT] individual_images={individual_dir}")
     append_run_log(
         {
             "type": "ablation",

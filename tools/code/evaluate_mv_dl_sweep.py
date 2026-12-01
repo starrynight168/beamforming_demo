@@ -187,8 +187,8 @@ def main(argv=None):
     )
     output.log(
         "prepare",
-        f"样本 {args.sample_index}；角度 {len(sample.selected_angles)}；点靶 {len(targets)}；"
-        f"网格 {args.grid_factor}×；DL {dls}；设备 {device}。",
+        f"[SWEEP] frame={args.sample_index} | angles={len(sample.selected_angles)} | targets={len(targets)} | "
+        f"grid_factor={args.grid_factor}× | dl_values={dls} | device={device}",
     )
     apply_style(DIAGNOSTIC)
     for target_idx, (target, (x_ids, z_ids)) in enumerate(zip(targets, target_windows), start=1):
@@ -268,17 +268,17 @@ def main(argv=None):
         write_csv(output_dir / "metrics" / "mv_dl_target_metrics.csv", target_rows)
         summaries = summarize(target_rows)
         write_csv(output_dir / "metrics" / "mv_dl_summary.csv", summaries)
-        output.log("progress", f"点靶 {target_idx}/{len(targets)} 已完成所有对角加载值。")
+        output.log("progress", f"[SWEEP] target={target_idx}/{len(targets)} | status=completed")
 
     for dl in dls:
         current = next(row for row in summaries if row["mv_dl"] == dl)
         output.log(
             "progress",
-            f"DL={dl:g}：FWHM {current['FWHM_lateral_mean_mm']:.5f}"
-            f"±{current['FWHM_lateral_sd_mm']:.5f} mm; "
-            f"检出 {current['n_detected']}/{current['n_targets']}；"
-            f"PSLR {current['PSLR_lateral_mean_db']:.3f} dB；"
-            f"ISLR {current['ISLR_lateral_mean_db']:.3f} dB。",
+            f"[METRICS] dl={dl:g} | FWHM={current['FWHM_lateral_mean_mm']:.5f}"
+            f"±{current['FWHM_lateral_sd_mm']:.5f} mm | "
+            f"detected={current['n_detected']}/{current['n_targets']} | "
+            f"PSLR={current['PSLR_lateral_mean_db']:.3f} dB | "
+            f"ISLR={current['ISLR_lateral_mean_db']:.3f} dB",
         )
 
     x = np.arange(len(summaries))
@@ -312,7 +312,7 @@ def main(argv=None):
         output_dir / "figures" / "mv_dl_sweep.png",
         profile=DIAGNOSTIC,
     )
-    output.log("done", f"结果已保存到 {output_dir}。")
+    output.log("done", f"[OUTPUT] directory={output_dir}")
 
 
 if __name__ == "__main__":

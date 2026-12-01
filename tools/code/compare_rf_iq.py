@@ -180,8 +180,8 @@ def main():
     rf = raw_data[0, angle_idx].T.astype(np.float32, copy=True)
     rf_fs, rf_t0 = raw_rf_timing(np.load(settings / "time_axis.npy"), len(rf))
     output = ToolOutput("compare_rf_iq", output_root)
-    output.log("prepare", f"H5：{h5_path}；样本：{args.sample_idx}。")
-    output.log("info", f"RF 输入已验证：{path}")
+    output.log("prepare", f"[COMPARE] h5={h5_path} | frame={args.sample_idx}")
+    output.log("info", f"[SIGNAL] domain=rf | verified_input={path}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     loading, ratio, temporal_win = args.mv_dl, args.subarray_ratio, args.temporal_win
     dynamic, fbss = not args.no_dynamic_aperture, not args.no_fbss
@@ -189,9 +189,9 @@ def main():
     for threshold, band in spectral_bands.items():
         output.log(
             "info",
-            f"频谱峰值 {band['peak_hz'] / 1e6:.3f} MHz；-{threshold} dB 带宽 "
-            f"{band['band_hz'][0] / 1e6:.3f}–{band['band_hz'][1] / 1e6:.3f} MHz；"
-            f"STFT 频点数 {len(band['frequencies_hz'])}。",
+            f"[SPECTRUM] peak={band['peak_hz'] / 1e6:.3f} MHz | threshold=-{threshold} dB | band="
+            f"{band['band_hz'][0] / 1e6:.3f}–{band['band_hz'][1] / 1e6:.3f} MHz | "
+            f"stft_bins={len(band['frequencies_hz'])}",
         )
     start = time.time()
     rf_result, rf_envelope = rf_mv_signed_and_envelope(
@@ -212,7 +212,7 @@ def main():
         args.interp,
         fbss,
     )
-    output.log("progress", f"实 RF MV 完成，用时 {time.time() - start:.1f} s。")
+    output.log("progress", f"[BEAMFORMING] algorithm=mv | domain=rf | elapsed={time.time() - start:.1f}s")
     start = time.time()
     analytic = prepare_analytic_rf(rf)
     analytic_rf_result = rf_mv(
@@ -235,7 +235,7 @@ def main():
         complex_weights=True,
         prepared_analytic=analytic,
     )
-    output.log("progress", f"解析 RF MV 完成，用时 {time.time() - start:.1f} s。")
+    output.log("progress", f"[BEAMFORMING] algorithm=mv | domain=analytic_rf | elapsed={time.time() - start:.1f}s")
     options = SimpleNamespace(
         f_number=args.f_number,
         dynamic_aperture=dynamic,
@@ -284,7 +284,7 @@ def main():
         )
         output.log(
             "progress",
-            f"STFT 频域 MV（-{threshold} dB 带）完成，用时 {time.time() - start:.1f} s。",
+            f"[BEAMFORMING] algorithm=stft_mv | band_threshold=-{threshold} dB | elapsed={time.time() - start:.1f}s",
         )
     db = []
     displayed_results = (
@@ -432,7 +432,7 @@ def main():
             )
         ],
     )
-    output.log("done", f"图像、数据和指标已保存到 {output.root}。")
+    output.log("done", f"[OUTPUT] images_data_and_metrics={output.root}")
 
 
 if __name__ == "__main__":

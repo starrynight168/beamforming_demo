@@ -17,11 +17,11 @@ from algorithms.shared_core.common import (
     build_beamformer,
     resolve_device,
     closed_unit_interval_float,
-    beamforming_depth_grid,
+    algorithm_depth_grid,
     beamformed_image,
     nonnegative_int,
     prepare_beamforming_input,
-    print_physical_summary,
+    log_beamforming_start,
     resolve_project_path,
     run_beamformer,
     save_algorithm_result,
@@ -97,7 +97,6 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     device = resolve_device()
     h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-    output_dir = f"{args.output_dir}/{METHOD_NAME}"
 
     input_data = prepare_beamforming_input(
         h5_path,
@@ -114,54 +113,28 @@ def main(argv=None):
         sample.n_elem,
     )
     angles_all, z_grid, x_grid = sample.angles, sample.z_grid, sample.x_grid
-    compute_z = beamforming_depth_grid(z_grid, c, fs, args.signal_domain)
+    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
     selected_angles = input_data.selected_angles
     i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    has_gt = sample.has_gt
     height, width = len(z_grid), len(x_grid)
-    dz = z_grid[1] - z_grid[0]
-    dx = x_grid[1] - x_grid[0]
-    depth_min = z_grid[0]
-    depth_max = z_grid[-1]
 
-    print_physical_summary(
-        method_name=METHOD_NAME,
-        h5_path=h5_path,
-        sample_idx=args.h5_sample_idx,
-        output_dir=output_dir,
-        device=device,
-        c=c,
-        fc=fc,
-        fs=fs,
-        pitch=pitch,
-        n_elem=n_elem,
-        angles=angles_all,
-        t0=t0_sub,
-        height=height,
-        width=width,
-        dz=dz,
-        dx=dx,
-        depth_min=depth_min,
-        depth_max=depth_max,
-        selected_angles=selected_angles,
-        has_gt=has_gt,
+    log_beamforming_start(
+        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
         parameters=[
-            ("Signal domain", args.signal_domain),
-            ("Computed depth rows", len(compute_z)),
-            ("MV axis", args.mv_axis),
-            ("F-Number", args.f_number),
-            ("Aperture", "Dynamic" if args.dynamic_aperture else "Fixed Full"),
-            ("FBSS", "Enabled" if args.fbss else "Disabled"),
-            ("DL factor", args.mv_dl),
-            ("Subarray", args.subarray_ratio),
-            ("Temporal win", args.temporal_win),
+            ("mv_axis", args.mv_axis),
+            ("f_number", args.f_number),
+            ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
+            ("FBSS", "true" if args.fbss else "false"),
+            ("diagonal_loading", args.mv_dl),
+            ("subarray_ratio", args.subarray_ratio),
+            ("temporal_window", args.temporal_win),
             ("Num eig", args.num_eig),
             ("Eig threshold", args.eig_threshold),
-            ("Window", args.window.upper()),
-            ("Interp", args.interp),
-            ("TGC", "Enabled" if args.tgc else "Disabled"),
-            *([("TGC Alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
-            ("DR", f"{args.dr} dB"),
+            ("window", args.window.upper()),
+            ("interpolation", args.interp),
+            ("tgc", "true" if args.tgc else "false"),
+            *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
+            ("dynamic_range", f"{args.dr} dB"),
         ],
     )
 
@@ -171,7 +144,6 @@ def main(argv=None):
         t0_sub, angles_all, args, device,
     )
 
-    print(f"Processing ESBMV (DL={args.mv_dl})...")
     i_out, q_out, dt = run_beamformer(
         bf,
         i_sub,
@@ -218,7 +190,7 @@ def main(argv=None):
         title_parts.append("noFBSS")
     title_params = " | ".join(title_parts)
 
-    method_dir = save_algorithm_result(
+    save_algorithm_result(
         mv_db,
         input_data,
         args,
@@ -226,10 +198,9 @@ def main(argv=None):
         title_params,
         dt,
         linear_envelope=envelope,
+        compute_z=compute_z,
     )
 
-    print(f"  GPU Time: {dt:.2f}s | Saved -> {METHOD_NAME}")
-    print(f"\nDone | Output: {method_dir}")
 
 
 if __name__ == "__main__":

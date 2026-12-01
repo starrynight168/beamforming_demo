@@ -496,34 +496,56 @@ class BeamformerRegressionTests(unittest.TestCase):
                 z, np.array([0.0]), 4, 0.0003, 1540.0, fc, 10e6,
                 np.zeros(1), np.zeros(1), options=options,
             )
+        z[1] = (z[0] + z[1]) / 2
+        with self.assertRaisesRegex(ValueError, "uniformly spaced"):
+            fdmas.FDMASBeamformerIQ(
+                z, np.array([0.0]), 4, 0.0003, 1540.0, fc, fs,
+                np.zeros(1), np.zeros(1), options=options,
+            )
+
+    def test_fdmas_rf_depth_grid_preserves_native_rows_and_extends_at_same_step(self):
+        c, fc, fs = 1540.0, 5e6, 20e6
+        pad_rows = 2 * 3 * (fdmas.RF_FILTER_TAPS - 1)
+        for native_step, subdivisions in ((.00025, 10), (.00002, 1)):
+            with self.subTest(native_step=native_step):
+                native = np.array([.01, .01 + native_step, .01 + 2 * native_step], dtype=np.float32)
+                grid = fdmas.fdmas_depth_grid(native, c, fc, fs, "rf")
+                np.testing.assert_array_equal(grid[:-pad_rows:subdivisions], native)
+                np.testing.assert_allclose(np.diff(grid), native_step / subdivisions, rtol=1e-4)
+                self.assertGreaterEqual(c / (2 * np.diff(grid).max()), 6 * fc)
+        with self.assertRaisesRegex(ValueError, "uniformly spaced"):
+            fdmas.fdmas_depth_grid(np.array([.01, .011, .013]), c, fc, fs, "rf")
 
     def test_fdmas_rf_4fc_input_generates_second_harmonic_on_dense_grid(self):
         fc, c = 1e6, 1540.0
         z = fdmas.fdmas_depth_grid(np.array([0.01, 0.08]), c, fc, 4*fc, "rf")
         processing_fs = c / (2*np.diff(z).mean())
         self.assertGreater(processing_fs, 5*fc)
-        outputs = []
-        for input_fs in (4*fc, 16*fc):
-            t = np.arange(int(0.0002*input_fs))/input_fs
-            carrier = np.cos(2*np.pi*fc*t + 0.37).astype(np.float32)
-            channels = np.repeat(carrier[None, :, None], 2, axis=2)
-            bf = fdmas.FDMASBeamformerIQ(
-                z, np.array([0.0]), 2, 1e-9, c, fc, input_fs,
-                np.zeros(1), np.zeros(1),
-                options=self.options(fdmas, signal_domain="rf", interp="cubic"),
-            )
-            real, imag = bf(channels, np.zeros_like(channels), np.zeros(1), np.zeros(1), input_fs)
-            self.assertTrue(np.isfinite(real).all())
-            np.testing.assert_array_equal(imag, np.zeros_like(imag))
-            output = real[128:-256, 0]
-            spectrum = np.abs(np.fft.rfft(output - output.mean()))
-            frequencies = np.fft.rfftfreq(len(output), 1/processing_fs)
-            self.assertLess(abs(frequencies[spectrum.argmax()] - 2*fc), processing_fs/len(output))
-            self.assertGreater(np.std(output), 0.1)
-            self.assertLess(abs(output.mean()), 0.05*np.std(output))
-            outputs.append(output)
-        self.assertGreater(np.corrcoef(outputs)[0, 1], 0.98)
-        self.assertLess(np.linalg.norm(outputs[0]-outputs[1])/np.linalg.norm(outputs[1]), 0.1)
+        # At four samples per cycle, cubic interpolation attenuates the carrier before multiplication.
+        for interp, error_limit in (("cubic", 0.12), ("sinc", 0.02)):
+            with self.subTest(interp=interp):
+                outputs = []
+                for input_fs in (4*fc, 16*fc):
+                    t = np.arange(int(0.0002*input_fs))/input_fs
+                    carrier = np.cos(2*np.pi*fc*t + 0.37).astype(np.float32)
+                    channels = np.repeat(carrier[None, :, None], 2, axis=2)
+                    bf = fdmas.FDMASBeamformerIQ(
+                        z, np.array([0.0]), 2, 1e-9, c, fc, input_fs,
+                        np.zeros(1), np.zeros(1),
+                        options=self.options(fdmas, signal_domain="rf", interp=interp),
+                    )
+                    real, imag = bf(channels, np.zeros_like(channels), np.zeros(1), np.zeros(1), input_fs)
+                    self.assertTrue(np.isfinite(real).all())
+                    np.testing.assert_array_equal(imag, np.zeros_like(imag))
+                    output = real[128:-256, 0]
+                    spectrum = np.abs(np.fft.rfft(output - output.mean()))
+                    frequencies = np.fft.rfftfreq(len(output), 1/processing_fs)
+                    self.assertLess(abs(frequencies[spectrum.argmax()] - 2*fc), processing_fs/len(output))
+                    self.assertGreater(np.std(output), 0.1)
+                    self.assertLess(abs(output.mean()), 0.05*np.std(output))
+                    outputs.append(output)
+                self.assertGreater(np.corrcoef(outputs)[0, 1], 0.995)
+                self.assertLess(np.linalg.norm(outputs[0]-outputs[1])/np.linalg.norm(outputs[1]), error_limit)
 
     def test_fdmas_preserves_pairs_with_imbalanced_weights(self):
         signal = torch.tensor([[1.0, 4.0]])
@@ -588,7 +610,7 @@ class BeamformerRegressionTests(unittest.TestCase):
         input_data = common.BeamformingInput(sample, np.arange(1), angles, i_data, q_data,
                                               angles, (-1000.0, 1000.0, 5000.0, 1000.0))
         speed = 1.25
-        expected = common.beamforming_depth_grid(z, speed, sample.fs, "rf")
+        expected = common.beamforming_depth_grid(z, "rf")
         self.assertEqual(len(expected), 2 * len(z) - 1)
 
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
@@ -716,11 +738,25 @@ class BeamformerRegressionTests(unittest.TestCase):
             with self.subTest(grid=grid), self.assertRaisesRegex(ValueError, "strictly increasing"):
                 common.resample_depth(np.ones((2, 1)), grid, grid)
 
+    def test_rf_envelope_uses_uniform_depth_for_hilbert(self):
+        native_z = np.array([0, .4, .9, 2, 2.25, 2.8, 3.4, 4], dtype=np.float32) * .001
+        uniform_z = np.linspace(native_z[0], native_z[-1], native_z.size, dtype=np.float32)
+        real = np.cos(2 * np.pi * 520 * native_z)[:, None]
+        uniform_real = np.interp(uniform_z, native_z, real[:, 0]).astype(np.float32)[:, None]
+        actual = common.beamformed_envelope(real, np.zeros_like(real), native_z, native_z, 5e6, False, .5, "rf")
+        expected = common.beamformed_envelope(
+            uniform_real, np.zeros_like(uniform_real), uniform_z, native_z, 5e6, False, .5, "rf",
+        )
+        np.testing.assert_allclose(actual, expected, atol=1e-6)
+
     def test_rf_imaging_grid_meets_sampling_rate_and_keeps_native_rows(self):
         native = np.arange(6, dtype=np.float32) * .00025
         c, fs = 1540., 20e6
-        dense = common.rf_imaging_depth_grid(native, c, fs)
-        subdivisions = (dense.size - 1) // (native.size - 1)
+        fixed = common.beamforming_depth_grid(native, "rf")
+        np.testing.assert_array_equal(fixed[::2], native)
+        self.assertEqual(len(fixed), 2 * len(native) - 1)
+        subdivisions = common.adaptive_rf_depth_subdivisions(native, c, fs)
+        dense = common.subdivide_depth_grid(native, subdivisions)
         self.assertEqual(subdivisions, 7)
         np.testing.assert_array_equal(dense[::subdivisions], native)
         self.assertGreaterEqual(c / (2 * np.diff(dense).max()), fs)

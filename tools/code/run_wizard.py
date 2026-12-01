@@ -733,19 +733,19 @@ def main():
     write_config(state["config"], state["config_path"])
     scene_dir = state["output_root"] / state["scene_id"]
     prepare_output_tree(scene_dir)
-    emit(scene_dir, "run", "开始执行算法重建、图像对比和指标计算。")
+    emit(scene_dir, "run", "stages=reconstruction,comparison,evaluation")
     emit(scene_dir, "run", subprocess.list2cmdline(state["cmd"]))
     return_code = run_process(state["cmd"], ROOT, scene_dir)
     if return_code != 0:
-        emit(scene_dir, "error", f"流程失败，退出码：{return_code}。")
+        emit(scene_dir, "error", f"status=failed | exit_code={return_code}")
         raise SystemExit(return_code)
     publish_outputs(scene_dir, state["config"], state["algorithms"])
     print_title("完成")
-    emit(scene_dir, "done", f"结果目录：{scene_dir}。")
-    emit(scene_dir, "info", f"图像：{scene_dir / 'figures'}。")
-    emit(scene_dir, "info", f"数组与参数：{scene_dir / 'data'}。")
+    emit(scene_dir, "done", f"[OUTPUT] directory={scene_dir}")
+    emit(scene_dir, "info", f"[OUTPUT] figures={scene_dir / 'figures'}")
+    emit(scene_dir, "info", f"[OUTPUT] arrays_and_parameters={scene_dir / 'data'}")
     if state["evaluate"]:
-        emit(scene_dir, "info", f"指标：{scene_dir / 'metrics'}。")
+        emit(scene_dir, "info", f"[OUTPUT] metrics={scene_dir / 'metrics'}")
 
     h5_rel = str(relative_to_root(state["h5_path"])).replace("\\", "/")
     append_run_log(

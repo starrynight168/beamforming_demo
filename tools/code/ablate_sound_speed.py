@@ -310,10 +310,10 @@ def main():
     prepare_output_tree(run_root)
     write_json(run_root / "run_config.json", protocol)
 
-    emit(run_root, "prepare", f"声速取值：{values}。")
-    emit(run_root, "info", f"标准场景：{[s['id'] for s in scenes if s['role'] == 'picmus']}。")
-    emit(run_root, "info", f"活体场景：{[s['id'] for s in scenes if s['role'] == 'in_vivo']}。")
-    emit(run_root, "info", f"四场景指标：{'开启' if metrics_enabled else '关闭'}。")
+    emit(run_root, "prepare", f"[SWEEP] sound_speeds={values}")
+    emit(run_root, "info", f"picmus_scenes={[s['id'] for s in scenes if s['role'] == 'picmus']}")
+    emit(run_root, "info", f"in_vivo_scenes={[s['id'] for s in scenes if s['role'] == 'in_vivo']}")
+    emit(run_root, "info", f"four_scene_metrics={str(metrics_enabled).lower()}")
 
     rows_by_scene = {}
     all_rows = []
@@ -339,7 +339,7 @@ def main():
                 "c",
                 value,
             )
-            emit(run_root, "progress", f"{scene['id']}：c={value:g} m/s（{index}/{len(values)}）。")
+            emit(run_root, "progress", f"[SWEEP] scene={scene['id']} | c={value:g} m/s | progress={index}/{len(values)}")
             code, _ = workflow.run_one(
                 config_path,
                 scene_value_id,
@@ -407,16 +407,16 @@ def main():
             "scenes": [scene["id"] for scene in scenes],
         },
     )
-    emit(run_root, "done", f"汇总表：{all_rows_path}。")
+    emit(run_root, "done", f"[OUTPUT] summary={all_rows_path}")
     if metrics_path:
-        emit(run_root, "info", f"四场景统一指标：{metrics_path}。")
+        emit(run_root, "info", f"[OUTPUT] four_scene_metrics={metrics_path}")
     if curve_path:
-        emit(run_root, "info", f"声速指标曲线：{curve_path}。")
-    emit(run_root, "info", f"各场景图像对照位于：{run_root}。")
+        emit(run_root, "info", f"[OUTPUT] sound_speed_plot={curve_path}")
+    emit(run_root, "info", f"[OUTPUT] comparison_images={run_root}")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (ExitCommandError, BackCommandError):
-        print("已退出。")
+        emit(None, "info", "status=cancelled")

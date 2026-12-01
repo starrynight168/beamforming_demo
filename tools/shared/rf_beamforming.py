@@ -10,7 +10,7 @@ from shared_core.signals import rf_to_analytic
 from algorithms.shared_core.common import (
     beamformed_envelope,
     build_beamformer,
-    rf_imaging_depth_grid,
+    beamforming_depth_grid,
     resample_depth,
     run_beamformer,
 )
@@ -100,7 +100,7 @@ def rf_mv(raw, x, z, angle, fs, c, pitch, t0, loading, ratio, temporal_win, devi
 
 
 def rf_mv_signed_and_envelope(raw, x, z, angle, fs, c, pitch, t0, loading, ratio, temporal_win, device, f_number=1.5, dynamic_aperture=True, interp="cubic", fbss=True):
-    z_dense = rf_imaging_depth_grid(z, c, fs)
+    z_dense = beamforming_depth_grid(z, "rf")
     signed_dense = rf_mv(
         raw, x, z_dense, angle, fs, c, pitch, t0, loading, ratio, temporal_win, device,
         f_number, dynamic_aperture, interp, fbss,

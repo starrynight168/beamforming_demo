@@ -61,7 +61,7 @@ def run_tool(spec):
     args += [f"--{spec.get('output_argument', 'output-dir')}", output]
     run(spec["script"], args)
     result = output if spec.get("direct_output") else output / f"{h5_path.stem}_sample_{sample}"
-    emit(result, "done", f"结果目录：{result}")
+    emit(result, "done", f"output={result}")
 
 
 def run_registered_tool(script):

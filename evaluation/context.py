@@ -95,6 +95,7 @@ def read_sample_meta(h5_path, sample_idx, *, signal_domain=None, infer_signal_do
         algorithm = ground_truth["algorithm"]
         target_domains = targets.get("domain_targets", {})
         has_gt_by_domain = {}
+        reference_by_domain = {}
         for target_domain in ("iq", "rf", "analytic_rf"):
             entry = target_domains.get(target_domain, {}).get(algorithm, {})
             paths = display_target_paths(target_domain, entry)
@@ -108,6 +109,12 @@ def read_sample_meta(h5_path, sample_idx, *, signal_domain=None, infer_signal_do
                         raise ValueError(f"{key} 样本数必须与 {sample_axis} 一致")
                     has_gt = False
             has_gt_by_domain[target_domain] = has_gt
+            if has_gt:
+                reference_by_domain[target_domain] = {
+                    "algorithm": algorithm,
+                    "interpolation": entry.get("interpolation"),
+                    "depth_sampling": entry.get("depth_sampling"),
+                }
         has_gt = has_gt_by_domain.get(domain, False)
         dataset_meta = config.get("dataset", {})
         if dataset_meta is None:
@@ -127,6 +134,7 @@ def read_sample_meta(h5_path, sample_idx, *, signal_domain=None, infer_signal_do
         return {
             "has_gt": has_gt,
             "has_gt_by_domain": has_gt_by_domain,
+            "reference_by_domain": reference_by_domain,
             "sample_name": str(sample_name),
             "phantom_mode": str(sample.get("phantom_mode") or source_samples.get("phantom_mode") or dataset_meta.get("phantom_mode", "")),
             "phantom_source": str(sample.get("phantom_source") or source_samples.get("phantom_source") or dataset_meta.get("phantom_source", "")),

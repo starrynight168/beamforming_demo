@@ -194,7 +194,7 @@ def main(argv=None):
     for scene in scenes:
         rows.extend(evaluate_scene(scene, args, device, output))
     output.csv("metrics", "point_target_metrics.csv", rows)
-    print(f"Results: {output.root.resolve()}")
+    output.log("done", f"[OUTPUT] directory={output.root.resolve()}")
 
 
 if __name__ == "__main__":
