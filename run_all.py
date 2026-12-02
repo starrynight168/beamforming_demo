@@ -5,6 +5,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter
 
 from run_one import load_config as load_comparison_config
 from run_one import resolve_path, run_scene, scene_ids, select_algorithms
@@ -40,6 +41,7 @@ def parse_args():
 
 def main():
     """Run the command-line workflow."""
+    batch_started = perf_counter()
     args = parse_args()
     if any(
         argument == "--scene" or argument.startswith("--scene=")
@@ -124,10 +126,11 @@ def main():
             if result.returncode != 0:
                 failed.append(scene_id)
 
+    elapsed = perf_counter() - batch_started
     if failed:
-        log(f"[BATCH] failed_scenes={failed}", "ERROR")
+        log(f"[BATCH] failed_scenes={failed} | elapsed={elapsed:.2f}s", "ERROR")
         raise SystemExit(1)
-    log(f"[BATCH] completed={len(scenes)}", "SUCCESS")
+    log(f"[BATCH] completed={len(scenes)} | elapsed={elapsed:.2f}s", "SUCCESS")
 
 
 if __name__ == "__main__":

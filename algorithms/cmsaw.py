@@ -206,9 +206,8 @@ def cmsaw_weight_from_delayed_data(
     k_groups = []
     for k, entries in k_groups_raw.items():
         row_idx = torch.tensor([iz for iz, _, _ in entries], dtype=torch.long, device=data_device)
-        weights_batch = torch.stack(
-            [w.view(1, -1) if w.ndim == 1 else w for _, _, w in entries], dim=0
-        )
+        row_weights = [weights.reshape(1, -1) if weights.ndim == 1 else weights for _, _, weights in entries]
+        weights_batch = torch.stack(torch.broadcast_tensors(*row_weights), dim=0)
         if k == n_channels:
             channels_batch = None
         else:

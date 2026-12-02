@@ -321,7 +321,7 @@ _H5_SAMPLE_CACHE_MAX = 2
 _H5_SAMPLE_CACHE_LOCK = threading.Lock()
 
 
-def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
+def _load_cached_sample(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
     if isinstance(sample_idx, bool) or not isinstance(sample_idx, (int, np.integer)):
         raise TypeError(f"sample_idx must be an integer, got {type(sample_idx).__name__}")
     sample_idx = int(sample_idx)
@@ -407,15 +407,31 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
             signal_domain=signal_domain,
             input_scale=values["scale"],
         )
+        i_data.setflags(write=False)
+        q_data.setflags(write=False)
         with _H5_SAMPLE_CACHE_LOCK:
-            if len(_H5_SAMPLE_CACHE) >= _H5_SAMPLE_CACHE_MAX:
+            if cache_key not in _H5_SAMPLE_CACHE and len(_H5_SAMPLE_CACHE) >= _H5_SAMPLE_CACHE_MAX:
                 _H5_SAMPLE_CACHE.pop(next(iter(_H5_SAMPLE_CACHE)))
             _H5_SAMPLE_CACHE[cache_key] = sample
         return sample
 
 
+def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
+    sample = _load_cached_sample(h5_path, sample_idx, signal_domain, load_gt=load_gt)
+    return PackedSample(*(value.copy() if isinstance(value, np.ndarray) else value for value in sample))
+
+
 def prepare_beamforming_input(h5_path, sample_idx, select_str, signal_domain="iq", *, load_gt=True):
-    sample = load_from_h5(h5_path, sample_idx, signal_domain=signal_domain, load_gt=load_gt)
+    cached = _load_cached_sample(h5_path, sample_idx, signal_domain, load_gt=load_gt)
+    sample = cached._replace(
+        i_data=cached.i_data.view(),
+        q_data=cached.q_data.view(),
+        angles=cached.angles.copy(),
+        t0_vec=cached.t0_vec.copy(),
+        z_grid=cached.z_grid.copy(),
+        x_grid=cached.x_grid.copy(),
+        gt_data=None if cached.gt_data is None else cached.gt_data.copy(),
+    )
     selected_indices, selected_angles = parse_selected_angles(
         sample.angles,
         select_str,
@@ -728,6 +744,7 @@ def save_algorithm_result(
     method_dir.mkdir(parents=True, exist_ok=True)
     image_path = method_dir / f"{method_name}.npy"
     np.save(image_path, np.asarray(image_db, dtype=np.float32))
+    plot_started = time.perf_counter()
     with PLOT_LOCK:
         save_figure(
             image_db,
@@ -737,6 +754,7 @@ def save_algorithm_result(
             dr=args.dr,
             method_name=method_name,
         )
+    plot_wall = time.perf_counter() - plot_started
     sample = input_data.sample
     if getattr(args, "save_envelope", False) and linear_envelope is not None:
         envelope = np.asarray(linear_envelope, dtype=np.float32) * sample.input_scale
@@ -744,6 +762,7 @@ def save_algorithm_result(
     if sample.has_gt and args.save_gt:
         with h5py.File(resolve_project_path(args.h5_path, PROJECT_ROOT), "r") as hf:
             gt_db = ground_truth_db(hf, args.h5_sample_idx, signal_domain=args.signal_domain)
+        plot_started = time.perf_counter()
         with PLOT_LOCK:
             save_comparison_figure(
                 image_db,
@@ -754,9 +773,10 @@ def save_algorithm_result(
                 dr=args.dr,
                 method_name=method_name,
             )
+        plot_wall += time.perf_counter() - plot_started
     for suffix, values in (extra_arrays or {}).items():
         np.save(method_dir / f"{method_name}_{suffix}.npy", np.asarray(values))
-    params = {**vars(args), "method": method_name, "runtime_sec": float(runtime_sec)}
+    params = {**vars(args), "method": method_name, "runtime_sec": float(runtime_sec), "plot_wall_sec": plot_wall}
     if isinstance(sample, PackedSample):
         params["grid"] = grid_metadata(sample.x_grid, sample.z_grid)
         params["image_depth_rows"] = len(sample.z_grid)

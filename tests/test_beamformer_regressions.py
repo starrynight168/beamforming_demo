@@ -860,7 +860,7 @@ class BeamformerRegressionTests(unittest.TestCase):
         ch = torch.arange(4).unsqueeze(0).expand(3, 4)
         rows_full = [
             (4, None, torch.tensor([1.0, 1.0, 1.0, 1.0])),
-            (4, None, torch.tensor([0.2, 0.8, 0.8, 0.2])),
+            (4, None, torch.tensor([[0.2, 0.8, 0.8, 0.2]]).expand(3, 4)),
         ]
         rows_gathered = [
             (4, ch, torch.tensor([[1.0, 1.0, 1.0, 1.0]])),
@@ -889,10 +889,30 @@ class BeamformerRegressionTests(unittest.TestCase):
             cache_key = (str(h5_path.resolve()), 0, "iq", False, stat.st_mtime_ns, stat.st_size)
             sentinel = object()
             with patch.dict(common._H5_SAMPLE_CACHE, {cache_key: sentinel}, clear=True):
-                self.assertIs(common.load_from_h5(h5_path, 0, signal_domain="iq", load_gt=False), sentinel)
+                self.assertIs(common._load_cached_sample(h5_path, 0, signal_domain="iq", load_gt=False), sentinel)
                 for bad_idx in (False, 0.9, -1):
                     with self.subTest(bad_idx=bad_idx), self.assertRaises((TypeError, IndexError)):
                         common.load_from_h5(h5_path, bad_idx, signal_domain="iq", load_gt=False)
+
+    def test_h5_cache_does_not_share_writable_sample_arrays(self):
+        angles = np.array([0.0], dtype=np.float32)
+        grid = np.array([0.001, 0.002], dtype=np.float32)
+        frame = np.ones((1, 2, 2), dtype=np.float32)
+        frame.setflags(write=False)
+        cached = common.PackedSample(
+            1540., 5e6, 20e6, 0.0003, 2, angles, angles, grid, grid,
+            frame, frame, None, False,
+        )
+        with patch.object(common, "_load_cached_sample", return_value=cached):
+            sample = common.load_from_h5("unused.h5")
+            sample.i_data[:] = 3
+            sample.z_grid[:] = 0
+            prepared = common.prepare_beamforming_input("unused.h5", 0, "all")
+            self.assertFalse(prepared.sample.i_data.flags.writeable)
+            self.assertTrue(prepared.sample.z_grid.flags.writeable)
+            prepared.i_data[:] = 5
+            np.testing.assert_array_equal(common.load_from_h5("unused.h5").i_data, 1)
+            np.testing.assert_array_equal(prepared.sample.z_grid, grid)
 
 
 if __name__ == "__main__":

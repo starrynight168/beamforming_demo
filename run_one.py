@@ -556,6 +556,7 @@ def main():
 
 def run_scene(args, *, executor=None):
     """Run one comparison scene, optionally offloading post-processing to executor."""
+    scene_started = time.perf_counter()
     config = load_config(resolve_path(args.config))
     scene = find_scene(config, args.scene)
     common_parser = argparse.ArgumentParser(add_help=False)
@@ -586,7 +587,8 @@ def run_scene(args, *, executor=None):
     grid = grid_metadata(x_grid, z_grid)
     log(f"[SCENE] id={scene['id']} | h5={resolve_path(scene['h5_path'])} | domain={signal_domain} | frame={scene['sample_idx']}", path=log_path)
     log(f"[GRID] {format_grid(grid)}", path=log_path)
-    start_all = time.time()
+    algorithms_started = time.perf_counter()
+    computed_methods = set()
     seen_details = {"signals": {}, "parameters": {}}
     for method in methods:
         expected = scene_dir / method / f"{method}.npy"
@@ -620,7 +622,7 @@ def run_scene(args, *, executor=None):
         except FileNotFoundError:
             log_offset = 0
         log(f"[COMMAND] {command_line}", path=algorithm_log, console=False)
-        if _use_in_process(args):
+        if _use_in_process(args) and not algorithm_metadata(method).get("requires_subprocess"):
             result = _run_module_in_process(
                 f"algorithms.{method}", cmd[3:], scene_summary=True, seen_details=seen_details
             )
@@ -635,10 +637,12 @@ def run_scene(args, *, executor=None):
             raise RuntimeError(f"Algorithm failed or output missing: {method}")
         details = read_run_details(algorithm_log, log_offset)
         remember_run_details(seen_details, method, details)
+        computed_methods.add(method)
 
-    beamforming_elapsed = time.time() - start_all
+    algorithms_finished = time.perf_counter()
 
-    def _finalize(beamforming_sec):
+    def _finalize():
+        post_started = time.perf_counter()
         params = merge_common_params(config)
         dr = float(params["dr"])
         extent_mm, gt = load_grid_and_gt(
@@ -672,6 +676,8 @@ def run_scene(args, *, executor=None):
             image_names.append("ground_truth")
         algorithm_depth_sampling = {}
         sampling_groups = {}
+        compute_times = {}
+        algorithm_plot_times = {}
         for method, label in zip(methods, labels, strict=True):
             path = scene_dir / method / f"{method}.npy"
             image = validate_db_output(np.load(path), expected_shape, method)
@@ -682,6 +688,11 @@ def run_scene(args, *, executor=None):
                 except (OSError, ValueError):
                     metadata = None
                 sampling = metadata.get("depth_sampling") if isinstance(metadata, dict) else None
+                if isinstance(metadata, dict) and method in computed_methods:
+                    for key, timings_by_method in (("runtime_sec", compute_times), ("plot_wall_sec", algorithm_plot_times)):
+                        elapsed = metadata.get(key)
+                        if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
+                            timings_by_method[method] = elapsed
                 if sampling is not None:
                     algorithm_depth_sampling[method] = sampling
                     sampling_groups.setdefault(format_depth_sampling(sampling), []).append(method)
@@ -696,6 +707,7 @@ def run_scene(args, *, executor=None):
         comparison = np.stack(images, axis=0)
         comparison_path = scene_dir / "comparison.npy"
         np.save(comparison_path, comparison)
+        plot_started = time.perf_counter()
         with PLOT_LOCK:
             save_comparison(images, titles, extent_mm, scene_dir / "comparison.png", dr)
             individual_dir = None
@@ -710,6 +722,15 @@ def run_scene(args, *, executor=None):
                     dr,
                 )
 
+        plot_finished = time.perf_counter()
+        algorithm_wall = algorithms_finished - algorithms_started
+        timings = {
+            "algorithm_wall": algorithm_wall,
+            "beamforming_by_method": compute_times,
+            "algorithm_plot_wall_by_method": algorithm_plot_times,
+            "post_queue": post_started - algorithms_finished,
+            "comparison_plot_wall": plot_finished - plot_started,
+        }
         run_params = {
             "scene": scene,
             "algorithms": methods,
@@ -732,26 +753,33 @@ def run_scene(args, *, executor=None):
                 )
                 for method in methods
             },
-            "runtime_sec": beamforming_sec,
+            "runtime_sec": algorithm_wall,
+            "timings_sec": timings,
             "output": {"methods": ",".join(methods)},
         }
         with open(scene_dir / "run_params.json", "w", encoding="utf-8") as f:
             json.dump(run_params, f, ensure_ascii=False, indent=2)
 
+        evaluation_started = time.perf_counter()
         if not args.no_evaluate and has_gt and evaluation_context is not None:
             run_evaluation(args, config, scene, scene_dir, comparison_path)
+            timings["evaluation_wall"] = time.perf_counter() - evaluation_started
         elif not args.no_evaluate and evaluation_context is None:
             log("[EVAL] status=skipped | reason=non_picmus_sample", path=log_path)
         elif not args.no_evaluate:
             log(f"[EVAL] status=skipped | reason=missing_display_gt | domain={params['signal_domain']}", path=log_path)
+
+        timings["scene_wall"] = time.perf_counter() - scene_started
+        with open(scene_dir / "run_params.json", "w", encoding="utf-8") as f:
+            json.dump(run_params, f, ensure_ascii=False, indent=2)
 
         log(f"[OUTPUT] directory={scene_dir}", "SUCCESS", path=log_path)
         if individual_dir is not None:
             log(f"[OUTPUT] individual images={individual_dir}", path=log_path)
 
     if executor is not None:
-        return executor.submit(_finalize, beamforming_elapsed)
-    _finalize(beamforming_elapsed)
+        return executor.submit(_finalize)
+    _finalize()
     return None
 
 
