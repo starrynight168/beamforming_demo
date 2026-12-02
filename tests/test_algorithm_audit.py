@@ -279,7 +279,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "GT 样本索引超出范围"):
                 scene_has_gt({"h5_path": str(h5_path), "sample_idx": 1})
 
-    def test_rf_input_uses_declared_iq_image_reference_without_rf_teacher_metadata(self):
+    def test_rf_input_uses_declared_iq_image_reference_without_rf_reference_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "reference.h5"
             image = np.array([[[[1.0, 0.5], [0.0, 0.25]]]], dtype=np.float32)
@@ -296,7 +296,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                     ground_truth_db(handle, 0, "rf"), image[0] * 60 - 60,
                 )
 
-    def test_scene_detects_complex_teacher_without_display_cache(self):
+    def test_scene_detects_complex_reference_without_display_cache(self):
         with tempfile.TemporaryDirectory() as directory:
             h5_path = Path(directory) / "input.h5"
             config = {

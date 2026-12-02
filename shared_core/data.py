@@ -168,7 +168,7 @@ def _sampling(hf, values, sample_idx, *, fs_key, t0_key, length_key, angles_key)
 def _scale(hf, sample_idx, required=False):
     if "linear_scale_ref" not in hf:
         if required:
-            raise KeyError("Normalized inputs and teacher targets require H5 linear_scale_ref")
+            raise KeyError("Normalized inputs and reference targets require H5 linear_scale_ref")
         return 1.0
     dataset = _real_dataset(hf, "linear_scale_ref")
     if dataset.ndim != 1 or sample_idx >= dataset.shape[0]:
@@ -359,24 +359,24 @@ def load_target(h5_path, sample_idx, algorithm="mv", domain="iq", angles="input"
             raise ValueError("generation.reference_targets.domain_targets must be a mapping")
         mapping = domain_targets.get(domain, {})
         if not isinstance(mapping, dict) or algorithm not in mapping:
-            raise KeyError(f"No {algorithm}/{domain} teacher; select signal in outputs.{option}")
+            raise KeyError(f"No {algorithm}/{domain} reference; select signal in outputs.{option}")
         entry = mapping[algorithm]
         if not isinstance(entry, dict):
-            raise ValueError(f"Teacher {algorithm}/{domain} metadata must be a mapping")
+            raise ValueError(f"Reference {algorithm}/{domain} metadata must be a mapping")
         angle_spec = entry.get("angles")
         if not isinstance(angle_spec, dict) or "selection" not in angle_spec:
-            raise ValueError(f"Teacher {algorithm} requires domain_targets.{domain}.{algorithm}.angles metadata")
+            raise ValueError(f"Reference {algorithm} requires domain_targets.{domain}.{algorithm}.angles metadata")
         if angle_spec["selection"] != angles:
-            raise ValueError(f"Teacher {algorithm} uses angles={angle_spec['selection']!r}, requested {angles!r}")
+            raise ValueError(f"Reference {algorithm} uses angles={angle_spec['selection']!r}, requested {angles!r}")
         signal = entry.get("signal")
         if not isinstance(signal, dict) or not isinstance(signal.get("real"), str) or not signal["real"]:
-            raise KeyError(f"Teacher fields are incomplete; check outputs.{option}")
+            raise KeyError(f"Reference fields are incomplete; check outputs.{option}")
         if domain != "rf" and (not isinstance(signal.get("imag"), str) or not signal["imag"]):
-            raise KeyError(f"Teacher fields are incomplete; check outputs.{option}")
+            raise KeyError(f"Reference fields are incomplete; check outputs.{option}")
         if domain == "rf" and signal.get("imag") is not None:
-            raise ValueError("RF teacher must contain only signed real samples")
+            raise ValueError("RF reference must contain only signed real samples")
         paths = (signal["real"], signal["imag"]) if domain != "rf" else (signal["real"],)
-        _require(hf, (*paths, "x_grid", "z_grid"), f"Teacher fields are incomplete; check outputs.{option}")
+        _require(hf, (*paths, "x_grid", "z_grid"), f"Reference fields are incomplete; check outputs.{option}")
         grid = {name: _real_dataset(hf, name)[()].astype(np.float32, copy=False) for name in ("x_grid", "z_grid")}
         for name, values in grid.items():
             if values.ndim != 1 or values.size == 0 or not np.isfinite(values).all() or not np.all(np.diff(values) > 0):
@@ -386,12 +386,12 @@ def load_target(h5_path, sample_idx, algorithm="mv", domain="iq", angles="input"
         for path in paths:
             dataset = _real_dataset(hf, path)
             if dataset.ndim != 4 or dataset.shape[1:] != (1, *expected_shape):
-                raise ValueError(f"Teacher {path} must have [N,1,H,W] dimensions matching its grid")
+                raise ValueError(f"Reference {path} must have [N,1,H,W] dimensions matching its grid")
             if not 0 <= sample_idx < dataset.shape[0]:
-                raise IndexError(f"sample_idx={sample_idx} is outside teacher {path} sample count")
+                raise IndexError(f"sample_idx={sample_idx} is outside reference {path} sample count")
             value = dataset[sample_idx, 0].astype(np.float32, copy=False)
             if not np.isfinite(value).all():
-                raise ValueError(f"Teacher {path} must contain finite real components")
+                raise ValueError(f"Reference {path} must contain finite real components")
             components.append(value)
         real = components[0]
         imag = components[1] if len(components) == 2 else np.zeros_like(real)

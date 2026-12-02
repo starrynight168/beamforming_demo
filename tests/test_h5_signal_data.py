@@ -157,7 +157,7 @@ class SignalDataTests(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "ANALYTIC_RF cache is incomplete"):
             load_input(self.path, 0, "analytic_rf")
 
-    def test_physical_analytic_cache_without_teacher_scale_keeps_its_units(self):
+    def test_physical_analytic_cache_without_reference_scale_keeps_its_units(self):
         self.config["generation"]["storage"] = {"inputs": {"analytic_rf": {"dtype": "float32", "normalization": "none"}}}
         self.create_file(scale=None)
         expected_imag = hilbert(self.rf, axis=1).imag
@@ -176,7 +176,7 @@ class SignalDataTests(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "linear_scale_ref"):
             load_input(self.path, 0, "analytic_rf")
 
-    def test_teacher_analytic_fields_are_not_channel_cache(self):
+    def test_reference_analytic_fields_are_not_channel_cache(self):
         self.create_file()
         with patch("shared_core.data.rf_to_analytic", wraps=rf_to_analytic) as transform:
             value = load_input(self.path, 0, "analytic_rf")
@@ -251,7 +251,7 @@ class SignalDataTests(unittest.TestCase):
                 np.testing.assert_array_equal(result["real"], iq[0] / scale)
         np.testing.assert_array_equal(load_input(self.path, 0, "rf")["real"], self.rf)
 
-    def test_teachers_are_resolved_by_metadata_and_not_scaled_twice(self):
+    def test_references_are_resolved_by_metadata_and_not_scaled_twice(self):
         self.create_file()
         for domain, expected in (("rf", (-3.0, 0.0)), ("analytic_rf", (4.0, 5.0)), ("iq", (1.0, 2.0))):
             with self.subTest(domain=domain):
@@ -262,7 +262,7 @@ class SignalDataTests(unittest.TestCase):
                 self.assertEqual(result["scale"], 3.0)
                 np.testing.assert_array_equal(result["grid"]["x_grid"], np.array([-0.001, 0.001], dtype=np.float32))
 
-    def test_wrong_angle_teacher_and_missing_fields_report_configuration(self):
+    def test_wrong_angle_reference_and_missing_fields_report_configuration(self):
         self.create_file()
         with self.assertRaisesRegex(ValueError, "uses angles='input'"):
             load_target(self.path, 0, angles="all")
@@ -319,7 +319,7 @@ class SignalDataTests(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "IQ cache is incomplete"):
             load_input(self.path, 0, "iq")
 
-    def test_input_and_teacher_reject_missing_old_or_malformed_schema(self):
+    def test_input_and_reference_reject_missing_old_or_malformed_schema(self):
         for version in (None, 2, 3.5, np.array([3], dtype=np.uint8)):
             with self.subTest(version=version):
                 self.create_file()

@@ -286,16 +286,16 @@ def run_comparison(args):
             for domain in args.domains
         }
         targets = embedded.get("generation", {}).get("reference_targets", {}).get("domain_targets", {})
-        iq_teacher = targets.get("iq", {}).get("mv", {})
-        iq_reference_interp = iq_teacher.get(
+        iq_reference = targets.get("iq", {}).get("mv", {})
+        iq_reference_interp = iq_reference.get(
             "interpolation",
             settings["algorithm_params"].get("interp", settings["interp_by_domain"]["iq"]),
         )
         iq_reference_settings = dict(settings)
         iq_reference_settings["algorithm_params"] = (
-            settings["algorithm_params"] | iq_teacher.get("parameters", {}) | {"interp": iq_reference_interp}
+            settings["algorithm_params"] | iq_reference.get("parameters", {}) | {"interp": iq_reference_interp}
         )
-        iq_sampling = iq_teacher.get("depth_sampling") or {}
+        iq_sampling = iq_reference.get("depth_sampling") or {}
         iq_reference_rows = iq_sampling.get("beamforming_depth_rows")
         if args.iq_reference == "cached":
             if "mv_iq_env" not in hf:
