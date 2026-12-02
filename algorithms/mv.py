@@ -90,7 +90,11 @@ def build_parser(params=None):
 
 
 
-ALGORITHM_METADATA = {"supports_depth_subdivisions": True}
+ALGORITHM_METADATA = {
+    "display_name": "MV",
+    "description": "MV:自适应波束合成,速度较慢",
+    "supports_depth_subdivisions": True,
+}
 
 METHOD_NAME = "mv"
 

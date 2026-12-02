@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,9 +10,19 @@ from unittest.mock import patch
 import numpy as np
 
 from algorithms.shared_core.common import log_beamforming_start
+from algorithms.shared_core.run_logging import read_run_details, remember_run_details
+from shared_core.grid_reporting import format_grid, grid_coordinates_key, grid_metadata
 
 
 class AlgorithmLoggingTests(unittest.TestCase):
+    def test_grid_coordinates_distinguish_equal_summaries(self):
+        x1 = np.array([0, 1, 2, 4]) / 1000
+        x2 = np.array([0, 2, 3, 4]) / 1000
+        z = np.array([1, 2]) / 1000
+        self.assertEqual(format_grid(grid_metadata(x1, z)), format_grid(grid_metadata(x2, z)))
+        self.assertNotEqual(grid_coordinates_key(x1, z), grid_coordinates_key(x2, z))
+        self.assertEqual(grid_coordinates_key(x1, z), grid_coordinates_key(x1.copy(), z.copy()))
+
     def test_nested_signal_deduplication_and_independent_log(self):
         with tempfile.TemporaryDirectory() as tmp_path:
             args = SimpleNamespace(output_dir=str(tmp_path), h5_path="input.h5", h5_sample_idx=0)
@@ -29,26 +40,50 @@ class AlgorithmLoggingTests(unittest.TestCase):
             )
             parameters = [("first", "a" * 80), ("second", "b" * 40)]
 
-            def run(previous=None):
-                env = {"BEAMFORMING_SCENE_SUMMARY": "1"}
-                if previous is not None:
-                    env["BEAMFORMING_PREVIOUS_SIGNAL"] = previous
+            def run(method, seen=None, nested=True, fields=parameters):
+                env = {}
+                if nested:
+                    env = {"BEAMFORMING_SCENE_SUMMARY": "1", "BEAMFORMING_SEEN_DETAILS": json.dumps(seen or {})}
                 output = io.StringIO()
                 with patch.dict("os.environ", env, clear=True), contextlib.redirect_stdout(output):
-                    log_beamforming_start("das", args, "cpu", sample, sample.angles, 0.0, None, parameters)
+                    log_beamforming_start(method, args, "cpu", sample, sample.angles, 0.0, None, fields)
                 return output.getvalue()
 
-            first = run()
-            recorded = (Path(tmp_path) / "das" / "algorithm.log").read_text(encoding="utf-8")
-            signal = next(line.split("[SIGNAL] ", 1)[1] for line in recorded.splitlines() if "[SIGNAL] " in line)
-            repeated = run(signal)
-            changed = run(signal.replace("C=192", "C=128"))
+            first = run("das", nested=False)
+            first_log = Path(tmp_path) / "das" / "algorithm.log"
+            details = read_run_details(first_log)
+            self.assertIn("command", details)
+            seen = {"signals": {}, "parameters": {}}
+            remember_run_details(seen, "das", details)
+            repeated = run("mv", seen, fields=[parameters[0], ("second", "changed")])
+            sample.n_elem = 128
+            changed = run("fdmas", seen)
             self.assertIn("[SIGNAL]", first)
             self.assertNotIn("[SIGNAL]", repeated)
             self.assertIn("[SIGNAL]", changed)
-            self.assertEqual(repeated.count("[PARAMETERS]"), 2)
-            log_text = (Path(tmp_path) / "das" / "algorithm.log").read_text(encoding="utf-8")
-            self.assertEqual(log_text.count("[SIGNAL]"), 3)
+            self.assertIn("same_as=das | fields=first", repeated)
+            self.assertIn("second=changed", repeated)
+            self.assertNotIn("first=", repeated)
+            log_text = (Path(tmp_path) / "mv" / "algorithm.log").read_text(encoding="utf-8")
+            self.assertIn("[SIGNAL]", log_text)
             self.assertIn("[GRID]", log_text)
             self.assertIn("first=", log_text)
-            self.assertIn("second=", log_text)
+            self.assertIn("second=changed", log_text)
+
+    def test_reads_only_the_current_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp_path:
+            path = Path(tmp_path) / "algorithm.log"
+            prefix = "[2026-12-02 10:00:00] [INFO] "
+            path.write_text(
+                prefix + "[COMMAND] python -m algorithms.das\n"
+                + prefix + "[SIGNAL] domain=iq\n"
+                + "[2026-12-02 10:00:01] [SUCCESS] [BEAMFORMING] elapsed=0.1s\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(read_run_details(path)["completed"])
+            offset = path.stat().st_size
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(prefix + "[COMMAND] python -m algorithms.das --signal_domain rf\n")
+            current = read_run_details(path, offset)
+            self.assertNotIn("signal", current)
+            self.assertNotIn("completed", read_run_details(path))

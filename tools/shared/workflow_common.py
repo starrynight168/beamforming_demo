@@ -10,6 +10,7 @@ import numpy as np
 import yaml
 
 from algorithms.shared_core.labels import target_label
+from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS, algorithm_metadata
 from shared_core.h5_schema import require_h5_schema
 from evaluation.context import display_target_paths, load_picmus_context
 from tools.shared.run_output import TOOLS_OUTPUT_ROOT, emit
@@ -31,13 +32,10 @@ def append_run_log(entry):
 
 
 ALGORITHMS = {
-    "das": "DAS:最基础、最快,适合入门观察",
-    "mv": "MV:自适应波束合成,速度较慢",
-    "ccmv": "CC-MV:全配对子阵交叉协方差的 MV",
-    "esbmv": "ESBMV:MV 的特征空间版本,速度较慢",
-    "gcfmv": "GCF-MV:带相干因子的 MV",
-    "cmsaw": "CMSAW:基于 MV 相位的内存加权方法",
-    "fdmas": "F-DMAS:非线性延迟乘加方法",
+    name: algorithm_metadata(name).get("description")
+    or algorithm_metadata(name).get("display_name")
+    or name.upper()
+    for name in SUPPORTED_ALGORITHMS
 }
 
 

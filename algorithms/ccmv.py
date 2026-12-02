@@ -14,7 +14,12 @@ initialize_project_path(__file__)
 from algorithms import mv
 from algorithms.shared_core.beamforming import forward_backward_covariance
 
-ALGORITHM_METADATA = {"supports_depth_subdivisions": True, "project_sources": ("algorithms/mv.py",)}
+ALGORITHM_METADATA = {
+    "display_name": "CC-MV",
+    "description": "CC-MV:全配对子阵交叉协方差的 MV",
+    "supports_depth_subdivisions": True,
+    "project_sources": ("algorithms/mv.py",),
+}
 
 METHOD_NAME = "ccmv"
 def build_parser(params=None):

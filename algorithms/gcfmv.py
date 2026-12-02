@@ -54,7 +54,12 @@ def build_parser(params=None):
 
 
 
-ALGORITHM_METADATA = {"supports_depth_subdivisions": True, "project_sources": ("algorithms/mv.py",)}
+ALGORITHM_METADATA = {
+    "display_name": "GCF-MV",
+    "description": "GCF-MV:带相干因子的 MV",
+    "supports_depth_subdivisions": True,
+    "project_sources": ("algorithms/mv.py",),
+}
 
 METHOD_NAME = "gcfmv"
 

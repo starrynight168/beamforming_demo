@@ -61,7 +61,11 @@ def build_parser(params=None):
 
 
 
-ALGORITHM_METADATA = {"supports_depth_subdivisions": True}
+ALGORITHM_METADATA = {
+    "display_name": "DAS",
+    "description": "DAS:最基础、最快,适合入门观察",
+    "supports_depth_subdivisions": True,
+}
 
 METHOD_NAME = "das"
 

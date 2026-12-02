@@ -5,6 +5,7 @@ import inspect
 import json
 import math
 import os
+import sys
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -30,6 +31,7 @@ from shared_core.images import (
     to_envelope,
 )
 from shared_core.cli_logging import log
+from algorithms.shared_core.run_logging import format_command, show_run_details
 from shared_core.geometry import image_extent_mm
 from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.hashing import sha256_file
@@ -742,15 +744,7 @@ def save_algorithm_result(
 
 
 def format_method_name(method_name):
-    return {
-        "das": "DAS",
-        "mv": "MV",
-        "esbmv": "ESBMV",
-        "gcfmv": "GCF-MV",
-        "cmsaw": "CMSAW",
-        "ccmv": "CC-MV",
-        "fdmas": "F-DMAS",
-    }.get(method_name, method_name.upper())
+    return algorithm_metadata(method_name).get("display_name") or method_name.upper()
 
 
 def algorithm_depth_sampling_mode(method_name, signal_domain, params):
@@ -788,6 +782,8 @@ def log_beamforming_start(method_name, args, device, sample, angles, t0, compute
         memory = torch.cuda.get_device_properties(device).total_memory / 1e9
         device_info = f"{device_info} ({memory:.1f} GB)"
     nested = os.environ.get("BEAMFORMING_SCENE_SUMMARY") == "1"
+    if not nested:
+        log(f"[COMMAND] {format_command(sys.orig_argv)}", path=path, console=False)
     log(
         f"[BEAMFORMING] algorithm={label} | h5={args.h5_path} | frame={args.h5_sample_idx} "
         f"| device={device_info} | output_dir={method_dir}",
@@ -796,29 +792,26 @@ def log_beamforming_start(method_name, args, device, sample, angles, t0, compute
     angle = f" ({np.degrees(angles[0]):.1f}°)" if len(angles) == 1 else ""
     time_zero = float(np.asarray(t0).flat[0])
     signal = (
-        f"[SIGNAL] domain={sample.signal_domain} | angles={len(angles)}/{len(sample.angles)}{angle} "
+        f"domain={sample.signal_domain} | angles={len(angles)}/{len(sample.angles)}{angle} "
         f"| C={sample.n_elem} | fc={sample.fc / 1e6:.3f} MHz | fs={sample.fs / 1e6:.3f} MHz "
         f"| c={sample.c:g} m/s | wavelength={sample.c / sample.fc * 1000:.3f} mm "
         f"| pitch={sample.pitch * 1000:.3f} mm | probe_aperture={(sample.n_elem - 1) * sample.pitch * 1000:.3f} mm "
         f"| t0={time_zero * 1e6:.3f} μs | has_gt={str(sample.has_gt).lower()}"
     )
-    log(signal, path=path, console=not nested or signal.removeprefix('[SIGNAL] ') != os.environ.get('BEAMFORMING_PREVIOUS_SIGNAL'))
+    log(f"[SIGNAL] {signal}", path=path, console=not nested)
     sampling = _reconstruction_sampling(sample, compute_z, args, method_name, depth_sampling_mode)
     grid = format_grid(grid_metadata(sample.x_grid, sample.z_grid))
     internal = format_depth_sampling(sampling)
     log(f"[GRID] {grid} | internal_depth={internal}", path=path, console=not nested)
+    fields = [f"{name}={value}" for name, value in parameters]
+    if fields:
+        log("[PARAMETERS] " + " | ".join(fields), path=path, console=not nested)
     if nested:
-        log(f"[DEVICE] device={device_info} | internal_depth={internal}")
-    if parameters:
-        fields = [f"{name}={value}" for name, value in parameters]
-        lines = []
-        for field in fields:
-            if not lines or len(lines[-1]) + len(field) + 3 > 110:
-                lines.append(field)
-            else:
-                lines[-1] += ' | ' + field
-        for line in lines:
-            log('[PARAMETERS] ' + line, path=path)
+        seen = json.loads(os.environ.get("BEAMFORMING_SEEN_DETAILS", "{}"))
+        show_run_details(
+            {"device": device_info, "depth": internal, "signal": signal, "parameters": fields},
+            seen,
+        )
 
 
 def validate_db_output(image, expected_shape, method_name="algorithm"):

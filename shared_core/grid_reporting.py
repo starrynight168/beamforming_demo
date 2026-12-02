@@ -20,6 +20,11 @@ def grid_metadata(x_grid, z_grid):
     return {"x": _axis_metadata(x_grid), "z": _axis_metadata(z_grid)}
 
 
+def grid_coordinates_key(*axes):
+    arrays = [np.asarray(axis) for axis in axes]
+    return tuple((axis.shape, axis.dtype.str, axis.tobytes()) for axis in arrays)
+
+
 def format_grid(grid):
     parts = []
     for name, axis in grid.items():

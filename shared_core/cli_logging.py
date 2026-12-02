@@ -28,12 +28,12 @@ def format_log_line(message: str, level: str = "INFO", *, timestamp: str | None 
     return f"[{timestamp}] [{level}] {message}\n"
 
 
-def _use_color() -> bool:
+def _use_color(stream) -> bool:
     if os.environ.get("NO_COLOR", "").strip().lower() in _TRUE:
         return False
     if os.environ.get("FORCE_COLOR", "").strip().lower() in _TRUE:
         return True
-    return getattr(sys.stdout, "isatty", lambda: False)()
+    return getattr(stream, "isatty", lambda: False)()
 
 
 def log(message: str, level: str = "INFO", *, path=None, timestamp=None, flush=True, console=True, wrap=True) -> None:
@@ -58,8 +58,15 @@ def log(message: str, level: str = "INFO", *, path=None, timestamp=None, flush=T
         write_log_line(line, path=path, flush=flush, console=console)
         return
     stamp = line[1:20]
+    console_stream = getattr(sys.stdout, "console_stream", sys.stdout)
     for index, row in enumerate(rows):
-        write_log_line(format_log_line(tag + ('| ' if index else '') + row, level, timestamp=stamp), flush=flush)
+        write_log_line(
+            format_log_line(tag + ('| ' if index else '') + row, level, timestamp=stamp),
+            flush=flush, stream=console_stream,
+        )
+    write_capture = getattr(sys.stdout, "write_log_capture", None)
+    if write_capture is not None:
+        write_capture(line, flush=flush)
     if path:
         write_log_line(line, path=path, flush=flush, console=False)
 
@@ -71,19 +78,20 @@ def log_print(*values, sep=' ', end='\n', file=None, flush=False) -> None:
     log(sep.join(str(value) for value in values), flush=flush)
 
 
-def write_log_line(line: str, *, path=None, flush=True, console=True) -> None:
+def write_log_line(line: str, *, path=None, flush=True, console=True, stream=None) -> None:
     if console:
+        stream = sys.stdout if stream is None else stream
         display = line.rstrip("\r\n")
         match = _LOG_LINE.match(display)
-        if match and _use_color():
+        if match and _use_color(stream):
             color = _LEVEL_COLORS.get(match[1], _LEVEL_COLORS["INFO"])
             time_tag, separator, event = display.partition("] ")
             display = f"{_TIME_COLOR}{time_tag}{separator.rstrip()}{_RESET} {color}{event}{_RESET}"
         try:
-            print(display, flush=flush)
+            print(display, file=stream, flush=flush)
         except UnicodeEncodeError:
-            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-            print(display.encode(encoding, errors="replace").decode(encoding), flush=flush)
+            encoding = getattr(stream, "encoding", None) or "utf-8"
+            print(display.encode(encoding, errors="replace").decode(encoding), file=stream, flush=flush)
     if path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)

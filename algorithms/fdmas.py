@@ -60,7 +60,16 @@ def build_parser(params=None):
 
 
 
-ALGORITHM_METADATA = {"supports_depth_subdivisions": True, "rf_depth_grid_hook": "fdmas_depth_grid", "rf_depth_sampling": "fdmas_filter", "rf_depth_has_subdivisions": False, "rf_signal_native_grid": False, "rf_envelope_grid": "fdmas_filter"}
+ALGORITHM_METADATA = {
+    "display_name": "F-DMAS",
+    "description": "F-DMAS:非线性延迟乘加方法",
+    "supports_depth_subdivisions": True,
+    "rf_depth_grid_hook": "fdmas_depth_grid",
+    "rf_depth_sampling": "fdmas_filter",
+    "rf_depth_has_subdivisions": False,
+    "rf_signal_native_grid": False,
+    "rf_envelope_grid": "fdmas_filter",
+}
 
 METHOD_NAME = "fdmas"
 RF_FILTER_TAPS = 33
