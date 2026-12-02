@@ -271,7 +271,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 handle.create_dataset("config_yaml", data=yaml.safe_dump({
                     "generation": {
                         "ground_truth": {"algorithm": "mv", "signal_domain": "iq"},
-                        "training_targets": {
+                        "reference_targets": {
                             "domain_targets": {"iq": {"mv": {"db": "/mv_iq_db"}}}
                         },
                     }
@@ -288,7 +288,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 handle["reference_iq_db"] = image
                 handle["config_yaml"] = yaml.safe_dump({"generation": {
                     "ground_truth": {"algorithm": "reference", "signal_domain": "iq", "dynamic_range_db": 60},
-                    "training_targets": {"domain_targets": {"rf": {"reference": {
+                    "reference_targets": {"domain_targets": {"rf": {"reference": {
                         "db": "/reference_iq_db", "kind": "image_reference", "source_domain": "iq",
                     }}}},
                 }})
@@ -302,7 +302,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             config = {
                 "generation": {
                     "ground_truth": {"algorithm": "mv", "signal_domain": "iq"},
-                    "training_targets": {
+                    "reference_targets": {
                         "domain_targets": {
                             "iq": {"mv": {"signal": {"real": "/mv_iq_i", "imag": "/mv_iq_q"}}}
                         }
@@ -467,7 +467,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                             "signal_domain": "iq",
                             "dynamic_range_db": 60,
                         },
-                        "training_targets": {
+                        "reference_targets": {
                             "domain_targets": {
                                 "iq": {"mv": {"db": "/mv_iq_db"}}
                             }
@@ -1288,7 +1288,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                             "outputs": {"dtype": "float32"},
                         },
                         "ground_truth": {"algorithm": "mv", "signal_domain": "iq"},
-                        "training_targets": {
+                        "reference_targets": {
                             "domain_targets": {
                                 "iq": {"mv": {"db": "/mv_iq_db"}}
                             }
@@ -1353,7 +1353,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                     },
                     "input_iq": {"decimation_factor": 1},
                     "ground_truth": {"algorithm": "mv", "signal_domain": "rf"},
-                    "training_targets": {"domain_targets": {}},
+                    "reference_targets": {"domain_targets": {}},
                 },
                 "source_samples": {
                     "encoding": "root_labels",

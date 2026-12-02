@@ -14,7 +14,7 @@ def _sequence(value):
 
 def target_label(config, domain, algorithm):
     generation = config["generation"]
-    entry = generation["training_targets"]["domain_targets"][domain][algorithm]
+    entry = generation["reference_targets"]["domain_targets"][domain][algorithm]
     source_domain = entry.get("source_domain", domain)
     name = config.get("algorithm_labels", {}).get(algorithm, algorithm.upper())
     if entry.get("kind") == "image_reference":

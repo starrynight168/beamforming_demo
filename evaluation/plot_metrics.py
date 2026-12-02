@@ -37,7 +37,7 @@ from shared_core.plot_style import (
     style_axes,
 )
 
-PAGE_MODEL_PALETTE = [
+PAGE_EXTRA_PALETTE = [
     "#2CA02C",
     "#D62728",
     "#9467BD",
@@ -176,22 +176,22 @@ def _model_color(method):
 def build_page_method_colors(methods):
     methods = sorted(set(methods), key=method_sort_key)
     result = {}
-    model_methods = []
+    extra_methods = []
     for method in methods:
         if is_reference_method(method):
             result[method] = get_color(method)
         else:
-            model_methods.append(method)
+            extra_methods.append(method)
     used = {color.lower() for color in result.values()}
     unknown = []
-    for method in model_methods:
+    for method in extra_methods:
         color = _model_color(method)
         if color is None or color.lower() in used:
             unknown.append(method)
         else:
             result[method] = color
             used.add(color.lower())
-    available = [color for color in PAGE_MODEL_PALETTE if color.lower() not in used]
+    available = [color for color in PAGE_EXTRA_PALETTE if color.lower() not in used]
     if len(unknown) > len(available):
         raise ValueError(
             f"单页模型数 {len(unknown)} 超过可用高对比颜色数 {len(available)}，请先分页"
@@ -217,20 +217,20 @@ def build_profile_styles(methods, page_methods=None):
         "DAS": {"color": METHOD_COLORS["DAS"], "linestyle": ":", "marker": "s", "linewidth": 1.1},
         "MV": {"color": METHOD_COLORS["MV"], "linestyle": "-.", "marker": "D", "linewidth": 1.1},
     }
-    model_methods = []
+    extra_methods = []
     for method in methods:
         normalized = str(method).upper().replace("-", "").replace(" ", "")
         if normalized in fixed:
             styles[method] = fixed[normalized].copy()
             continue
-        model_methods.append(method)
+        extra_methods.append(method)
     page_methods = methods if page_methods is None else page_methods
     page_colors = build_page_method_colors(page_methods)
-    ordered_model_methods = sorted(model_methods, key=method_sort_key)
+    ordered_extra_methods = sorted(extra_methods, key=method_sort_key)
     for method in sorted(page_methods, key=method_sort_key):
-        if method not in model_methods:
+        if method not in extra_methods:
             continue
-        member_index = ordered_model_methods.index(method)
+        member_index = ordered_extra_methods.index(method)
         styles[method] = {
             "color": page_colors[method],
             "linestyle": PROFILE_LINESTYLES[member_index % len(PROFILE_LINESTYLES)],

@@ -333,26 +333,26 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
         problems.append("ground_truth.signal_domain 应为 iq")
     targets = _config_mapping(
         generation,
-        "training_targets",
-        "config_yaml.generation.training_targets",
+        "reference_targets",
+        "config_yaml.generation.reference_targets",
         problems,
     )
     domain_targets = _config_mapping(
         targets,
         "domain_targets",
-        "config_yaml.generation.training_targets.domain_targets",
+        "config_yaml.generation.reference_targets.domain_targets",
         problems,
     )
     iq_targets = _config_mapping(
         domain_targets,
         "iq",
-        "config_yaml.generation.training_targets.domain_targets.iq",
+        "config_yaml.generation.reference_targets.domain_targets.iq",
         problems,
     )
     reference_target = _config_mapping(
         iq_targets,
         "reference",
-        "config_yaml.generation.training_targets.domain_targets.iq.reference",
+        "config_yaml.generation.reference_targets.domain_targets.iq.reference",
         problems,
     )
     if reference_target.get("db") != "/reference_iq_db":

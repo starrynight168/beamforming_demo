@@ -1,4 +1,4 @@
-"""Numerical interpolation shared by reconstruction and training."""
+"""Numerical interpolation for ultrasound beamforming and reconstruction."""
 
 import torch
 

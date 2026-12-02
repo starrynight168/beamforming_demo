@@ -276,7 +276,7 @@ def inspect_h5(path, *, sample_idx=None):
             scalar_values[name] = value
         if int(hf["num_channels"][()]) != c:
             raise ValueError(f"num_channels 必须与 {data_domain} 通道维度一致")
-        targets = generation.get("training_targets", {}) if isinstance(generation, dict) else {}
+        targets = generation.get("reference_targets", {}) if isinstance(generation, dict) else {}
         ground_truth = generation.get("ground_truth", {}) if isinstance(generation, dict) else {}
         target_domains = targets.get("domain_targets", {}) if isinstance(targets, dict) else {}
         if not isinstance(ground_truth, dict) or not ground_truth.get("algorithm") or ground_truth.get("signal_domain") not in ("rf", "analytic_rf", "iq"):

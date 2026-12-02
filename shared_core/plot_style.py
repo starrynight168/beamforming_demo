@@ -6,8 +6,7 @@ in one module prevents the per-script drift that previously produced five
 different font/line/tick systems across the paper figures and evaluation plots.
 
 The numeric values (8.41 pt text, 0.788 pt rules, inward ticks, framed legend,
-600 dpi PNG/SVG/PDF) are copied from ``train/figure/code/simulation_profiles.py``
-so that migrating that figure is visually neutral.
+600 dpi PNG/SVG/PDF) are standardized across all paper and evaluation plots.
 """
 
 from __future__ import annotations

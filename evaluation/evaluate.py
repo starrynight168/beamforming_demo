@@ -492,7 +492,7 @@ def main(extra_metadata=None):
     log(f"[GRID] {format_grid(grid)}", path=log_path, console=standalone)
     if reference:
         log(
-            f"[H5 TEACHER] algorithm={reference['algorithm']} | interpolation={reference['interpolation'] or 'not_recorded'} "
+            f"[H5 REFERENCE] algorithm={reference['algorithm']} | interpolation={reference['interpolation'] or 'not_recorded'} "
             f"| internal_depth={format_depth_sampling(reference['depth_sampling'])}", path=log_path, console=standalone,
         )
     sampling_groups = {}

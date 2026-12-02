@@ -327,7 +327,7 @@ class DataPipelineTests(unittest.TestCase):
                 self.assertEqual(generation["ground_truth"]["algorithm"], "reference")
                 self.assertEqual(generation["ground_truth"]["signal_domain"], "iq")
                 self.assertEqual(
-                    generation["training_targets"]["domain_targets"]["iq"]["reference"]["db"],
+                    generation["reference_targets"]["domain_targets"]["iq"]["reference"]["db"],
                     "/reference_iq_db",
                 )
                 self.assertIn(

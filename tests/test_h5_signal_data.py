@@ -36,7 +36,7 @@ class SignalDataTests(unittest.TestCase):
                             "mixing_gain": 1.0, "cutoff_hz": 4e6, "num_taps": 64},
                     "normalization": {"mode": "complex_rms", "epsilon": 1e-12},
                 },
-                "training_targets": {
+                "reference_targets": {
                     "domain_targets": {
                         "iq": {"mv": {"signal": {"real": "/mv_iq_i", "imag": "/mv_iq_q"}, "angles": {"selection": "input", "indices": [0, 1]}}},
                         "rf": {"mv": {"signal": {"real": "/mv_rf", "imag": None}, "angles": {"selection": "input", "indices": [0, 1]}}},

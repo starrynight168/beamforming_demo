@@ -345,7 +345,7 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
         has_gt = False
         generation = embedded_config(hf)["generation"]
         definition = generation["ground_truth"]
-        targets = generation["training_targets"]
+        targets = generation["reference_targets"]
         algorithm = definition.get("algorithm")
         entry = targets.get("domain_targets", {}).get(signal_domain, {}).get(algorithm, {}) if algorithm else {}
         image_path = entry.get("db")

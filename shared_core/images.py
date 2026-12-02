@@ -233,9 +233,9 @@ def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, rf_enve
         raise ValueError("H5 config_yaml.generation 必须是映射")
     generation = config["generation"]
     ground_truth = generation.get("ground_truth", {})
-    targets = generation.get("training_targets", {})
+    targets = generation.get("reference_targets", {})
     if not isinstance(ground_truth, dict) or not isinstance(targets, dict):
-        raise ValueError("H5 ground_truth/training_targets 必须是映射")
+        raise ValueError("H5 ground_truth/reference_targets 必须是映射")
     main_algorithm = ground_truth.get("algorithm")
     main_domain = ground_truth["signal_domain"]
     domain = main_domain if signal_domain is None else signal_domain

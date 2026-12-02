@@ -44,7 +44,7 @@ class StorageContractTests(unittest.TestCase):
         for count in (3, 87):
             config = {"generation": {
                 "input_iq": {"all_steering_angles_rad": [-.1, 0., .1]},
-                "training_targets": {"domain_targets": {"iq": {
+                "reference_targets": {"domain_targets": {"iq": {
                     "mv": {"angles": {"selection": "input", "indices": [1]}},
                     "das": {"angles": {"selection": "all", "indices": {
                         "encoding": "arithmetic_sequence", "start": 0, "step": 1, "count": count}}},
@@ -54,7 +54,7 @@ class StorageContractTests(unittest.TestCase):
             self.assertEqual(target_label(config, "iq", "das"), f"DAS (IQ, {count} angles compounded)")
 
     def test_reference_title_uses_source_domain_without_guessing_angle_count(self):
-        config = {"generation": {"training_targets": {"domain_targets": {
+        config = {"generation": {"reference_targets": {"domain_targets": {
             "rf": {"reference": {"kind": "image_reference", "source_domain": "iq"}},
         }}}}
         self.assertEqual(target_label(config, "rf", "reference"), "REFERENCE (IQ)")
@@ -62,7 +62,7 @@ class StorageContractTests(unittest.TestCase):
     def test_declared_all_or_input_angles_do_not_require_repeated_indices(self):
         config = {"generation": {
             "input_iq": {"all_steering_angles_rad": [-.1, 0., .1], "selected_angle_indices": [1]},
-            "training_targets": {"domain_targets": {"iq": {
+            "reference_targets": {"domain_targets": {"iq": {
                 "mv": {"angles": {"selection": "input"}},
                 "das": {"angles": {"selection": "all"}},
             }}},

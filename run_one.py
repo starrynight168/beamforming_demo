@@ -295,7 +295,7 @@ def scene_has_gt(scene, signal_domain="iq"):
         generation = config["generation"]
         ground_truth = generation["ground_truth"]
         algorithm = ground_truth["algorithm"]
-        entry = generation["training_targets"]["domain_targets"].get(signal_domain, {}).get(algorithm, {})
+        entry = generation["reference_targets"]["domain_targets"].get(signal_domain, {}).get(algorithm, {})
         paths = display_target_paths(signal_domain, entry, strict=True)
         for path in paths:
             if path not in hf:
@@ -609,17 +609,17 @@ def main():
         images.append(gt)
         with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
             metadata = embedded_config(hf)
-        teacher = metadata["generation"]["ground_truth"]["algorithm"]
-        targets = metadata["generation"]["training_targets"]["domain_targets"]
-        reference = targets[params["signal_domain"]][teacher]
+        reference_alg = metadata["generation"]["ground_truth"]["algorithm"]
+        targets = metadata["generation"]["reference_targets"]["domain_targets"]
+        reference = targets[params["signal_domain"]][reference_alg]
         reference_depth_sampling = reference.get("depth_sampling")
         log(
-            f"[H5 TEACHER] algorithm={teacher} | interpolation={reference.get('interpolation') or 'not_recorded'} "
+            f"[H5 REFERENCE] algorithm={reference_alg} | interpolation={reference.get('interpolation') or 'not_recorded'} "
             f"| internal_depth={format_depth_sampling(reference_depth_sampling)}", path=log_path,
         )
         if params["signal_domain"] == "rf":
             rf_reference_method = reference.get("rf_envelope_method")
-        titles.append(target_label(metadata, params["signal_domain"], teacher))
+        titles.append(target_label(metadata, params["signal_domain"], reference_alg))
         image_names.append("ground_truth")
     algorithm_depth_sampling = {}
     sampling_groups = {}

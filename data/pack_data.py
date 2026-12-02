@@ -713,7 +713,7 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
                 "outputs": {"dtype": output_dtype},
             },
             "ground_truth": ground_truth,
-            "training_targets": {
+            "reference_targets": {
                 "domain_targets": {
                     domain: {ground_truth_algorithm: {"db": "/reference_iq_db", "kind": "image_reference", "source_domain": "iq"}}
                     for domain in available

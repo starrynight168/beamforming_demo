@@ -1,4 +1,4 @@
-"""Read explicitly described channel representations and linear teachers."""
+"""Read explicitly described channel representations and reference targets."""
 
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from shared_core.h5_schema import require_h5_schema
 from shared_core.normalization import normalization_scale, storage_normalization_mode
 from shared_core.paths import PROJECT_ROOT
 
-FULL_CHECK_SCHEMA = "mban-h5-full-check-v1"
+FULL_CHECK_SCHEMA = "h5-full-check-v1"
 
 
 def _finite_real(value):
@@ -350,13 +350,13 @@ def load_target(h5_path, sample_idx, algorithm="mv", domain="iq", angles="input"
     if domain not in ("iq", "rf", "analytic_rf"):
         raise ValueError("domain must be rf, analytic_rf or iq")
     with h5py.File(h5_path, "r") as hf:
-        targets = _metadata(hf)["generation"].get("training_targets", {})
+        targets = _metadata(hf)["generation"].get("reference_targets", {})
         if not isinstance(targets, dict):
-            raise ValueError("generation.training_targets must be a mapping")
+            raise ValueError("generation.reference_targets must be a mapping")
         option = f"{domain}.{algorithm}"
         domain_targets = targets.get("domain_targets", {})
         if not isinstance(domain_targets, dict):
-            raise ValueError("generation.training_targets.domain_targets must be a mapping")
+            raise ValueError("generation.reference_targets.domain_targets must be a mapping")
         mapping = domain_targets.get(domain, {})
         if not isinstance(mapping, dict) or algorithm not in mapping:
             raise KeyError(f"No {algorithm}/{domain} teacher; select signal in outputs.{option}")

@@ -285,7 +285,7 @@ def run_comparison(args):
             domain: domain_input(hf, domain, args.sample_idx)
             for domain in args.domains
         }
-        targets = embedded.get("generation", {}).get("training_targets", {}).get("domain_targets", {})
+        targets = embedded.get("generation", {}).get("reference_targets", {}).get("domain_targets", {})
         iq_teacher = targets.get("iq", {}).get("mv", {})
         iq_reference_interp = iq_teacher.get(
             "interpolation",

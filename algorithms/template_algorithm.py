@@ -13,10 +13,9 @@ Reusable pieces live in algorithms/shared_core/common.py: input loading and angl
 signal-domain-aware image and dB conversion (beamformed_image), and standard artifact
 output (save_algorithm_result). Use them instead of re-implementing the boilerplate.
 
-To use this method as an H5 pack-time teacher as well, expose one uniquely named
+To also support H5 pack-time reference reconstruction, expose one uniquely named
 *BeamformerIQ class whose __call__(i_data, q_data, selected_angles, t_starts, fs)
-returns (i_output, q_output); see data/scripts/pack_EPFL.py for the discovery
-contract.
+returns (i_output, q_output).
 """
 
 # ruff: noqa: E402

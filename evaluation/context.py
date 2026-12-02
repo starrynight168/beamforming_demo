@@ -88,7 +88,7 @@ def read_sample_meta(h5_path, sample_idx, *, signal_domain=None, infer_signal_do
         if not 0 <= sample_idx < n_samples:
             raise IndexError(f"sample index {sample_idx} is outside [0, {n_samples - 1}]")
         ground_truth = generation.get("ground_truth", {})
-        targets = generation.get("training_targets", {})
+        targets = generation.get("reference_targets", {})
         if signal_domain is None and infer_signal_domain and len(input_domains) == 1:
             signal_domain = input_domain
         domain = ground_truth["signal_domain"] if signal_domain is None else signal_domain

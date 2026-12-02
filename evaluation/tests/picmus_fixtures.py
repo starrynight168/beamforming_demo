@@ -53,7 +53,7 @@ def write_picmus_sample(
                         "signal_domain": domain,
                         "dynamic_range_db": 60.0,
                     },
-                    "training_targets": {
+                    "reference_targets": {
                         "domain_targets": {
                             domain: {"mv": {"db": "/mv_iq_db"}}
                         }

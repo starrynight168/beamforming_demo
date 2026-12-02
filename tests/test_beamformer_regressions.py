@@ -664,7 +664,7 @@ class BeamformerRegressionTests(unittest.TestCase):
                     "        dtype: float32\n"
                     "        normalization: rms\n"
                     "  ground_truth: {}\n"
-                    "  training_targets: {}\n"
+                    "  reference_targets: {}\n"
                 )
             for module in self.modules:
                 method = module.METHOD_NAME

@@ -29,7 +29,7 @@ def target_reconstruction(config, signal_domain, algorithm=None):
     if algorithm is None:
         ground_truth = generation.get("ground_truth")
         algorithm = ground_truth.get("algorithm") if isinstance(ground_truth, dict) else None
-    targets = generation.get("training_targets")
+    targets = generation.get("reference_targets")
     domains = targets.get("domain_targets") if isinstance(targets, dict) else None
     entries = domains.get(signal_domain) if isinstance(domains, dict) else None
     entry = entries.get(algorithm) if isinstance(entries, dict) else None

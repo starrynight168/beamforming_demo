@@ -290,7 +290,7 @@ class WizardFlowTests(unittest.TestCase):
                                 "outputs": {"dtype": "float32"},
                             },
                             "ground_truth": {"algorithm": "mv", "signal_domain": "iq"},
-                            "training_targets": {
+                            "reference_targets": {
                                 "domain_targets": {"iq": {"mv": {"db": "/mv_iq_db"}}}
                             },
                         },

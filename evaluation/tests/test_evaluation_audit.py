@@ -282,7 +282,7 @@ class EvaluationInputTests(unittest.TestCase):
             path = write_picmus_sample(root)
             with h5py.File(path, "r+") as handle:
                 config = yaml.safe_load(handle["config_yaml"][()])
-                targets = config["generation"]["training_targets"]["domain_targets"]
+                targets = config["generation"]["reference_targets"]["domain_targets"]
                 targets["analytic_rf"] = {"mv": {"signal": {"real": "/partial"}}}
                 targets["rf"] = {"mv": {"db": "/mv_iq_db", "kind": "image_reference"}}
                 handle["config_yaml"][()] = yaml.safe_dump(config)
@@ -316,7 +316,7 @@ class EvaluationInputTests(unittest.TestCase):
             path = write_picmus_sample(root, domain="iq")
             with h5py.File(path, "r+") as handle:
                 config = yaml.safe_load(handle["config_yaml"][()])
-                targets = config["generation"]["training_targets"]["domain_targets"]
+                targets = config["generation"]["reference_targets"]["domain_targets"]
                 del handle["mv_iq_db"]
                 handle["mv_iq_db"] = np.zeros((0, 1, 201, 201))
                 handle["rf_reference"] = np.zeros((1, 1, 201, 201))
@@ -355,7 +355,7 @@ class EvaluationInputTests(unittest.TestCase):
                 config = yaml.safe_load(handle["config_yaml"][()])
                 generation = config["generation"]
                 generation["ground_truth"]["signal_domain"] = "iq"
-                generation["training_targets"]["domain_targets"]["iq"] = {"mv": {"db": "/truncated"}}
+                generation["reference_targets"]["domain_targets"]["iq"] = {"mv": {"db": "/truncated"}}
                 handle["truncated"] = np.zeros((0, 1, 201, 201))
                 handle["config_yaml"][()] = yaml.safe_dump(config)
             comparison = root / "comparison.npy"
@@ -607,7 +607,7 @@ class EvaluationInputTests(unittest.TestCase):
                             },
                             "storage": {"inputs": {"iq": {"dtype": "float32", "normalization": "none"}}},
                             "ground_truth": {"signal_domain": "iq", "algorithm": "mv"},
-                            "training_targets": {"domain_targets": {"iq": {"mv": {}}}},
+                            "reference_targets": {"domain_targets": {"iq": {"mv": {}}}},
                         },
                         "source_samples": {
                             "encoding": "root_labels", "count": 1,
@@ -665,7 +665,7 @@ class EvaluationInputTests(unittest.TestCase):
                             },
                             "storage": {"inputs": {"iq": {"dtype": "float32", "normalization": "none"}}},
                             "ground_truth": {"signal_domain": "iq", "algorithm": "mv"},
-                            "training_targets": {"domain_targets": {"iq": {"mv": {"db": "/mv_iq_db"}}}},
+                            "reference_targets": {"domain_targets": {"iq": {"mv": {"db": "/mv_iq_db"}}}},
                         },
                         "source_samples": {
                             "encoding": "root_labels", "count": 2,
@@ -698,7 +698,7 @@ class EvaluationInputTests(unittest.TestCase):
                     },
                     "storage": {"inputs": {"rf": {"dtype": "float32", "normalization": "none"}}},
                     "ground_truth": {"algorithm": "mv", "signal_domain": "rf"},
-                    "training_targets": {
+                    "reference_targets": {
                         "domain_targets": {"rf": {"mv": {"db": "/mv_rf_db"}}},
                         "rf_envelope_method": {
                             "operation": RF_ENVELOPE_OPERATION,
