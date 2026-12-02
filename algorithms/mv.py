@@ -171,11 +171,16 @@ class RowDynamicMVBeamformerIQ:
             row = self.row_cache[hz]
             aperture = row["aperture_size"]
             subarray = row["subarray_size"]
+            subarray_count = max(1, aperture - subarray + 1)
             per_row_bytes = max(
                 1,
-                self.width * (aperture * self.temporal_win * 16 + subarray * subarray * 16),
+                self.width
+                * (
+                    subarray * subarray_count * self.temporal_win * 16
+                    + subarray * subarray * 16
+                ),
             )
-            max_rows = max(1, min(32, target_bytes // per_row_bytes))
+            max_rows = max(1, min(16, target_bytes // per_row_bytes))
             hz_stop = hz + 1
             while (
                 hz_stop < self.height
