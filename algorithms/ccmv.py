@@ -91,7 +91,6 @@ def main(argv=None):
         argv,
         beamformer_class=RowDynamicCCMVBeamformerIQ,
         method_name=METHOD_NAME,
-        method_label="CC-MV",
         covariance_label="Hasegawa 2020 Eq. (9), Delta_n=1 (including self-pairs)",
         argument_parser=build_parser(),
     )

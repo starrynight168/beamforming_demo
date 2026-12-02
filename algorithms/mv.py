@@ -508,7 +508,6 @@ def main(
     *,
     beamformer_class=RowDynamicMVBeamformerIQ,
     method_name=METHOD_NAME,
-    method_label="MV",
     covariance_label="Subarray auto-covariance",
     argument_parser=None,
 ):

@@ -490,9 +490,9 @@ def beamforming_depth_grid(z_grid, signal_domain, *, subdivisions=None, c=None, 
     return z_grid if type(subdivisions) is int and subdivisions == 1 else subdivide_depth_grid(z_grid, subdivisions)
 
 
-def depth_sampling_metadata(z_grid, compute_z, configured):
+def depth_sampling_metadata(z_grid, compute_z, configured, *, has_subdivisions=True):
     actual = None
-    if configured != "fdmas_filter":
+    if has_subdivisions:
         actual = 1 if len(z_grid) == len(compute_z) else (len(compute_z) - 1) // (len(z_grid) - 1)
     return {
         "configured_subdivisions": configured,
@@ -762,6 +762,13 @@ def algorithm_depth_sampling_mode(method_name, signal_domain, params):
     return configured_depth_subdivisions(params, signal_domain)
 
 
+def algorithm_depth_has_subdivisions(method_name, signal_domain, mode):
+    metadata = algorithm_metadata(method_name)
+    if signal_domain == "rf" and mode == metadata.get("rf_depth_sampling"):
+        return metadata.get("rf_depth_has_subdivisions", True)
+    return True
+
+
 def _reconstruction_sampling(sample, compute_z, args, method_name, depth_sampling_mode):
     if compute_z is None:
         return None
@@ -769,7 +776,7 @@ def _reconstruction_sampling(sample, compute_z, args, method_name, depth_samplin
         mode = depth_sampling_mode
     else:
         mode = algorithm_depth_sampling_mode(method_name, sample.signal_domain, vars(args))
-    return depth_sampling_metadata(sample.z_grid, compute_z, mode)
+    return depth_sampling_metadata(sample.z_grid, compute_z, mode, has_subdivisions=algorithm_depth_has_subdivisions(method_name, sample.signal_domain, mode))
 
 
 def log_beamforming_start(method_name, args, device, sample, angles, t0, compute_z, parameters=(), *, depth_sampling_mode=None):
