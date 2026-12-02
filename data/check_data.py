@@ -22,6 +22,7 @@ ROOT = DATA_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from algorithms.shared_core.envelope import require_rf_envelope_method
+from shared_core.cli_logging import log
 from shared_core.data import decode_compact_sequence as decode_shared_sequence, embedded_config, load_input_from_h5
 from shared_core.h5_schema import require_h5_schema
 from shared_core.reconstruction_metadata import require_reconstruction_config
@@ -49,7 +50,6 @@ KEY_FIELDS = (
 )
 
 REQUIRED_FIELDS = tuple(key for key in KEY_FIELDS if key not in {"reference_iq_db", "reference_iq_ref"}) + ("acquisition_id",)
-PREFERRED_FIELD_ORDER = {name: idx for idx, name in enumerate(KEY_FIELDS)}
 
 MOVED_TO_CONFIG_FIELDS = {
     "sample_names",
@@ -181,7 +181,7 @@ def format_bytes(num_bytes: int) -> str:
 
 def format_shape(shape) -> str:
     """Execute format shape."""
-    return "标量" if shape == () else "x".join(str(dim) for dim in shape)
+    return "scalar" if shape == () else "x".join(str(dim) for dim in shape)
 
 
 def pad_display(value, width: int) -> str:
@@ -933,35 +933,37 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
     return ("通过" if not problems else "失败"), problems
 
 
-def inspect_file(path: Path) -> bool:
-    """Execute inspect file."""
-    print()
-    print("=" * 100)
-    print(f"文件: {path.name}")
-    print(f"路径: {path}")
+def inspect_file(path: Path, *, show_config=False) -> bool:
+    """Check one H5 and print its summary and field inventory."""
+    print("=" * 88)
+    label = f"{path.name}  ({path})"
 
     if not path.is_file():
-        print("状态: 失败")
-        print("原因: 文件不存在")
+        print(f"[FAIL] {label}")
+        print("  File not found")
+        print()
         return False
 
+    reported = False
     try:
         with h5py.File(path, "r") as hf:
             status, problems = run_checks(hf)
+            print(f"[{'PASS' if status == '通过' else 'FAIL'}] {label}")
+            reported = True
+            print("-" * 88)
             file_size = path.stat().st_size / 1024**2
             input_field = next((key for key in ("iq_i", "rf", "ar_i") if key in hf), "iq_i")
             input_shape = dataset_shape(hf, input_field)
-            gt_shape = None
             gt_algorithm = gt_domain = gt_path = None
             n_frames = input_shape[0] if input_shape else "?"
-            input_shape = format_shape(input_shape) if input_shape else "缺失"
-            fs = scalar_float(hf, {"rf": "rf_fs", "ar_i": "ar_fs"}.get(input_field, "iq_fs"))
             gt_reference_fs = None
             decimation = None
+            source = None
             config_dataset = hf.get("config_yaml")
             if isinstance(config_dataset, h5py.Dataset):
                 try:
                     config = embedded_config(hf)
+                    source = (config.get("provenance", {}) or {}).get("source_kind")
                     generation = config.get("generation", {}) or {}
                     ground_truth = generation.get("ground_truth", {}) or {}
                     gt_reference_fs = ground_truth.get("reference_sampling_frequency_hz")
@@ -976,21 +978,20 @@ def inspect_file(path: Path) -> bool:
                     decimation = None
 
             gt_shape = dataset_shape(hf, gt_path) if gt_path else None
-            summary_rows = [
-                ("检查状态", status),
-                ("文件大小", f"{file_size:.3f} MiB"),
-                ("样本帧数", n_frames),
-                (f"输入 {input_field}", input_shape),
-                ("主参考图", format_shape(gt_shape) if gt_shape else "无"),
-                ("参考生成方式", gt_algorithm or "无"),
-                ("参考信号域", gt_domain or "无"),
-                ("参考字段", gt_path or "无"),
-                ("输入采样率", format_frequency_mhz(fs)),
-                ("参考采样率", format_frequency_mhz(gt_reference_fs)),
-                ("降采样倍数", format_positive_integer(decimation)),
-                ("全部字段数", len(hf.keys())),
-            ]
-            print_table(summary_rows, ("项目", "值"))
+            print(f"  Size   : {file_size:.2f} MiB    Frames : {n_frames}    Fields : {len(hf)}")
+            print(f"  Source : {source or 'undeclared'}")
+            for domain, key, fs_key in (("iq", "iq_i", "iq_fs"), ("rf", "rf", "rf_fs"), ("analytic_rf", "ar_i", "ar_fs")):
+                field = hf.get(key)
+                if isinstance(field, h5py.Dataset):
+                    fs = format_frequency_mhz(scalar_float(hf, fs_key))
+                    print(f"  Input  : {domain} {format_shape(field.shape)} @ {fs}")
+            if "rf" in hf and "ar_i" not in hf and "ar_q" not in hf:
+                print("  Input  : analytic_rf derived from /rf on read")
+            target_shape = format_shape(gt_shape) if gt_shape else "not stored"
+            print(f"  Target : {gt_domain or 'unknown'} {target_shape} @ {format_frequency_mhz(gt_reference_fs)} "
+                  f"(decim={format_positive_integer(decimation)})")
+            print(f"  Ref    : {gt_algorithm or 'undeclared'} | {gt_path or 'none'}")
+            print("  Check  : all samples")
 
             field_rows = []
             keys = hf.keys()
@@ -1004,35 +1005,36 @@ def inspect_file(path: Path) -> bool:
                     format_shape(ds.shape),
                     str(ds.dtype),
                     format_bytes(storage_bytes),
-                    dataset_preview(ds),
+                    shorten_text(dataset_preview(ds).replace("\n", " | "), 56),
                 )
                 field_rows.append((storage_bytes, row))
             field_rows.sort(
                 key=lambda item: (
-                    PREFERRED_FIELD_ORDER.get(item[1][0], 10_000),
+                    {"h5_schema_version": 0, "config_yaml": 2}.get(item[1][0], 1),
                     -item[0],
                     item[1][0],
                 ),
             )
 
             print()
-            print("[字段占用]")
+            print("[FIELDS]")
             print_table(
                 [row for _, row in field_rows],
-                ("字段", "形状", "类型", "占用空间", "范围/示例"),
+                ("Field", "Shape", "Type", "Storage", "Range/example"),
             )
 
-            if isinstance(config_dataset, h5py.Dataset):
+            if show_config and isinstance(config_dataset, h5py.Dataset):
                 config_text = str(decode_value(config_dataset[()]))
                 print()
-                print("[config_yaml 完整内容]")
+                print("[CONFIG YAML]")
                 print(config_text.rstrip())
 
             if problems:
                 print()
-                print("[问题]")
+                print("[ISSUES]")
                 for item in problems:
                     print(f"  - {item}")
+            print()
 
             return status == "通过"
     except (
@@ -1045,8 +1047,9 @@ def inspect_file(path: Path) -> bool:
         AttributeError,
         yaml.YAMLError,
     ) as exc:
-        print("状态: 失败")
-        print(f"原因: {exc}")
+        if not reported:
+            print(f"[FAIL] {label}")
+        print(f"[ERROR] {exc}")
         return False
 
 
@@ -1057,17 +1060,17 @@ def discover_default_files() -> list[Path]:
 
 def format_frequency_mhz(value) -> str:
     if value is None:
-        return "缺失"
+        return "missing"
     if type(value) not in (int, float) or not np.isfinite(value) or value <= 0:
-        return f"非法: {value}"
+        return f"invalid: {value}"
     return f"{value / 1e6:.6g} MHz"
 
 
 def format_positive_integer(value):
     if value is None:
-        return "缺失"
+        return "missing"
     if type(value) is not int or value < 1:
-        return f"非法: {value}"
+        return f"invalid: {value}"
     return value
 
 
@@ -1087,7 +1090,8 @@ def main() -> None:
         default=None,
         help="日志路径;默认 data/logs/check_data_*.txt",
     )
-    parser.add_argument("--no_log", action="store_true", help="只打印到命令行。")
+    parser.add_argument("--no_log", "--no-log", action="store_true", help="只打印到命令行。")
+    parser.add_argument("--show-config", action="store_true", help="显示完整的内嵌 YAML。")
     args = parser.parse_args()
 
     file_args = args.files
@@ -1095,8 +1099,9 @@ def main() -> None:
     if not files:
         raise SystemExit("未找到 H5 文件。请把 H5 放到 data/ 下,或显式传入路径。")
 
+    log_path = None
     if args.no_log:
-        results = [inspect_file(path) for path in files]
+        results = [inspect_file(path, show_config=args.show_config) for path in files]
     else:
         log_path = Path(args.log) if args.log else default_log_path()
         log_path = log_path if log_path.is_absolute() else (ROOT / log_path).resolve()
@@ -1108,13 +1113,20 @@ def main() -> None:
             old_stdout = sys.stdout
             sys.stdout = Tee(old_stdout, f)
             try:
-                results = [inspect_file(path) for path in files]
-                print()
-                print(f"日志: {log_path}")
+                results = [inspect_file(path, show_config=args.show_config) for path in files]
+                log(f"[LOG] path={log_path}")
             finally:
                 sys.stdout = old_stdout
 
-    if not all(results):
+    passed_count = sum(results)
+    failed_count = len(results) - passed_count
+    log(
+        f"[H5 CHECK SUMMARY] status={'passed' if failed_count == 0 else 'failed'} "
+        f"| files={len(results)} | passed={passed_count} | failed={failed_count}",
+        "SUCCESS" if failed_count == 0 else "ERROR",
+        path=log_path,
+    )
+    if failed_count:
         raise SystemExit(1)
 
 
