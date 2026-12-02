@@ -36,19 +36,19 @@ def build_parser(params=None):
     parser.description = "ESBMV Beamforming"
     # ---- ESBMV 子空间参数 ----
     parser.add_argument(
-        "--num_eig",
+        "--num_eig", "--num-eig",
         type=nonnegative_int,
         default=0,
         help="信号子空间特征向量数量;0 时使用 eig_threshold 自动选择",
     )
     parser.add_argument(
-        "--eig_threshold",
+        "--eig_threshold", "--eig-threshold",
         type=closed_unit_interval_float,
         default=0.05,
         help="自动选择时保留加载协方差中 lambda >= threshold * lambda_max 的特征向量",
     )
     parser.add_argument(
-        "--force_gpu_eigh",
+        "--force_gpu_eigh", "--force-gpu-eigh",
         action="store_true",
         default=False,
         help="强制在 GPU 上进行特征值分解",

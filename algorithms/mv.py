@@ -56,31 +56,31 @@ def build_parser(params=None):
     add_common_arguments(parser, params=params, window_help="子阵空间平滑加权窗")
     parser.add_argument("--c", type=positive_float, default=None)
     parser.add_argument(
-        "--mv_axis", choices=("rx", "tx", "joint"), default="rx",
+        "--mv_axis", "--mv-axis", choices=("rx", "tx", "joint"), default="rx",
         help="MV方向：rx接收端，tx接收DAS后发射端，joint收发联合",
     )
     parser.add_argument(
-        "--tx_subarray_ratio", type=unit_interval_float, default=None,
+        "--tx_subarray_ratio", "--tx-subarray-ratio", type=unit_interval_float, default=None,
         help="发射子阵比例；默认沿用subarray_ratio",
     )
 
     # ---- MV 核心参数 ----
-    parser.add_argument("--mv_dl", type=nonnegative_float, default=0.0, help="对角加载系数")
+    parser.add_argument("--mv_dl", "--mv-dl", type=nonnegative_float, default=0.0, help="对角加载系数")
     parser.add_argument(
         "--fbss",
         action="store_true",
         default=True,
         help="前向-后向空间平滑（默认已启用；使用 --no_fbss 关闭）",
     )
-    parser.add_argument("--no_fbss", dest="fbss", action="store_false", help="禁用 FBSS")
+    parser.add_argument("--no_fbss", "--no-fbss", dest="fbss", action="store_false", help="禁用 FBSS")
     parser.add_argument(
-        "--subarray_ratio",
+        "--subarray_ratio", "--subarray-ratio",
         type=unit_interval_float,
         default=0.25,
         help="子阵列比例 subarray_size = aperture_size * ratio",
     )
     parser.add_argument(
-        "--temporal_win",
+        "--temporal_win", "--temporal-win",
         type=positive_odd_int,
         default=9,
         help="协方差时间平均窗口,必须为正奇数;1 表示关闭",

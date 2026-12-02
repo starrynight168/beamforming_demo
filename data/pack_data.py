@@ -5,6 +5,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 import sys
+from time import perf_counter
 
 import h5py
 import matplotlib
@@ -26,7 +27,8 @@ F_NUMBER = 1.5
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 from data.h5_schema import write_h5_schema
-from shared_core.normalization import normalization_scale, storage_normalization_mode
+from shared_core.cli_logging import log
+from shared_core.normalization import normalization_scale, normalize_storage_inputs, storage_normalization_mode
 DEFAULT_SOURCE_ROOT = PROJECT_ROOT / "data" / "PICMUS"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -346,7 +348,119 @@ def das_reference_from_iq(
         ), float(safe_max.cpu())
 
 
-def process_scene(scene, source_root, row_block=24, storage=None):
+DEFAULT_COMPRESSION = {"codec": "gzip", "level": 4, "shuffle": False}
+
+
+def normalize_compression_config(value=None):
+    """Normalize HDF5 compression configuration."""
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("compression 必须是映射")
+    supplied = value or {}
+    config = dict(DEFAULT_COMPRESSION)
+    config.update(supplied)
+    unsupported = set(config) - {"codec", "level", "shuffle"}
+    if unsupported:
+        raise ValueError(f"compression 包含不支持的字段: {sorted(unsupported)}")
+    if not isinstance(config["codec"], str):
+        raise ValueError("compression.codec 必须是字符串")
+    if not isinstance(config["shuffle"], bool):
+        raise ValueError("compression.shuffle 必须是布尔值")
+    codec = config["codec"]
+    if codec not in {"none", "gzip", "lzf", "blosc_zstd"}:
+        raise ValueError(f"不支持的 HDF5 压缩 codec: {codec}")
+    level = config["level"]
+    if codec in {"gzip", "blosc_zstd"}:
+        if isinstance(level, bool) or not isinstance(level, int):
+            raise ValueError("compression.level 必须是整数")
+        if not 0 <= level <= 9:
+            raise ValueError(f"{codec} 压缩 level 必须在 0-9")
+    elif codec == "lzf":
+        if "level" in supplied and level is not None:
+            raise ValueError("lzf 不支持 compression.level")
+        level = None
+    else:
+        if "level" in supplied and level is not None:
+            raise ValueError("none 不支持 compression.level")
+        if "shuffle" in supplied and config["shuffle"]:
+            raise ValueError("none 不支持 compression.shuffle")
+        level = None
+        config["shuffle"] = False
+    return {"codec": codec, "level": level, "shuffle": config["shuffle"]}
+
+
+def compression_description(config):
+    """Return a concise description of the compression configuration."""
+    if config["codec"] == "none":
+        return "none"
+    suffix = " + shuffle" if config["shuffle"] else ""
+    level = f"-{config['level']}" if config["level"] is not None else ""
+    return f"{config['codec']}{level}{suffix}"
+
+
+def compression_kwargs(config):
+    """Build h5py.create_dataset keyword arguments for compression."""
+    codec = config["codec"]
+    if codec == "none":
+        return {}
+    if codec == "blosc_zstd":
+        import hdf5plugin
+
+        shuffle = (
+            hdf5plugin.Blosc.BITSHUFFLE
+            if config["shuffle"]
+            else getattr(hdf5plugin.Blosc, "NOSHUFFLE", 0)
+        )
+        return dict(
+            **hdf5plugin.Blosc(
+                cname="zstd", clevel=config["level"], shuffle=shuffle
+            )
+        )
+    kwargs = {"compression": codec}
+    if codec == "gzip":
+        kwargs["compression_opts"] = config["level"]
+    if config["shuffle"]:
+        kwargs["shuffle"] = True
+    return kwargs
+
+
+def select_angle_indices(all_angles, input_angles="all"):
+    """Select input steering angle indices and embedded selection label."""
+    total = len(all_angles)
+    if total < 1:
+        raise ValueError("all_angles 不能为空")
+    if isinstance(input_angles, bool):
+        raise ValueError("pack.input_angles 不能是布尔值")
+    if isinstance(input_angles, str):
+        text = input_angles.strip().lower()
+        if text == "all":
+            return np.arange(total, dtype=np.int64), "all_available"
+        if text in ("center", "single"):
+            count = 1
+        else:
+            try:
+                count = int(text)
+            except ValueError as exc:
+                raise ValueError(
+                    "pack.input_angles 必须是 all、center、single 或正整数"
+                ) from exc
+    elif isinstance(input_angles, (int, np.integer)):
+        count = int(input_angles)
+    else:
+        raise ValueError("pack.input_angles 必须是 all、center、single 或正整数")
+
+    if count < 1 or count > total:
+        raise ValueError(
+            f"pack.input_angles={count} 超出可用角度范围 [1, {total}]"
+        )
+    if count == 1:
+        center_idx = int(np.argmin(np.abs(all_angles)))
+        return np.array([center_idx], dtype=np.int64), 1
+    order = np.argsort(all_angles)
+    indices = order[np.linspace(0, total - 1, count, dtype=int)].astype(np.int64)
+    return indices, count
+
+
+def process_scene(scene, source_root, row_block=24, storage=None, input_angles="all"):
     """Execute process scene."""
     required_scene_keys = {"name", "mode", "source", "iq", "scan", "phantom", "gt"}
     present_scene_keys = set(scene) if isinstance(scene, dict) else set()
@@ -372,7 +486,6 @@ def process_scene(scene, source_root, row_block=24, storage=None):
         and scene["gt"] != "generated:multi_angle_das"
     ):
         raise ValueError(f"不支持的生成式 GT: {scene['gt']}")
-    print(f"Processing {scene['name']}")
     source_root = Path(source_root)
     iq_path = source_root / scene["iq"]
     scan_path = source_root / scene["scan"]
@@ -386,10 +499,8 @@ def process_scene(scene, source_root, row_block=24, storage=None):
         i_data = f[f"{BASE}/data/real"][:]
         q_data = f[f"{BASE}/data/imag"][:]
         settings = {"iq": {"dtype": "float16", "normalization": "rms"}} if storage is None else storage
-        scale_ref = normalization_scale(i_data, q_data, storage_normalization_mode(settings))
         i_raw_trans = np.transpose(i_data.astype(np.float32), (0, 2, 1))
         q_raw_trans = np.transpose(q_data.astype(np.float32), (0, 2, 1))
-        i_trans, q_trans = i_raw_trans, q_raw_trans
 
         fs = _read_h5_scalar(f, f"{BASE}/sampling_frequency")
         c = _read_h5_scalar(f, f"{BASE}/sound_speed")
@@ -403,7 +514,7 @@ def process_scene(scene, source_root, row_block=24, storage=None):
             pitch = _read_h5_scalar(f, f"{BASE}/pitch")
         elif f"{BASE}/probe_geometry" in f:
             geom = np.asarray(f[f"{BASE}/probe_geometry"], dtype=np.float64)
-            if geom.ndim != 2 or geom.shape[0] < 1 or geom.shape[1] != i_trans.shape[2]:
+            if geom.ndim != 2 or geom.shape[0] < 1 or geom.shape[1] != i_raw_trans.shape[2]:
                 raise ValueError(f"probe_geometry 形状与通道数不一致: {geom.shape}")
             spacing = np.diff(geom[0])
             if (
@@ -421,20 +532,29 @@ def process_scene(scene, source_root, row_block=24, storage=None):
             raise KeyError("IQ 源文件缺少 pitch/probe_geometry，不能推导阵元间距")
         t0_raw = np.asarray(f[f"{BASE}/initial_time"], dtype=np.float64).reshape(-1)
         if t0_raw.size == 1:
-            t0 = np.repeat(t0_raw, i_trans.shape[0])
-        elif t0_raw.size == i_trans.shape[0]:
-            t0 = t0_raw
+            t0_all = np.repeat(t0_raw, i_raw_trans.shape[0])
+        elif t0_raw.size == i_raw_trans.shape[0]:
+            t0_all = t0_raw
         else:
             raise ValueError(
-                f"initial_time 长度 {t0_raw.size} 必须为 1 或角度数 {i_trans.shape[0]}",
+                f"initial_time 长度 {t0_raw.size} 必须为 1 或角度数 {i_raw_trans.shape[0]}",
             )
-        angles = np.array(f[f"{BASE}/angles"]).flatten().astype(np.float32)
+        all_angles = np.array(f[f"{BASE}/angles"]).flatten().astype(np.float32)
 
     validate_physical_parameters(fs, c, fc, pitch)
-    if angles.size != i_trans.shape[0] or not np.isfinite(angles).all():
+    if all_angles.size != i_raw_trans.shape[0] or not np.isfinite(all_angles).all():
         raise ValueError("angles 必须匹配 IQ 角度维且全部有限")
-    if not np.isfinite(t0).all():
+    if not np.isfinite(t0_all).all():
         raise ValueError("initial_time 包含 NaN/Inf")
+
+    idx_angles, angle_selection = select_angle_indices(all_angles, input_angles)
+    scale_ref = normalization_scale(
+        i_data[idx_angles], q_data[idx_angles], storage_normalization_mode(settings)
+    )
+    i_trans = i_raw_trans[idx_angles]
+    q_trans = q_raw_trans[idx_angles]
+    t0 = t0_all[idx_angles]
+    angles = all_angles[idx_angles]
 
     with h5py.File(scan_path, "r") as f:
         x_grid = np.array(f[f"{BASE}/x_axis"]).flatten().astype(np.float32)
@@ -450,8 +570,8 @@ def process_scene(scene, source_root, row_block=24, storage=None):
             c,
             fc,
             pitch,
-            t0,
-            angles,
+            t0_all,
+            all_angles,
             x_grid,
             z_grid,
             row_block=row_block,
@@ -484,23 +604,27 @@ def process_scene(scene, source_root, row_block=24, storage=None):
             rf_angles = np.asarray(handle[f"{BASE}/angles"]).reshape(-1)
             rf_t0 = np.asarray(handle[f"{BASE}/initial_time"], dtype=np.float64).reshape(-1)
             geometry = np.asarray(handle[f"{BASE}/probe_geometry"])
-        if (real.ndim != 3 or real.shape[:2] != (len(angles), i_trans.shape[2])
+        if (real.ndim != 3 or real.shape[:2] != (len(all_angles), i_trans.shape[2])
                 or real.shape[2] < 2 or imag.shape != real.shape
                 or not np.isfinite(real).all() or np.any(imag != 0)):
             raise ValueError("RF 必须是匹配角度和通道的有限实信号，虚部必须为零")
         if (not np.isfinite(rf_fs) or rf_fs <= 2 * fc or not np.isclose(rf_c, c)
-                or not np.array_equal(rf_angles, angles)
+                or not np.array_equal(rf_angles, all_angles)
                 or geometry.shape != (3, i_trans.shape[2])
                 or not np.isfinite(geometry).all()
                 or not np.allclose(geometry[0], (np.arange(i_trans.shape[2]) - (i_trans.shape[2]-1)/2) * pitch, rtol=1e-4, atol=1e-9)
                 or np.any(geometry[1:] != 0)):
             raise ValueError("RF 采样率、声速、角度或均匀线阵几何与场景定义不一致")
         if rf_t0.size == 1:
-            rf_t0 = np.repeat(rf_t0, len(angles))
-        if rf_t0.shape != angles.shape or not np.isfinite(rf_t0).all():
+            rf_t0 = np.repeat(rf_t0, len(all_angles))
+        if rf_t0.shape != all_angles.shape or not np.isfinite(rf_t0).all():
             raise ValueError("RF initial_time 必须匹配角度数量且有限")
-        rf = real.transpose(0, 2, 1)
-        channels.update(rf_fs=rf_fs, rf_angles=rf_angles.astype(np.float32), rf_t0=rf_t0[None])
+        rf = real[idx_angles].transpose(0, 2, 1)
+        channels.update(
+            rf_fs=rf_fs,
+            rf_angles=rf_angles[idx_angles].astype(np.float32),
+            rf_t0=rf_t0[idx_angles][None],
+        )
         if "rf" in storage:
             channels["rf"] = rf[None]
         if "analytic_rf" in storage:
@@ -521,6 +645,9 @@ def process_scene(scene, source_root, row_block=24, storage=None):
         "z_grid": z_grid,
         "x_grid": x_grid,
         "angles": angles,
+        "all_angles": all_angles,
+        "selected_angle_indices": idx_angles,
+        "input_angle_selection": angle_selection,
         "scale_ref": scale_ref,
         "norm_ref": norm_ref,
         "meta": scene,
@@ -568,7 +695,14 @@ def compact_sequence_config(values):
     return array.tolist()
 
 
-def build_embedded_config(items, output_path, row_block, storage=None, output_dtype="float16"):
+def build_embedded_config(
+    items,
+    output_path,
+    row_block,
+    storage=None,
+    output_dtype="float16",
+    compression=None,
+):
     """Build embedded config."""
     has_official_gt = any(
         item["meta"]["gt"] and not item["meta"]["gt"].startswith("generated:")
@@ -687,15 +821,20 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
                 "algorithm_params": {},
                 "outputs": {"reference": "reference_iq_db", "dtype": output_dtype},
                 "storage": {"inputs": storage, "outputs": {"dtype": output_dtype}},
-                "compression": {"type": "gzip", "level": 4},
+                "compression": dict(compression) if compression is not None else dict(DEFAULT_COMPRESSION),
             },
             "input_iq": {
                 "source": "PICMUS_baseband_iq",
                 "source_layout": ["angle", "channel", "time"],
-                "input_angle_selection": "all_available",
-                "all_steering_angles_rad": compact_sequence_config(items[0]["angles"]),
+                "input_angle_selection": items[0].get("input_angle_selection", "all_available"),
+                "all_steering_angles_rad": compact_sequence_config(
+                    items[0].get("all_angles", items[0]["angles"])
+                ),
                 "selected_angle_indices": compact_sequence_config(
-                    np.arange(len(items[0]["angles"]), dtype=np.int64),
+                    items[0].get(
+                        "selected_angle_indices",
+                        np.arange(len(items[0]["angles"]), dtype=np.int64),
+                    )
                 ),
                 "normalization": {
                     "mode": "complex_rms" if norm_mode == "rms" else norm_mode,
@@ -784,6 +923,50 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
             "source": "PICMUS_real_RF", "operation": "scipy.signal.hilbert along time before padding",
             "scale_reference_dataset": "/linear_scale_ref",
         }
+    return config
+
+
+def complete_h5_metadata(config, hf):
+    """Record the evaluation template using the datasets actually stored in the H5."""
+    acquisition = config.setdefault("acquisition", {})
+    for label, key in (("c_m_per_s", "c"), ("fc_hz", "fc"), ("pitch_m", "pitch"), ("num_channels", "num_channels")):
+        acquisition[label] = hf[key][()].item()
+    acquisition["parameter_sources"] = {
+        "sound_speed": "/c", "carrier_frequency": "/fc", "pitch": "/pitch", "channel_count": "/num_channels",
+    }
+
+    generation = config["generation"]
+    reference = hf["reference_iq_db"]
+    compression = reference.compression or "none"
+    if reference.compression == "gzip":
+        compression += f"-{reference.compression_opts}"
+    if reference.shuffle:
+        compression += " + shuffle"
+    config["h5_schema"]["compression"] = compression
+    generation["reconstruction_config"]["grid"] = {"source": "PICMUS_scan", "axes": ["/x_grid", "/z_grid"]}
+
+    for domain, prefix, primary in (("iq", "iq", "iq_i"), ("rf", "rf", "rf"), ("analytic_rf", "ar", "ar_i")):
+        if primary not in hf:
+            continue
+        entry = generation[f"input_{domain}"]
+        for field, suffix in (("sampling_frequency", "fs"), ("time_start", "t0"),
+                              ("valid_length", "length"), ("angles", "angles")):
+            entry[f"{field}_dataset"] = f"/{prefix}_{suffix}"
+        if domain == "rf":
+            entry["dataset"] = "/rf"
+            normalized = generation["storage"]["inputs"][domain]["normalization"] != "none"
+            entry["amplitude"] = "normalized by /linear_scale_ref" if normalized else "source RF; no normalization"
+        else:
+            entry["datasets"] = {"real": f"/{prefix}_i", "imag": f"/{prefix}_q"}
+        if domain != "iq":
+            entry["sampling_frequency_hz"] = float(hf[f"{prefix}_fs"][()])
+        if domain == "analytic_rf":
+            entry["normalized"] = generation["storage"]["inputs"][domain]["normalization"] != "none"
+
+    targets = generation["reference_targets"]
+    targets["linear_scale_reference"] = "/linear_scale_ref"
+    for entries in targets["domain_targets"].values():
+        entries["reference"]["display_reference"] = "/reference_iq_ref"
     return config
 
 
@@ -951,13 +1134,13 @@ def validate_shared_metadata(items):
 
 
 def validate_storage(storage):
-    if not storage:
-        raise ValueError("storage.inputs 必须选择 rf、analytic_rf、iq 中至少一种")
-    storage_normalization_mode(storage)
-    return storage
+    normalized = normalize_storage_inputs(storage)
+    if not normalized:
+        raise ValueError("storage.inputs 必须至少启用 rf、analytic_rf、iq 中的一种")
+    return normalized
 
 
-def write_channels(handle, name, items, component, options):
+def write_channels(handle, name, items, component, options, h5_kw=None):
     arrays = []
     for item in items:
         values = item[component]
@@ -967,7 +1150,8 @@ def write_channels(handle, name, items, component, options):
     values = pad_and_concat(arrays, component).astype(options["dtype"])
     if not np.isfinite(values).all():
         raise OverflowError(f"{name} 转换为 {options['dtype']} 后产生 NaN/Inf")
-    handle.create_dataset(name, data=values, compression="gzip", compression_opts=4)
+    kwargs = {"compression": "gzip", "compression_opts": 4} if h5_kw is None else dict(h5_kw)
+    handle.create_dataset(name, data=values, **kwargs)
 
 
 def pack_dataset(
@@ -978,6 +1162,8 @@ def pack_dataset(
     save_gt_images_enabled=True,
     storage=None,
     output_dtype="float16",
+    input_angles="all",
+    compression=None,
 ):
     """Execute pack dataset."""
     output_path = Path(output_path)
@@ -986,7 +1172,30 @@ def pack_dataset(
     if output_dtype not in ("float16", "float32"):
         raise ValueError("storage.outputs.dtype must be float16 or float32")
     storage = validate_storage({"iq": {"dtype": "float16", "normalization": "rms"}} if storage is None else storage)
-    items = [process_scene(scene, source_root, row_block=row_block, storage=storage) for scene in scenes]
+    compression_cfg = normalize_compression_config(compression)
+    h5_kw = compression_kwargs(compression_cfg)
+    start = perf_counter()
+    inputs = ", ".join(f"{domain}:{settings['dtype']}:{settings['normalization']}" for domain, settings in storage.items())
+    log(
+        f"[PACK] file={output_path} | scenes={len(scenes)} | inputs={inputs} "
+        f"| input_angles={input_angles} | reference_dtype={output_dtype} "
+        f"| compression={compression_description(compression_cfg)}"
+    )
+    items = []
+    for scene in scenes:
+        item = process_scene(
+            scene,
+            source_root,
+            row_block=row_block,
+            storage=storage,
+            input_angles=input_angles,
+        )
+        items.append(item)
+        rates = ", ".join(f"{domain}:{(item['fs'] if domain == 'iq' else item['rf_fs']) / 1e6:.6g} MHz"
+                          for domain in storage)
+        reference_source = "multi_angle_das" if scene["gt"] == "generated:multi_angle_das" else "official_picmus"
+        log(f"[PACK SCENE] id={scene['name']} | angles={len(item['angles'])} | channels={item['num_channels']} "
+            f"| fs={rates} | reference={reference_source}")
     validate_shared_metadata(items)
     if set(storage) & {"rf", "analytic_rf"}:
         for item in items[1:]:
@@ -1008,8 +1217,7 @@ def pack_dataset(
         hf.create_dataset(
             "reference_iq_db",
             data=packed_gt,
-            compression="gzip",
-            compression_opts=4,
+            **h5_kw,
         )
 
         hf.create_dataset(
@@ -1028,8 +1236,7 @@ def pack_dataset(
         hf.create_dataset(
             "iq_t0",
             data=np.concatenate([item["t0"] for item in items], axis=0),
-            compression="gzip",
-            compression_opts=4,
+            **h5_kw,
         )
 
         scalar_dtypes = {
@@ -1048,31 +1255,38 @@ def pack_dataset(
                 meta_key, data=np.asarray(base[source_key], dtype=np.float32)
             )
 
-        string_dtype = h5py.string_dtype(encoding="utf-8")
-        config_yaml = yaml.safe_dump(
-            build_embedded_config(items, output_path, row_block, storage, output_dtype),
-            sort_keys=False,
-            allow_unicode=True,
-        )
-        hf.create_dataset("config_yaml", data=config_yaml, dtype=string_dtype)
         if "iq" in storage:
             for key, component in (("iq_i", "I"), ("iq_q", "Q")):
-                write_channels(hf, key, items, component, storage["iq"])
+                write_channels(hf, key, items, component, storage["iq"], h5_kw=h5_kw)
         for domain, fields in (("rf", ("rf",)), ("analytic_rf", ("ar_i", "ar_q"))):
             if domain not in storage:
                 continue
             prefix = "rf" if domain == "rf" else "ar"
             for field in fields:
-                write_channels(hf, field, items, field, storage[domain])
+                write_channels(hf, field, items, field, storage[domain], h5_kw=h5_kw)
             hf.create_dataset(f"{prefix}_fs", data=np.float64(items[0]["rf_fs"]))
             hf.create_dataset(f"{prefix}_angles", data=items[0]["rf_angles"])
             hf.create_dataset(f"{prefix}_t0", data=np.concatenate([item["rf_t0"] for item in items]))
             hf.create_dataset("rf_length" if domain == "rf" else "ar_length", data=np.array([item[fields[0]].shape[2] for item in items], dtype=np.int32))
+        config = complete_h5_metadata(
+            build_embedded_config(
+                items,
+                output_path,
+                row_block,
+                storage,
+                output_dtype,
+                compression=compression_cfg,
+            ),
+            hf,
+        )
+        hf.create_dataset("config_yaml", data=yaml.safe_dump(config, sort_keys=False, allow_unicode=True),
+                          dtype=h5py.string_dtype("utf-8"))
 
     if save_gt_images_enabled:
         save_gt_images(items, output_path.parent / "gt_preview")
 
-    print(f"Saved {output_path}")
+    log(f"[PACK] output={output_path} | size_mib={output_path.stat().st_size / 1024**2:.2f} "
+        f"| elapsed={perf_counter() - start:.2f}s", "SUCCESS")
 
 
 def parse_args():
@@ -1083,19 +1297,25 @@ def parse_args():
     parser.add_argument("--out_dir", default=str(PROJECT_ROOT / "data"))
     parser.add_argument(
         "--only",
-        default="all",
+        default=None,
         choices=("all", "simulation", "experiments", "in_vivo"),
-        help="all, simulation, experiments, in_vivo",
+        help="覆盖配置中的 datasets：all, simulation, experiments, in_vivo",
+    )
+    parser.add_argument(
+        "--input_angles",
+        default=None,
+        help="覆盖配置中的 pack.input_angles：all, center, single 或正整数",
     )
     parser.add_argument(
         "--row_block",
         type=int,
-        default=24,
+        default=None,
         help="GPU按深度方向分块行数;<=0 表示整幅一次计算",
     )
     parser.add_argument(
         "--no_save_gt_images",
         action="store_true",
+        default=None,
         help="不额外输出GT预览图",
     )
     args = parser.parse_args()
@@ -1106,23 +1326,63 @@ def parse_args():
     return args
 
 
+def normalize_pack_config(raw_pack=None):
+    """Normalize optional pack section in data/config.yaml."""
+    defaults = {
+        "input_angles": "all",
+        "datasets": ["simulation", "experiments", "in_vivo"],
+        "row_block": 24,
+        "save_gt_images": True,
+    }
+    if raw_pack is None:
+        return defaults
+    if not isinstance(raw_pack, dict):
+        raise ValueError("pack 配置必须是映射")
+    unsupported = set(raw_pack) - set(defaults)
+    if unsupported:
+        raise ValueError(f"pack 包含不支持的字段: {sorted(unsupported)}")
+    pack_cfg = {**defaults, **raw_pack}
+    datasets = pack_cfg["datasets"]
+    valid_datasets = ("simulation", "experiments", "in_vivo")
+    if (not isinstance(datasets, list) or not datasets
+            or any(item not in valid_datasets for item in datasets)
+            or len(set(datasets)) != len(datasets)):
+        raise ValueError(f"pack.datasets 必须是 {valid_datasets} 的非空无重复子集")
+    if isinstance(pack_cfg["row_block"], bool) or not isinstance(pack_cfg["row_block"], int):
+        raise ValueError("pack.row_block 必须是整数")
+    if not isinstance(pack_cfg["save_gt_images"], bool):
+        raise ValueError("pack.save_gt_images 必须是布尔值")
+    return pack_cfg
+
+
 def main():
     """Run the command-line workflow."""
     args = parse_args()
     with args.config.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
-    if (not isinstance(config, dict) or set(config) != {"storage"}
-            or not isinstance(config["storage"], dict) or set(config["storage"]) != {"inputs", "outputs"}):
+    if not isinstance(config, dict) or not set(config) <= {"pack", "storage", "compression"} or "storage" not in config:
+        raise ValueError("打包配置必须包含 storage，可选 pack 和 compression")
+    if not isinstance(config["storage"], dict) or set(config["storage"]) != {"inputs", "outputs"}:
         raise ValueError("打包配置必须包含 storage.inputs 和 storage.outputs")
     storage = validate_storage(config["storage"]["inputs"])
     outputs = config["storage"]["outputs"]
     if not isinstance(outputs, dict) or set(outputs) != {"dtype"} or outputs["dtype"] not in ("float16", "float32"):
         raise ValueError("storage.outputs requires dtype: float16/float32")
+    pack_cfg = normalize_pack_config(config.get("pack"))
+    compression_cfg = normalize_compression_config(config.get("compression"))
+
+    input_angles = pack_cfg["input_angles"] if args.input_angles is None else args.input_angles
+    row_block = pack_cfg["row_block"] if args.row_block is None else args.row_block
+    save_gt_images_enabled = pack_cfg["save_gt_images"] if args.no_save_gt_images is None else False
+
     source_root = Path(args.source_root)
     out_dir = Path(args.out_dir)
-    choices = (
-        ["simulation", "experiments", "in_vivo"] if args.only == "all" else [args.only]
-    )
+    if args.only is None:
+        choices = pack_cfg["datasets"]
+    elif args.only == "all":
+        choices = ["simulation", "experiments", "in_vivo"]
+    else:
+        choices = [args.only]
     scene_map = {
         "simulation": (SIMULATION_SCENES, out_dir / "simulation.h5"),
         "experiments": (EXPERIMENT_SCENES, out_dir / "experiments.h5"),
@@ -1134,10 +1394,12 @@ def main():
             scenes,
             output_path,
             source_root,
-            row_block=args.row_block,
-            save_gt_images_enabled=not args.no_save_gt_images,
+            row_block=row_block,
+            save_gt_images_enabled=save_gt_images_enabled,
             storage=storage,
             output_dtype=outputs["dtype"],
+            input_angles=input_angles,
+            compression=compression_cfg,
         )
 
 

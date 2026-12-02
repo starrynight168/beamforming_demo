@@ -3,6 +3,24 @@ import numpy as np
 from shared_core.numerics import component_magnitude
 
 
+def normalize_storage_inputs(inputs):
+    if not isinstance(inputs, dict) or set(inputs) - {"rf", "analytic_rf", "iq"}:
+        raise ValueError("storage.inputs must select rf, analytic_rf or iq")
+    active = {}
+    for domain, options in inputs.items():
+        if (not isinstance(options, dict)
+                or not {"dtype", "normalization"} <= set(options) <= {"enabled", "dtype", "normalization"}
+                or not isinstance(options.get("enabled", True), bool)):
+            raise ValueError(f"storage.inputs.{domain} requires dtype=float16/float32, normalization=rms/env_std/none, and optional bool enabled")
+        if options.get("enabled", True):
+            active[domain] = {
+                "dtype": options["dtype"],
+                "normalization": options["normalization"],
+            }
+    storage_normalization_mode(active)
+    return active
+
+
 def storage_normalization_mode(inputs):
     if not isinstance(inputs, dict) or set(inputs) - {"rf", "analytic_rf", "iq"}:
         raise ValueError("storage.inputs must select rf, analytic_rf or iq")

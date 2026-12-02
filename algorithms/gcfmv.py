@@ -33,19 +33,19 @@ def build_parser(params=None):
     parser = mv.build_parser(params)
     parser.description = "GCFMV Beamforming"
     parser.add_argument(
-        "--gcf_low_bins",
+        "--gcf_low_bins", "--gcf-low-bins",
         type=nonnegative_int,
         default=1,
         help="GCF低空间频率半宽;1表示保留中心频点及左右各1个频点",
     )
     parser.add_argument(
-        "--gcf_power",
+        "--gcf_power", "--gcf-power",
         type=nonnegative_float,
         default=1.0,
         help="GCF后加权指数;1为标准GCF,0表示退化为MV",
     )
     parser.add_argument(
-        "--gcf_tx_low_bins",
+        "--gcf_tx_low_bins", "--gcf-tx-low-bins",
         type=nonnegative_int,
         default=None,
         help="多角度 Tx 方向 GCF 低频半宽;默认沿用 gcf_low_bins",

@@ -51,7 +51,7 @@ def build_parser(params=None):
     add_common_arguments(parser, params=params)
     add_io_arguments(parser, save_gt_help="保存GT对比图", depth_refinement=True)
     parser.add_argument(
-        "--row_block",
+        "--row_block", "--row-block",
         type=int,
         default=24,
         help="GPU按深度方向分块行数;<=0 表示整幅一次计算",

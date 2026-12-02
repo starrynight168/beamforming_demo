@@ -14,10 +14,25 @@ import unittest
 import numpy as np
 
 from algorithms.shared_core.labels import target_label
-from shared_core.normalization import normalization_scale, storage_normalization_mode
+from shared_core.normalization import normalization_scale, normalize_storage_inputs, storage_normalization_mode
 
 
 class StorageContractTests(unittest.TestCase):
+    def test_normalize_storage_inputs_filters_disabled_domains(self):
+        inputs = {
+            "rf": {"enabled": False, "dtype": "float32", "normalization": "none"},
+            "iq": {"enabled": True, "dtype": "float16", "normalization": "none"},
+            "analytic_rf": {"dtype": "float16", "normalization": "none"},
+        }
+        self.assertEqual(
+            normalize_storage_inputs(inputs),
+            {
+                "iq": {"dtype": "float16", "normalization": "none"},
+                "analytic_rf": {"dtype": "float16", "normalization": "none"},
+            },
+        )
+        with self.assertRaises(ValueError):
+            normalize_storage_inputs({"iq": {"enabled": "yes", "dtype": "float16", "normalization": "none"}})
     def test_normalization_formulas(self):
         real, imag = np.array([0., 3., 6.]), np.array([0., 4., 8.])
         self.assertEqual(normalization_scale(real, imag, "none"), 1.)

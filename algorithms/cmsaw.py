@@ -46,16 +46,16 @@ def build_parser(params=None):
     parser.description = "CMSAW Beamforming"
     # ---- CMSAW 核心参数 ----
     parser.add_argument(
-        "--lmax_ratio",
+        "--lmax_ratio", "--lmax-ratio",
         type=float,
         default=0.5,
         help="最大子阵列长度比例 Lmax = ratio x aperture_size",
     )
-    parser.add_argument("--min_subarray_len", type=int, default=2, help="最小子阵列长度")
-    parser.add_argument("--delta_max", type=float, default=1.0, help="对角线缩放因子最大值")
+    parser.add_argument("--min_subarray_len", "--min-subarray-len", type=int, default=2, help="最小子阵列长度")
+    parser.add_argument("--delta_max", "--delta-max", type=float, default=1.0, help="对角线缩放因子最大值")
     parser.add_argument("--gamma", type=float, default=1.0, help="可选权重幂次;1 保留原始 CMSAW MSR")
     parser.add_argument(
-        "--clip_percentile",
+        "--clip_percentile", "--clip-percentile",
         type=float,
         default=100.0,
         help="可选权重裁剪百分位数;100 禁用裁剪",

@@ -259,16 +259,16 @@ def add_io_arguments(parser, save_gt_help="保存GT图像", *, depth_refinement=
     if depth_refinement:
         parser.add_argument("--depth-subdivisions", type=parse_depth_subdivisions, help="当前域的内部深度倍率，正整数或 auto")
     parser.add_argument(
-        "--h5_path",
+        "--h5_path", "--h5-path",
         type=str,
         default="data/simulation.h5",
         help="H5 数据文件路径",
     )
-    parser.add_argument("--h5_sample_idx", type=int, default=0, help="H5 样本索引")
-    parser.add_argument("--output_dir", type=str, default="results", help="输出目录")
-    parser.add_argument("--save_envelope", action="store_true", help="保存原始输入尺度的线性包络")
+    parser.add_argument("--h5_sample_idx", "--h5-sample-idx", type=int, default=0, help="H5 样本索引")
+    parser.add_argument("--output_dir", "--output-dir", type=str, default="results", help="输出目录")
+    parser.add_argument("--save_envelope", "--save-envelope", action="store_true", help="保存原始输入尺度的线性包络")
     parser.add_argument(
-        "--save_gt",
+        "--save_gt", "--save-gt",
         action="store_true",
         default=False,
         help=save_gt_help,

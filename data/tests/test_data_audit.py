@@ -158,6 +158,11 @@ class DataPipelineTests(unittest.TestCase):
                 self.assertEqual(handle["iq_fs"].dtype, np.dtype("float64"))
                 self.assertEqual(handle["iq_t0"].dtype, np.dtype("float64"))
                 labels = handle["acquisition_id"].asstr()[:].tolist()
+                metadata = yaml.safe_load(handle["config_yaml"][()])
+                self.assertEqual(metadata["acquisition"]["num_channels"], handle["num_channels"][()])
+                self.assertEqual(metadata["generation"]["input_iq"]["datasets"], {"real": "/iq_i", "imag": "/iq_q"})
+                self.assertEqual(metadata["generation"]["input_iq"]["sampling_frequency_dataset"], "/iq_fs")
+                self.assertEqual(metadata["h5_schema"]["compression"], "gzip-4")
                 handle.move("reference_iq_db", "mv_iq_db")
                 config = yaml.safe_load(handle["config_yaml"][()])
                 generation = config["generation"]
@@ -518,8 +523,9 @@ class DataPipelineTests(unittest.TestCase):
                     stream = StringIO()
                     with redirect_stdout(stream):
                         self.assertFalse(inspect_file(output))
-                    self.assertIn("[字段占用]", stream.getvalue())
-                    self.assertIn("[问题]", stream.getvalue())
+                    self.assertIn(f"[FAIL] {output.name}", stream.getvalue())
+                    self.assertIn("[FIELDS]", stream.getvalue())
+                    self.assertIn("[ISSUES]", stream.getvalue())
 
     def test_check_phantom_combinations_and_paths(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch(
@@ -607,6 +613,41 @@ class DataPipelineTests(unittest.TestCase):
                 any("all_available 必须选择全部" in item for item in problems),
                 problems,
             )
+
+    def test_pack_supports_custom_input_angles_and_compression(self) -> None:
+        from data.pack_data import normalize_compression_config, select_angle_indices
+
+        indices, label = select_angle_indices(np.array([-0.1, 0.0, 0.1], dtype=np.float32), "center")
+        self.assertEqual(indices.tolist(), [1])
+        self.assertEqual(label, 1)
+        self.assertEqual(
+            normalize_compression_config({"codec": "lzf", "shuffle": True}),
+            {"codec": "lzf", "level": None, "shuffle": True},
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "data.check_data.DATA_DIR", Path(directory)
+        ):
+            root = Path(directory)
+            output = root / "packed_single.h5"
+            pack_dataset(
+                self._write_sources(root),
+                output,
+                root,
+                row_block=2,
+                save_gt_images_enabled=False,
+                storage={"iq": {"dtype": "float16", "normalization": "none"}},
+                input_angles=1,
+                compression={"codec": "lzf", "shuffle": True},
+            )
+            with h5py.File(output, "r") as handle:
+                status, problems = run_checks(handle)
+                self.assertEqual(status, "通过", problems)
+                self.assertEqual(handle["iq_i"].shape[1], 1)
+                self.assertEqual(handle["iq_i"].compression, "lzf")
+                self.assertTrue(handle["iq_i"].shuffle)
+                cfg = yaml.safe_load(handle["config_yaml"][()])
+                self.assertEqual(cfg["generation"]["input_iq"]["input_angle_selection"], 1)
+                self.assertEqual(cfg["h5_schema"]["compression"], "lzf + shuffle")
 
 
 if __name__ == "__main__":

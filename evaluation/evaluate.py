@@ -56,7 +56,7 @@ def parse_args():
         description="Evaluate run_one.py comparison output.",
     )
     parser.add_argument(
-        "--comparison_npy",
+        "--comparison_npy", "--comparison-npy",
         default=os.path.join("results", "comparison.npy"),
     )
     parser.add_argument(
@@ -65,33 +65,33 @@ def parse_args():
         help="逗号分隔算法名,不含GT;省略或设为auto时从run_params.json读取",
     )
     parser.add_argument(
-        "--method_labels",
+        "--method_labels", "--method-labels",
         default=None,
         help="逗号分隔显示名,不含GT;默认使用run_params.json或算法名大写",
     )
-    parser.add_argument("--h5_path", default=os.path.join("data", "simulation.h5"))
-    parser.add_argument("--h5_sample_idx", type=int, default=0)
+    parser.add_argument("--h5_path", "--h5-path", default=os.path.join("data", "simulation.h5"))
+    parser.add_argument("--h5_sample_idx", "--h5-sample-idx", type=int, default=0)
     parser.add_argument("--dr", type=float, default=60.0)
-    parser.add_argument("--out_dir", default=os.path.join("results", "metrics"))
+    parser.add_argument("--out_dir", "--out-dir", default=os.path.join("results", "metrics"))
     parser.add_argument(
-        "--phantom_path",
+        "--phantom_path", "--phantom-path",
         default="auto",
         help="显式指定对应的 PICMUS 模体文件；默认读取 H5 元数据。",
     )
     parser.add_argument(
-        "--phantom_mode",
+        "--phantom_mode", "--phantom-mode",
         choices=["auto", "contrast_speckle", "resolution_distortion"],
         default="auto",
     )
     parser.add_argument(
-        "--phantom_source",
+        "--phantom_source", "--phantom-source",
         choices=["auto", "simulation", "experiments"],
         default="auto",
         help="默认读取 H5 的 phantom_source；显式值须与元数据一致。",
     )
-    parser.add_argument("--fwhm_window_mm", type=float, default=1.8)
+    parser.add_argument("--fwhm_window_mm", "--fwhm-window-mm", type=float, default=1.8)
     parser.add_argument(
-        "--signal_domain",
+        "--signal_domain", "--signal-domain",
         choices=SIGNAL_DOMAINS,
         default=None,
         help="输入信号域；默认读取 H5 声明，显式值须与 H5 输入域一致。",

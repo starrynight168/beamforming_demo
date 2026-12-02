@@ -115,7 +115,7 @@ pip install -r requirements.txt
 
    当前 H5 根字段 `h5_schema_version` 为 3，`config_yaml.schema_version` 也为 3；旧版 H5 不受支持，必须重新打包。IQ 字段为 `iq_i`、`iq_q`、`iq_fs`、`iq_t0`、`iq_angles`、`iq_length`；RF 字段为 `rf`、`rf_fs`、`rf_t0`、`rf_angles`、`rf_length`；解析 RF 字段为 `ar_i`、`ar_q`、`ar_fs`、`ar_t0`、`ar_angles`、`ar_length`。图像参考字段为 `reference_iq_db`，显示参考为 `reference_iq_ref`，每样本共同尺度为 `linear_scale_ref`。保存哪些输入域由 [data/config.yaml](data/config.yaml) 的 `storage.inputs` 决定，默认保存原始 RF（float32、不归一化）和官方 IQ（float16、归一化）。可以只保留 `rf`、`analytic_rf`、`iq` 中一种或多种，每种都明确配置 `dtype: float16/float32` 和 `normalization: rms/env_std/none`。另一个配置可用 `--config 路径` 指定。 `storage.outputs.dtype: float16/float32` 控制参考图精度，参考尺度仍为 float32。非 `none` 的输入域必须使用同一种方法，共用按官方 IQ 计算的每帧 `linear_scale_ref`；全部为 `none` 时参考值为 1。`none` 表示不缩放幅度，与文件压缩无关；旧字段 `normalize` 不受支持。
 
-   解析 RF 由原始 RF 沿时间轴做 Hilbert 变换后保存；RF 和解析 RF 保留各自的采样率、起始时间与有效长度。三种域共用从配对官方 IQ 计算的 `linear_scale_ref`，以保持缩放口径一致。即使只保存 RF，配对官方 IQ 仍用于尺度标定和图像参考生成。
+   解析 RF 默认在读取时由原始 RF 沿时间轴做 Hilbert 变换生成。需要缓存时，可以在 `storage.inputs` 中添加 `analytic_rf`，打包器也会保存它的采样率、起始时间与有效长度。三种域共用从配对官方 IQ 计算的 `linear_scale_ref`，以保持缩放口径一致。即使只保存 RF，配对官方 IQ 仍用于尺度标定和图像参考生成。
 
    算法通过 `--signal_domain rf/analytic_rf/iq` 选择输入，优先读取 H5 已保存的域。只保存 RF 时，解析 RF 可在读取时生成；IQ 可按元数据记录的 DDC（64-tap FIR + filtfilt，截止频率 0.8fc）和整数降采样生成。派生 IQ 与官方 IQ 的滤波口径不同，H5 会明确记录来源。只保存 IQ 或解析 RF 时，缺少的 RF 输入会明确报错。
 
@@ -124,7 +124,7 @@ pip install -r requirements.txt
 共享 Python 文件在两个工程中使用同一版本。参考图和教师字段按 `config_yaml.generation.reference_targets.domain_targets` 读取；`kind: image_reference` 表示已生成的图像参考，可供不同输入域评估，无需 RF 波束信号的 Hilbert 包络元数据。
 
 4. **进行数据完整性体检**：
-   四场景和活体共用检查入口。检查器验证样本 ID、信号形状、采样参数、零填充和归一化尺度，并从 `config_yaml` 中的 `reference_targets` 查找参考图，检查其形状 `[N,1,H,W]` 和 `[0,1]` 数值范围。模体场景的 `phantom_path` 必须指向 `data/PICMUS` 下存在的文件，活体允许空路径。默认打包保存 IQ、RF 和解析 RF，采样率与起始时间使用 `float64`：
+   四场景和活体共用检查入口。检查器验证样本 ID、信号形状、采样参数、零填充和归一化尺度，并从 `config_yaml` 中的 `reference_targets` 查找参考图，检查其形状 `[N,1,H,W]` 和 `[0,1]` 数值范围。模体场景的 `phantom_path` 必须指向 `data/PICMUS` 下存在的文件，活体允许空路径。默认打包保存 IQ、RF 和参考图，采样率与起始时间使用 `float64`：
    ```bash
    python data/check_data.py
    python data/check_data.py data/simulation.h5

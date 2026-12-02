@@ -46,13 +46,13 @@ def build_parser(params=None):
     add_common_arguments(parser, params=params)
     add_io_arguments(parser, save_gt_help="保存GT图像", depth_refinement=True)
     parser.add_argument(
-        "--row_block",
+        "--row_block", "--row-block",
         type=int,
         default=24,
         help="GPU按深度方向分块行数;<=0 表示整幅一次计算",
     )
     parser.add_argument(
-        "--aperture_mode",
+        "--aperture_mode", "--aperture-mode",
         choices=["discrete", "geometry"],
         default="discrete",
         help="DAS 接收孔径:discrete=离散 aperture_size;geometry=连续几何截断（仅动态孔径启用时生效；关闭动态孔径时使用全孔径）",

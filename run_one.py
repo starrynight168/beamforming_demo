@@ -86,17 +86,17 @@ def parse_args():
         default=None,
         help="Override algorithms, comma-separated",
     )
-    parser.add_argument("--output_root", default="results")
-    parser.add_argument("--python_exe", default=sys.executable)
-    parser.add_argument("--no_evaluate", action="store_true", default=False)
+    parser.add_argument("--output_root", "--output-root", default="results")
+    parser.add_argument("--python_exe", "--python-exe", default=sys.executable)
+    parser.add_argument("--no_evaluate", "--no-evaluate", action="store_true", default=False)
     parser.add_argument(
-        "--no_individual_images",
+        "--no_individual_images", "--no-individual-images",
         action="store_true",
         default=False,
         help="不生成场景目录下的 individual_images 单图目录",
     )
     parser.add_argument(
-        "--keep_existing",
+        "--keep_existing", "--keep-existing",
         action="store_true",
         default=False,
         help="Reuse existing algorithm npy files",

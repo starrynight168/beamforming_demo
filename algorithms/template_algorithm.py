@@ -52,7 +52,7 @@ def parse_args():
     add_common_arguments(parser)
 
     # Add your own method-specific parameters here.
-    parser.add_argument("--demo_gain", type=float, default=1.0)
+    parser.add_argument("--demo_gain", "--demo-gain", type=float, default=1.0)
     return parser.parse_args()
 
 

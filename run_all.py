@@ -27,10 +27,10 @@ def parse_args():
         default=None,
         help="Override algorithms, comma-separated",
     )
-    parser.add_argument("--output_root", default="results")
-    parser.add_argument("--python_exe", default=sys.executable)
-    parser.add_argument("--no_evaluate", action="store_true", default=False)
-    parser.add_argument("--keep_existing", action="store_true", default=False)
+    parser.add_argument("--output_root", "--output-root", default="results")
+    parser.add_argument("--python_exe", "--python-exe", default=sys.executable)
+    parser.add_argument("--no_evaluate", "--no-evaluate", action="store_true", default=False)
+    parser.add_argument("--keep_existing", "--keep-existing", action="store_true", default=False)
     args, extra_algorithm_args = parser.parse_known_args()
     args.extra_algorithm_args = extra_algorithm_args
     return args

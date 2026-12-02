@@ -460,7 +460,7 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
                 "config_yaml all_available 必须选择全部输入角度且保持原顺序"
             )
         elif selection != "all_available" and (
-            not simulated or type(selection) is not int or selection < 1 or selection != selected_raw.size
+            type(selection) is not int or selection < 1 or selection != selected_raw.size
         ):
             problems.append("config_yaml input_angle_selection 与数据集类型或角度数量不一致")
         if (

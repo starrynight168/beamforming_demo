@@ -243,7 +243,7 @@ def build_profile_styles(methods, page_methods=None):
 def parse_args():
     """Parse args."""
     parser = argparse.ArgumentParser(description="Plot evaluation CSV outputs.")
-    parser.add_argument("--metrics_dir", default=os.path.join("results", "metrics"))
+    parser.add_argument("--metrics_dir", "--metrics-dir", default=os.path.join("results", "metrics"))
     parser.add_argument("--dr", type=float)
     parser.add_argument("--repeat-references", action="store_true")
     parser.add_argument("--profile-roi-index", type=int, help="Cyst ROI编号，从1开始")
