@@ -64,7 +64,7 @@ def build_parser(params=None):
 
 
 
-ALGORITHM_METADATA = {"project_sources": ("algorithms/mv.py",)}
+ALGORITHM_METADATA = {"supports_depth_subdivisions": True, "project_sources": ("algorithms/mv.py",)}
 
 METHOD_NAME = "cmsaw"
 

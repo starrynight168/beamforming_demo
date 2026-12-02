@@ -90,6 +90,8 @@ def build_parser(params=None):
 
 
 
+ALGORITHM_METADATA = {"supports_depth_subdivisions": True}
+
 METHOD_NAME = "mv"
 
 

@@ -23,7 +23,6 @@ from algorithms.shared_core.common import (
     add_common_arguments,
     algorithm_metadata,
     configured_depth_subdivisions,
-    DEPTH_GRID_ALGORITHMS,
     add_scale_bar,
     ground_truth_db,
     merge_common_params,
@@ -234,7 +233,8 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
         "--dr",
         str(params["dr"]),
     ]
-    omitted = algorithm_metadata(algorithm).get("omit_common_options", ())
+    metadata = algorithm_metadata(algorithm)
+    omitted = metadata.get("omit_common_options", ())
     for name in ("window", "interp"):
         if name not in omitted:
             cmd.extend([f"--{name}", str(params[name])])
@@ -246,7 +246,7 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
     )
     flag(cmd, bool(params["tgc"]), "--tgc", "--no_tgc")
     cmd.extend(["--tgc_alpha", str(params["tgc_alpha"])])
-    if algorithm in DEPTH_GRID_ALGORITHMS:
+    if metadata.get("supports_depth_subdivisions"):
         mode = configured_depth_subdivisions(params, params["signal_domain"])
         cmd.extend(["--depth-subdivisions", str(mode)])
     for name, value in method_params.items():

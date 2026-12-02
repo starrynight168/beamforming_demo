@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from algorithms.shared_core.common import algorithm_depth_sampling_mode, DEPTH_GRID_ALGORITHMS, result_cache_signature
+from algorithms.shared_core.common import algorithm_depth_sampling_mode, result_cache_signature
+from algorithms.shared_core.registry import algorithm_metadata
 from evaluation.context import load_picmus_context
 from tools.shared.workflow_common import (
     ALGORITHMS,
@@ -464,7 +465,7 @@ def can_reuse_flat_result(config_path, scene_dir, algorithm):
     expected = dict(config.get("params", {}) or {})
     expected.update((config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {})
     domain = expected.get("signal_domain", actual.get("signal_domain", "iq"))
-    if algorithm in DEPTH_GRID_ALGORITHMS:
+    if algorithm_metadata(algorithm).get("supports_depth_subdivisions"):
         mode = algorithm_depth_sampling_mode(algorithm, domain, expected)
         if actual.get("depth_sampling", {}).get("configured_subdivisions") != mode:
             return False

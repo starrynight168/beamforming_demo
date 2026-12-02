@@ -26,6 +26,11 @@ params:
   tgc_alpha: 0.5
   window: rect
   interp: linear
+  # 内部深度倍率可设正整数或 auto。实 RF 的 FDMAS 按滤波要求计算。
+  depth_subdivisions_by_domain:
+    rf: 2
+    analytic_rf: 1
+    iq: 1
 
 algorithm_params:
   das:
@@ -77,7 +82,6 @@ algorithm_params:
     delta_max: 1.0
     gamma: 0.4
     clip_percentile: 90
-    depth_smooth_rows: 1
 
   fdmas: {}
 

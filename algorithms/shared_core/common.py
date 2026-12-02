@@ -45,7 +45,6 @@ from shared_core.data import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WINDOW_CHOICES = ["rect", "tukey", "hann", "hamming", "blackman", "kaiser"]
 DEFAULT_DEPTH_SUBDIVISIONS = {"rf": RF_IMAGING_GRID_SUBDIVISIONS, "analytic_rf": 1, "iq": 1}
-DEPTH_GRID_ALGORITHMS = frozenset({"das", "mv", "ccmv", "esbmv", "gcfmv", "cmsaw", "fdmas", "mban"})
 
 COMMON_PARAMS = {
     "signal_domain": "iq",

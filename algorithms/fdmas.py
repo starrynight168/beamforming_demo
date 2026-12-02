@@ -60,7 +60,7 @@ def build_parser(params=None):
 
 
 
-ALGORITHM_METADATA = {"rf_depth_grid_hook": "fdmas_depth_grid", "rf_depth_sampling": "fdmas_filter", "rf_depth_has_subdivisions": False, "rf_signal_native_grid": False, "rf_envelope_grid": "fdmas_filter"}
+ALGORITHM_METADATA = {"supports_depth_subdivisions": True, "rf_depth_grid_hook": "fdmas_depth_grid", "rf_depth_sampling": "fdmas_filter", "rf_depth_has_subdivisions": False, "rf_signal_native_grid": False, "rf_envelope_grid": "fdmas_filter"}
 
 METHOD_NAME = "fdmas"
 RF_FILTER_TAPS = 33
