@@ -94,6 +94,14 @@ from tools.code.run_wizard import (
 
 
 class AlgorithmAuditTests(unittest.TestCase):
+    def test_mv_family_declares_shared_source(self):
+        from algorithms.shared_core.common import algorithm_source_paths
+
+        expected = Path(__file__).resolve().parents[1] / "algorithms" / "mv.py"
+        for name in ("ccmv", "esbmv", "gcfmv", "cmsaw"):
+            with self.subTest(name=name):
+                self.assertIn(expected, algorithm_source_paths(name))
+
     def test_parameter_resolver_rejects_algorithms_without_a_parser(self):
         for alg in ("missing_beamformer_for_test", "missing_beamformer_for_test.variant", "shared_core"):
             with self.subTest(alg=alg), self.assertRaisesRegex(ValueError, "不支持算法"):

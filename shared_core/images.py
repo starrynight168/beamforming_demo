@@ -10,20 +10,16 @@ RF_IMAGING_GRID_SUBDIVISIONS = 2
 RF_ENVELOPE_OPERATION = "beamformed RF envelope with symmetric depth-Hilbert zero-padding on an evenly spaced axis and linear resampling to z_grid"
 
 
-def rf_envelope_metadata(algorithm, subdivisions=RF_IMAGING_GRID_SUBDIVISIONS):
-    grid = (
-        {"depth_grid": "fdmas_filter"}
-        if algorithm == "fdmas"
-        else {"native_interval_subdivisions": subdivisions}
-    )
+def rf_envelope_metadata(algorithm, subdivisions=RF_IMAGING_GRID_SUBDIVISIONS, *, depth_grid=None):
+    grid = {"depth_grid": depth_grid} if depth_grid is not None else {"native_interval_subdivisions": subdivisions}
     return {"operation": RF_ENVELOPE_OPERATION, "tgc_applied": False, **grid}
 
 
-def require_rf_envelope_method(entry, algorithm):
+def require_rf_envelope_method(entry, algorithm, *, depth_grid=None):
     method = entry.get("rf_envelope_method")
     subdivisions = method.get("native_interval_subdivisions") if isinstance(method, dict) else None
-    valid_subdivisions = algorithm == "fdmas" or (type(subdivisions) is int and subdivisions > 0)
-    if not valid_subdivisions or method != rf_envelope_metadata(algorithm, subdivisions):
+    valid_subdivisions = depth_grid is not None or (type(subdivisions) is int and subdivisions > 0)
+    if not valid_subdivisions or method != rf_envelope_metadata(algorithm, subdivisions, depth_grid=depth_grid):
         raise ValueError(f"H5 RF 包络缓存已过期或方法元数据不匹配：{algorithm}，请重新打包")
 
 
@@ -228,7 +224,7 @@ def tgc_gain_db(hf, ground_truth, height):
     return tgc_gain_db_from_depth(depth, fc, alpha)
 
 
-def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, signal_domain=None):
+def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, rf_envelope_grid, signal_domain=None):
     from shared_core.data import embedded_config
 
     require_h5_schema(hf)
@@ -252,7 +248,8 @@ def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, signal_
     image_path = entry.get("db")
     envelope_path = entry.get("envelope")
     if domain == "rf" and (image_path or envelope_path) and entry.get("kind") != "image_reference":
-        require_rf_envelope_method(entry, algorithm)
+        depth_grid = rf_envelope_grid(algorithm)
+        require_rf_envelope_method(entry, algorithm, depth_grid=depth_grid)
     if image_path is not None:
         image = _image(hf, image_path, sample_idx)
         if np.any((image < 0) | (image > 1)):

@@ -1,7 +1,6 @@
 """Shared runtime, numerical, data, and output helpers for algorithms."""
 
 import argparse
-import ast
 import inspect
 import json
 import math
@@ -21,6 +20,8 @@ import yaml
 from matplotlib import patches
 from matplotlib.gridspec import GridSpec
 
+from algorithms.shared_core.registry import algorithm_metadata
+from algorithms.shared_core.envelope import rf_envelope_grid
 from shared_core.images import (
     RF_IMAGING_GRID_SUBDIVISIONS,
     apply_tgc,
@@ -309,7 +310,7 @@ def resolve_project_path(path, project_root):
 
 
 def ground_truth_db(hf, sample_idx, signal_domain=None):
-    return _ground_truth_db(hf, sample_idx, signal_domain=signal_domain)[None]
+    return _ground_truth_db(hf, sample_idx, signal_domain=signal_domain, rf_envelope_grid=rf_envelope_grid)[None]
 
 
 def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
@@ -353,7 +354,7 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
                                  (signal_domain != "rf" and entry.get("signal")))
         if has_gt:
             gt_data = _ground_truth_db(
-                hf, sample_idx, signal_domain=signal_domain, normalized=True
+                hf, sample_idx, signal_domain=signal_domain, normalized=True, rf_envelope_grid=rf_envelope_grid
             )[None]
         if has_gt:
             expected_gt_shape = (1, z_grid.size, x_grid.size)
@@ -753,15 +754,21 @@ def format_method_name(method_name):
     }.get(method_name, method_name.upper())
 
 
+def algorithm_depth_sampling_mode(method_name, signal_domain, params):
+    if signal_domain == "rf":
+        mode = algorithm_metadata(method_name).get("rf_depth_sampling")
+        if mode is not None:
+            return mode
+    return configured_depth_subdivisions(params, signal_domain)
+
+
 def _reconstruction_sampling(sample, compute_z, args, method_name, depth_sampling_mode):
     if compute_z is None:
         return None
     if depth_sampling_mode is not None:
         mode = depth_sampling_mode
-    elif method_name == "fdmas" and sample.signal_domain == "rf":
-        mode = "fdmas_filter"
     else:
-        mode = configured_depth_subdivisions(vars(args), sample.signal_domain)
+        mode = algorithm_depth_sampling_mode(method_name, sample.signal_domain, vars(args))
     return depth_sampling_metadata(sample.z_grid, compute_z, mode)
 
 
@@ -1011,28 +1018,11 @@ def result_cache_signature(h5_path, method_name, parameters=None, *, extra_args=
     }
 
 
-def algorithm_metadata(method_name):
-    path = Path(__file__).resolve().parent.parent / f"{method_name}.py"
-    if not path.is_file():
-        return {}
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "ALGORITHM_METADATA" for target in node.targets):
-            return ast.literal_eval(node.value)
-    return {}
-
-
 def algorithm_source_paths(method_name, dependency_root=None):
     script_path = Path(__file__).resolve()
     algorithm_dir = script_path.parent.parent
     metadata = algorithm_metadata(method_name)
     dependency_root = Path(resolve_project_path(dependency_root, PROJECT_ROOT)) if dependency_root else PROJECT_ROOT / metadata.get("dependency_root_default", ".")
-    dependencies = {
-        "ccmv": (algorithm_dir / "mv.py",),
-        "esbmv": (algorithm_dir / "mv.py",),
-        "gcfmv": (algorithm_dir / "mv.py",),
-        "cmsaw": (algorithm_dir / "mv.py",),
-    }
     extra_sources = tuple(dependency_root / source for source in metadata.get("dependency_sources", ()))
     extra_sources += tuple(PROJECT_ROOT / source for source in metadata.get("project_sources", ()))
     return (
@@ -1051,6 +1041,7 @@ def algorithm_source_paths(method_name, dependency_root=None):
         PROJECT_ROOT / "shared_core/data.py",
         PROJECT_ROOT / "shared_core/h5_schema.py",
         algorithm_dir / "shared_core/beamforming.py",
-        *dependencies.get(method_name, ()),
+        algorithm_dir / "shared_core/registry.py",
+        algorithm_dir / "shared_core/envelope.py",
         *extra_sources,
     )

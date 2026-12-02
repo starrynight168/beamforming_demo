@@ -14,6 +14,8 @@ initialize_project_path(__file__)
 from algorithms import mv
 from algorithms.shared_core.beamforming import forward_backward_covariance
 
+ALGORITHM_METADATA = {"project_sources": ("algorithms/mv.py",)}
+
 METHOD_NAME = "ccmv"
 def build_parser(params=None):
     parser = mv.build_parser(params)
