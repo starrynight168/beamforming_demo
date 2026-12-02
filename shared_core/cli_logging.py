@@ -1,4 +1,5 @@
 import os
+import builtins
 import re
 import sys
 import time
@@ -35,9 +36,39 @@ def _use_color() -> bool:
     return getattr(sys.stdout, "isatty", lambda: False)()
 
 
-def log(message: str, level: str = "INFO", *, path=None, timestamp=None, flush=True, console=True) -> None:
+def log(message: str, level: str = "INFO", *, path=None, timestamp=None, flush=True, console=True, wrap=True) -> None:
     line = format_log_line(message, level, timestamp=timestamp)
-    write_log_line(line, path=path, flush=flush, console=console)
+    parts = str(message).split(' | ')
+    if (not console or not wrap or len(line.rstrip('\n')) <= 160 or len(parts) < 2
+            or any(part.startswith(('status=', 'elapsed=', 'error=', 'reason=')) for part in parts[1:])):
+        write_log_line(line, path=path, flush=flush, console=console)
+        return
+    prefix, separator, first = parts[0].partition('] ')
+    if not separator or not prefix.startswith('['):
+        write_log_line(line, path=path, flush=flush, console=console)
+        return
+    tag = prefix + '] '
+    rows = [first]
+    for part in parts[1:]:
+        if len(tag) + len(rows[-1]) + len(part) + 3 + 29 > 160:
+            rows.append(part)
+        else:
+            rows[-1] += ' | ' + part
+    if len(rows) == 1:
+        write_log_line(line, path=path, flush=flush, console=console)
+        return
+    stamp = line[1:20]
+    for index, row in enumerate(rows):
+        write_log_line(format_log_line(tag + ('| ' if index else '') + row, level, timestamp=stamp), flush=flush)
+    if path:
+        write_log_line(line, path=path, flush=flush, console=False)
+
+
+def log_print(*values, sep=' ', end='\n', file=None, flush=False) -> None:
+    if file is not None or end != '\n':
+        builtins.print(*values, sep=sep, end=end, file=file, flush=flush)
+        return
+    log(sep.join(str(value) for value in values), flush=flush)
 
 
 def write_log_line(line: str, *, path=None, flush=True, console=True) -> None:

@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -53,11 +54,15 @@ ROOT = Path(__file__).resolve().parent
 MAX_COMPARISON_IMAGES_PER_PAGE = 8
 
 
-def run_subprocess(command, *, scene_summary=False):
+def run_subprocess(command, *, scene_summary=False, previous_signal=None):
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     if scene_summary:
         env["BEAMFORMING_SCENE_SUMMARY"] = "1"
+    if previous_signal is not None:
+        env["BEAMFORMING_PREVIOUS_SIGNAL"] = previous_signal
+    else:
+        env.pop("BEAMFORMING_PREVIOUS_SIGNAL", None)
     return subprocess.run(
         command, cwd=ROOT, text=True, encoding="utf-8", errors="replace",
         env=env, check=False,
@@ -536,10 +541,11 @@ def main():
     with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
         x_grid, z_grid = hf["x_grid"][:], hf["z_grid"][:]
     grid = grid_metadata(x_grid, z_grid)
-    log(f"[SCENE] id={scene['id']} | domain={signal_domain} | frame={scene['sample_idx']}", path=log_path)
+    log(f"[SCENE] id={scene['id']} | h5={resolve_path(scene['h5_path'])} | domain={signal_domain} | frame={scene['sample_idx']}", path=log_path)
     log(f"[GRID] {format_grid(grid)}", path=log_path)
     start_all = time.time()
     reused_methods = set()
+    previous_signal = None
     for method in methods:
         expected = scene_dir / method / f"{method}.npy"
         if args.keep_existing and expected.exists():
@@ -556,11 +562,18 @@ def main():
                 continue
             log(f"[CACHE] action=recompute | algorithm={method} | reason={reason}", "WARNING", path=log_path)
         cmd = build_algorithm_cmd(args, config, scene, method, scene_dir)
-        log(
-            f"[ALGORITHM] algorithm={method} | log={expected.with_name('algorithm.log')} | command={' '.join(cmd)}",
-            path=log_path,
-        )
-        result = run_subprocess(cmd, scene_summary=True)
+        algorithm_log = expected.with_name('algorithm.log')
+        print(flush=True)
+        log(f"[ALGORITHM] algorithm={method} | log={algorithm_log}", path=log_path)
+        command_line = subprocess.list2cmdline(cmd) if os.name == 'nt' else shlex.join(cmd)
+        log(f"[COMMAND] {command_line}", path=log_path, console=False)
+        log(f"[COMMAND] {command_line}", path=algorithm_log, console=False)
+        result = run_subprocess(cmd, scene_summary=True, previous_signal=previous_signal)
+        if algorithm_log.exists():
+            for line in reversed(algorithm_log.read_text(encoding='utf-8').splitlines()):
+                if '[SIGNAL] ' in line:
+                    previous_signal = line.split('[SIGNAL] ', 1)[1]
+                    break
         if result.returncode != 0 or not expected.exists():
             log(
                 f"[ALGORITHM] algorithm={method} | exit_code={result.returncode} "
@@ -601,6 +614,7 @@ def main():
         titles.append(target_label(metadata, params["signal_domain"], teacher))
         image_names.append("ground_truth")
     algorithm_depth_sampling = {}
+    sampling_groups = {}
     for method, label in zip(methods, labels, strict=True):
         path = scene_dir / method / f"{method}.npy"
         image = validate_db_output(np.load(path), expected_shape, method)
@@ -613,13 +627,15 @@ def main():
             sampling = metadata.get("depth_sampling") if isinstance(metadata, dict) else None
             if sampling is not None:
                 algorithm_depth_sampling[method] = sampling
-                log(
-                    f"[ALGORITHM GRID] algorithm={method} | internal_depth={format_depth_sampling(sampling)}",
-                    path=log_path, console=method in reused_methods,
-                )
+                key = (format_depth_sampling(sampling), method in reused_methods)
+                sampling_groups.setdefault(key, []).append(method)
         images.append(image)
         titles.append(label)
         image_names.append(method)
+
+    for (sampling, reused), names in sampling_groups.items():
+        log(f"[ALGORITHM GRID] algorithm={','.join(names)} | internal_depth={sampling}",
+            path=log_path, console=reused)
 
     comparison = np.stack(images, axis=0)
     comparison_path = scene_dir / "comparison.npy"

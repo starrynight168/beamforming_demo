@@ -179,7 +179,7 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
             with (
                 patch.object(interp_tool, "parse_args", return_value=args),
                 patch.object(interp_tool, "load_config", return_value=config),
-                patch.object(interp_tool, "select_scenes", return_value=[scene]),
+                patch.object(interp_tool, "select_scenes", return_value=[scene, {**scene, "id": "invivo", "role": "generic"}]),
                 patch.object(
                     interp_tool.workflow, "run_one", return_value=(0, None)
                 ) as run_one,
@@ -205,7 +205,7 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
             ):
                 interp_tool.main()
 
-            self.assertEqual(run_one.call_count, 4)
+            self.assertEqual(run_one.call_count, 8)
             # 2 domains x 2 commands (evaluate + plot_metrics)
             self.assertEqual(run_process.call_count, 4)
             eval_domains = [
@@ -253,7 +253,7 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
             self.assertTrue(path.is_file())
             self.assertGreater(path.stat().st_size, 0)
 
-    def test_select_scenes_keeps_only_four_standard_picmus_scenes(self):
+    def test_select_scenes_includes_configured_generic_h5(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             sim_h5 = root / "sim.h5"
@@ -265,15 +265,13 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
                     {"id": "simulation_resolution_distortion", "h5_path": str(sim_h5), "sample_idx": 1},
                     {"id": "experiments_contrast_speckle", "h5_path": str(exp_h5), "sample_idx": 0},
                     {"id": "experiments_resolution_distortion", "h5_path": str(exp_h5), "sample_idx": 1},
-                    {"id": "invivo_15002", "h5_path": str(invivo_h5), "sample_idx": 0},
+                    {"id": "invivo_15002", "h5_path": str(invivo_h5), "sample_idx": 0, "role": "generic"},
                 ]
             }
             inspected = []
 
             def fake_inspect(path):
                 inspected.append(Path(path))
-                if Path(path) == invivo_h5:
-                    raise AssertionError("in_vivo H5 should not be inspected")
                 return {"n": 2, "domains": ["iq", "rf", "analytic_rf"]}
 
             with (
@@ -286,9 +284,10 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
 
             self.assertEqual(
                 [scene["id"] for scene in selected],
-                list(interp_tool.STANDARD_SCENE_IDS),
+                [scene["id"] for scene in config["scenes"]],
             )
-            self.assertNotIn(invivo_h5, inspected)
+            self.assertIn(invivo_h5.resolve(), inspected)
+            self.assertEqual([scene["role"] for scene in selected], ["picmus"] * 4 + ["generic"])
 
             with (
                 patch.object(

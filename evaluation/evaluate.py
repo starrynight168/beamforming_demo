@@ -495,8 +495,11 @@ def main(extra_metadata=None):
             f"[H5 TEACHER] algorithm={reference['algorithm']} | interpolation={reference['interpolation'] or 'not_recorded'} "
             f"| internal_depth={format_depth_sampling(reference['depth_sampling'])}", path=log_path, console=standalone,
         )
+    sampling_groups = {}
     for method, sampling in algorithm_sampling.items():
-        log(f"[ALGORITHM GRID] algorithm={method} | internal_depth={format_depth_sampling(sampling)}",
+        sampling_groups.setdefault(format_depth_sampling(sampling), []).append(method)
+    for sampling, names in sampling_groups.items():
+        log(f"[ALGORITHM GRID] algorithm={','.join(names)} | internal_depth={sampling}",
             path=log_path, console=standalone)
     phantom_path = context["phantom_path"]
     phantom = context["phantom"]

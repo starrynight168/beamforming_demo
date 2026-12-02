@@ -42,7 +42,6 @@ from tools.shared.run_output import (  # noqa: E402
 )
 from tools.shared.scenes import (  # noqa: E402
     SCENE_LABELS,
-    STANDARD_SCENE_IDS,
     resolve_project_path as resolve,
     scene_sample_index,
     validate_scene_ids,
@@ -113,18 +112,15 @@ def load_config(path):
 
 
 def select_scenes(config, domains=None):
-    """Select the four standard PICMUS scenes and validate requested signal domains."""
+    """Select configured H5 scenes and validate requested signal domains."""
     raw_scenes = config.get("scenes")
     ids = validate_scene_ids(raw_scenes)
-    by_id = dict(zip(ids, raw_scenes, strict=True))
-    missing = [scene_id for scene_id in STANDARD_SCENE_IDS if scene_id not in by_id]
-    if missing:
-        raise ValueError(f"配置缺少标准四场景: {missing}")
+    if not ids:
+        raise ValueError("配置中没有场景。")
 
     selected = []
     info_by_path = {}
-    for scene_id in STANDARD_SCENE_IDS:
-        scene = by_id[scene_id]
+    for scene_id, scene in zip(ids, raw_scenes, strict=True):
         h5_path = resolve(scene["h5_path"])
         sample_idx = scene_sample_index(scene)
         h5_key = str(h5_path)
@@ -134,8 +130,15 @@ def select_scenes(config, domains=None):
             info_by_path[h5_key] = info
         if not 0 <= sample_idx < info["n"]:
             raise IndexError(f"{scene_id} 的 sample_idx 超出 H5 范围。")
-        if workflow.load_picmus_context(h5_path, sample_idx) is None:
-            raise ValueError(f"{scene_id} 不是有效的 PICMUS 标准场景。")
+        requested_role = scene.get("role")
+        if requested_role not in (None, "picmus", "generic"):
+            raise ValueError(f"{scene_id} 的 role 必须是 picmus 或 generic。")
+        if requested_role == "generic":
+            role = "generic"
+        else:
+            role = "picmus" if workflow.load_picmus_context(h5_path, sample_idx) is not None else "generic"
+            if requested_role == "picmus" and role != "picmus":
+                raise ValueError(f"{scene_id} 不是有效的 PICMUS 场景。")
         if domains:
             workflow.validate_available_signal_domains(domains, info["domains"])
         selected.append(
@@ -143,7 +146,7 @@ def select_scenes(config, domains=None):
                 "id": scene_id,
                 "h5_path": h5_path,
                 "sample_idx": sample_idx,
-                "role": "picmus",
+                "role": role,
             }
         )
     return selected
@@ -168,8 +171,13 @@ def write_all_rows(rows, path):
         "value",
         "scene_id",
         "status",
+        "runtime_sec",
         "result_dir",
     ]
+    for row in rows:
+        params_path = Path(row["result_dir"]) / "params.json"
+        if row["status"] == "ok" and params_path.is_file():
+            row["runtime_sec"] = json.loads(params_path.read_text(encoding="utf-8")).get("runtime_sec", "")
     return write_csv(path, rows, fields)
 
 
@@ -501,7 +509,7 @@ def main(argv=None):
     write_json(run_root / "run_config.json", protocol)
 
     emit(run_root, "prepare", f"[SWEEP] algorithm={algorithm} | domains={domains} | interpolations={interps}")
-    emit(run_root, "info", f"[SWEEP] source=picmus_four_scenes | scenes={[s['id'] for s in scenes]}")
+    emit(run_root, "info", f"[SWEEP] source=configured_h5_scenes | scenes={[s['id'] for s in scenes]}")
     emit(run_root, "info", f"metrics={str(metrics_enabled).lower()}")
 
     dr = float((config.get("params", {}) or {}).get("dr", 60.0))
@@ -548,7 +556,7 @@ def main(argv=None):
                 result_dir = scene_root / scene_value_id
                 status = "ok" if code == 0 else f"failed({code})"
                 if code == 0:
-                    if cmd or not (scene_root / "data" / "ground_truth.npy").is_file():
+                    if scene["role"] == "picmus" and (cmd or not (scene_root / "data" / "ground_truth.npy").is_file()):
                         workflow.preserve_ground_truth(result_dir, scene_root)
                     workflow.flatten_ablation_result(result_dir, algorithm)
                 row = {
@@ -568,7 +576,7 @@ def main(argv=None):
             workflow.collect_ablation_individual_images(
                 rows, scene_root, algorithm, "interp"
             )
-            if metrics_enabled:
+            if metrics_enabled and scene["role"] == "picmus":
                 workflow.run_ablation_evaluation(
                     rows,
                     scene_root,
@@ -592,7 +600,7 @@ def main(argv=None):
     if metrics_enabled:
         pairwise_path = write_pairwise_metrics(all_rows, run_root, algorithm, dr)
     if metrics_enabled:
-        collected = collect_metrics(scenes, domains, run_root)
+        collected = collect_metrics([scene for scene in scenes if scene["role"] == "picmus"], domains, run_root)
         if collected:
             metrics_path, records = collected
             curve_path = save_interp_sweep_curve(

@@ -792,26 +792,34 @@ def log_beamforming_start(method_name, args, device, sample, angles, t0, compute
     log(
         f"[BEAMFORMING] algorithm={label} | h5={args.h5_path} | frame={args.h5_sample_idx} "
         f"| device={device_info} | output_dir={method_dir}",
-        path=path,
+        path=path, console=not nested,
     )
     angle = f" ({np.degrees(angles[0]):.1f}°)" if len(angles) == 1 else ""
     time_zero = float(np.asarray(t0).flat[0])
-    log(
+    signal = (
         f"[SIGNAL] domain={sample.signal_domain} | angles={len(angles)}/{len(sample.angles)}{angle} "
         f"| C={sample.n_elem} | fc={sample.fc / 1e6:.3f} MHz | fs={sample.fs / 1e6:.3f} MHz "
         f"| c={sample.c:g} m/s | wavelength={sample.c / sample.fc * 1000:.3f} mm "
         f"| pitch={sample.pitch * 1000:.3f} mm | probe_aperture={(sample.n_elem - 1) * sample.pitch * 1000:.3f} mm "
-        f"| t0={time_zero * 1e6:.3f} μs | has_gt={str(sample.has_gt).lower()}",
-        path=path,
+        f"| t0={time_zero * 1e6:.3f} μs | has_gt={str(sample.has_gt).lower()}"
     )
+    log(signal, path=path, console=not nested or signal.removeprefix('[SIGNAL] ') != os.environ.get('BEAMFORMING_PREVIOUS_SIGNAL'))
     sampling = _reconstruction_sampling(sample, compute_z, args, method_name, depth_sampling_mode)
     grid = format_grid(grid_metadata(sample.x_grid, sample.z_grid))
     internal = format_depth_sampling(sampling)
     log(f"[GRID] {grid} | internal_depth={internal}", path=path, console=not nested)
     if nested:
-        log(f"[ALGORITHM GRID] algorithm={method_name} | internal_depth={internal}")
+        log(f"[DEVICE] device={device_info} | internal_depth={internal}")
     if parameters:
-        log("[PARAMETERS] " + " | ".join(f"{name}={value}" for name, value in parameters), path=path)
+        fields = [f"{name}={value}" for name, value in parameters]
+        lines = []
+        for field in fields:
+            if not lines or len(lines[-1]) + len(field) + 3 > 110:
+                lines.append(field)
+            else:
+                lines[-1] += ' | ' + field
+        for line in lines:
+            log('[PARAMETERS] ' + line, path=path)
 
 
 def validate_db_output(image, expected_shape, method_name="algorithm"):
