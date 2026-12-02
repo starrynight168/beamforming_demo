@@ -50,7 +50,7 @@ IMAGE_STACK_DIMENSIONS = 3
 SIGNAL_DOMAINS = ("iq", "rf", "analytic_rf")
 
 
-def parse_args():
+def parse_args(argv=None):
     """Parse args."""
     parser = argparse.ArgumentParser(
         description="Evaluate run_one.py comparison output.",
@@ -96,7 +96,7 @@ def parse_args():
         default=None,
         help="输入信号域；默认读取 H5 声明，显式值须与 H5 输入域一致。",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def resolve_signal_domain(explicit, stored_domains):
@@ -433,9 +433,9 @@ def write_csv(path, rows, fieldnames):
         writer.writerows(rows)
 
 
-def main(extra_metadata=None):
+def main(extra_metadata=None, argv=None):
     """Run the command-line workflow."""
-    args = parse_args()
+    args = parse_args(argv)
     positive_args = {
         "dr": args.dr,
         "fwhm_window_mm": args.fwhm_window_mm,

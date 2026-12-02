@@ -314,7 +314,24 @@ def ground_truth_db(hf, sample_idx, signal_domain=None):
     return _ground_truth_db(hf, sample_idx, signal_domain=signal_domain, rf_envelope_grid=rf_envelope_grid)[None]
 
 
+_H5_SAMPLE_CACHE = {}
+_H5_SAMPLE_CACHE_MAX = 2
+
+
 def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
+    resolved = Path(h5_path).resolve()
+    stat = resolved.stat()
+    cache_key = (
+        str(resolved),
+        int(sample_idx),
+        str(signal_domain),
+        bool(load_gt),
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
+    cached = _H5_SAMPLE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     with h5py.File(h5_path, "r") as hf:
         values = load_input_from_h5(hf, sample_idx, domain=signal_domain)
         i_data, q_data, fs = values["real"], values["imag"], values["fs"]
@@ -364,7 +381,7 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
             if not np.all(np.isfinite(gt_data)):
                 raise ValueError("GT 包含 NaN/Inf")
 
-        return PackedSample(
+        sample = PackedSample(
             c=c,
             fc=fc,
             fs=fs,
@@ -381,6 +398,10 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
             signal_domain=signal_domain,
             input_scale=values["scale"],
         )
+        if len(_H5_SAMPLE_CACHE) >= _H5_SAMPLE_CACHE_MAX:
+            _H5_SAMPLE_CACHE.pop(next(iter(_H5_SAMPLE_CACHE)))
+        _H5_SAMPLE_CACHE[cache_key] = sample
+        return sample
 
 
 def prepare_beamforming_input(h5_path, sample_idx, select_str, signal_domain="iq", *, load_gt=True):

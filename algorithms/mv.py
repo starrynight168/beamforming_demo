@@ -161,6 +161,41 @@ class RowDynamicMVBeamformerIQ:
         self._covariance_windows = {
             row["aperture_size"]: row["window"] for row in self.row_cache
         }
+        self._row_batches = self._build_row_batches()
+
+    def _build_row_batches(self):
+        batches = []
+        hz = 0
+        target_bytes = 64 * 1024**2
+        while hz < self.height:
+            row = self.row_cache[hz]
+            aperture = row["aperture_size"]
+            subarray = row["subarray_size"]
+            per_row_bytes = max(
+                1,
+                self.width * (aperture * self.temporal_win * 16 + subarray * subarray * 16),
+            )
+            max_rows = max(1, min(32, target_bytes // per_row_bytes))
+            hz_stop = hz + 1
+            while (
+                hz_stop < self.height
+                and hz_stop - hz < max_rows
+                and self.row_cache[hz_stop]["aperture_size"] == aperture
+            ):
+                hz_stop += 1
+            indices_list = [self.row_cache[r]["ch_idx"] for r in range(hz, hz_stop)]
+            if indices_list[0] is None:
+                channel_index = self.ch
+                drs_batch = self.drs[hz:hz_stop].reshape(-1, aperture)
+            else:
+                channel_index = torch.cat(indices_list, dim=0).unsqueeze(-1)
+                drs_batch = torch.cat(
+                    [select_receive_channels(self.drs[r], idx) for r, idx in zip(range(hz, hz_stop), indices_list)],
+                    dim=0,
+                )
+            batches.append((hz, hz_stop, row, channel_index, drs_batch, indices_list))
+            hz = hz_stop
+        return batches
 
     @defer_mv_solve_checks()
     def __call__(self, i_data, q_data, selected_angles, t_starts, fs):
@@ -198,19 +233,38 @@ class RowDynamicMVBeamformerIQ:
         if self.signal_domain == "iq":
             phi_rx_global = carrier_phase(self.fc, self.drs / fs)
             cos_rx_global, sin_rx_global = phase_factors(phi_rx_global)
+            rx_batches = [
+                (
+                    torch.cat(
+                        [
+                            select_receive_channels(cos_rx_global[r], idx)
+                            for r, idx in zip(range(hz, hz_stop), indices_list)
+                        ],
+                        dim=0,
+                    ).unsqueeze(-1),
+                    torch.cat(
+                        [
+                            select_receive_channels(sin_rx_global[r], idx)
+                            for r, idx in zip(range(hz, hz_stop), indices_list)
+                        ],
+                        dim=0,
+                    ).unsqueeze(-1),
+                )
+                for hz, hz_stop, _, _, _, indices_list in self._row_batches
+            ]
 
         for i in range(n_a):
             i_angle = i_tensor[i]
             q_angle = q_tensor[i]
 
-            for hz in range(self.height):
-                row = self.row_cache[hz]
-                indices = row["ch_idx"]
-                channel_index = self.ch if indices is None else indices.unsqueeze(-1)
+            for batch_idx, (hz_start, hz_stop, row, channel_index, drs_batch, _) in enumerate(self._row_batches):
                 tx_row = plane_wave_distance(
-                    self.x_mesh[hz] * self.sc, self.z_mesh[hz] * self.sc, cos_a[i], sin_a[i],
+                    self.x_mesh[hz_start:hz_stop].reshape(-1) * self.sc,
+                    self.z_mesh[hz_start:hz_stop].reshape(-1) * self.sc,
+                    cos_a[i],
+                    sin_a[i],
                 )
-                sample_no_t0 = tx_row.unsqueeze(-1) + select_receive_channels(self.drs[hz], indices)
+                sample_no_t0 = tx_row.unsqueeze(-1) + drs_batch
                 sample_center = sample_no_t0 - t_starts_t[i]
                 sample = sample_center.unsqueeze(-1) + offsets_f
                 valid_mask = ((sample >= 0) & (sample <= max_sample)).float()
@@ -225,8 +279,7 @@ class RowDynamicMVBeamformerIQ:
 
                 # 2. 接收端相位旋转 (3D)
                 if self.signal_domain == "iq":
-                    cos_rx = select_receive_channels(cos_rx_global[hz], indices).unsqueeze(-1)
-                    sin_rx = select_receive_channels(sin_rx_global[hz], indices).unsqueeze(-1)
+                    cos_rx, sin_rx = rx_batches[batch_idx]
                     i_rx, q_rx = rotate_components(i_samples, q_samples, cos_rx, sin_rx)
                 else:
                     i_rx, q_rx = i_samples, q_samples
@@ -245,7 +298,7 @@ class RowDynamicMVBeamformerIQ:
                 covariance_loaded = _load_joint_covariance(covariance, self.dl_factor, row["eye"])
 
                 # ========== 标准 MVDR 求解 ==========
-                ones_subarray = row["ones"]
+                ones_subarray = row["ones"][:1].expand(covariance_loaded.shape[0], -1, -1)
 
                 w = self.solve_weights(covariance_loaded, ones_subarray)
 
@@ -258,15 +311,15 @@ class RowDynamicMVBeamformerIQ:
                     phi_tx = carrier_phase(self.fc, tx_row / fs)
                     cos_tx, sin_tx = phase_factors(phi_tx)
                     i_rot, q_rot = rotate_components(y_row_rx.real, y_row_rx.imag,
-                                                     cos_tx.view(self.width, 1, 1),
-                                                     sin_tx.view(self.width, 1, 1))
+                                                     cos_tx.view(-1, 1, 1),
+                                                     sin_tx.view(-1, 1, 1))
                     y_row = torch.complex(i_rot, q_rot)
                 else:
                     y_row = y_row_rx
 
-                y_row_2d = y_row.squeeze(-1).squeeze(-1)
-                i_beam_sum[hz].add_(y_row_2d.real)
-                q_beam_sum[hz].add_(y_row_2d.imag)
+                y_block = y_row.view(hz_stop - hz_start, self.width)
+                i_beam_sum[hz_start:hz_stop].add_(y_block.real)
+                q_beam_sum[hz_start:hz_stop].add_(y_block.imag)
 
         i_output = (i_beam_sum / n_a).cpu().numpy()
         q_output = (q_beam_sum / n_a).cpu().numpy()

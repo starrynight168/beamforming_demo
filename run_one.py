@@ -1,6 +1,7 @@
 """Provide Python utilities for run_one."""
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import h5py
@@ -68,6 +70,57 @@ def run_subprocess(command, *, scene_summary=False, seen_details=None):
         command, cwd=ROOT, text=True, encoding="utf-8", errors="replace",
         env=env, check=False,
     )
+
+
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ORIGINAL_RUN_SUBPROCESS = run_subprocess
+
+
+def _use_in_process(args):
+    return (
+        subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        and run_subprocess is _ORIGINAL_RUN_SUBPROCESS
+        and Path(args.python_exe).resolve() == Path(sys.executable).resolve()
+    )
+
+
+@contextmanager
+def _in_process_env(*, scene_summary=False, seen_details=None):
+    previous_summary = os.environ.get("BEAMFORMING_SCENE_SUMMARY")
+    previous_seen = os.environ.get("BEAMFORMING_SEEN_DETAILS")
+    try:
+        if scene_summary:
+            os.environ["BEAMFORMING_SCENE_SUMMARY"] = "1"
+        else:
+            os.environ.pop("BEAMFORMING_SCENE_SUMMARY", None)
+        if seen_details is not None:
+            os.environ["BEAMFORMING_SEEN_DETAILS"] = json.dumps(seen_details, ensure_ascii=False)
+        else:
+            os.environ.pop("BEAMFORMING_SEEN_DETAILS", None)
+        yield
+    finally:
+        if previous_summary is None:
+            os.environ.pop("BEAMFORMING_SCENE_SUMMARY", None)
+        else:
+            os.environ["BEAMFORMING_SCENE_SUMMARY"] = previous_summary
+        if previous_seen is None:
+            os.environ.pop("BEAMFORMING_SEEN_DETAILS", None)
+        else:
+            os.environ["BEAMFORMING_SEEN_DETAILS"] = previous_seen
+
+
+def _run_module_in_process(module_name, argv, *, scene_summary=False, seen_details=None):
+    module = importlib.import_module(module_name)
+    with _in_process_env(scene_summary=scene_summary, seen_details=seen_details):
+        try:
+            module.main(argv=argv)
+        except SystemExit as exc:
+            code = 0 if exc.code is None else exc.code
+            return subprocess.CompletedProcess(
+                [sys.executable, "-m", module_name, *argv],
+                code if isinstance(code, int) else 1,
+            )
+    return subprocess.CompletedProcess([sys.executable, "-m", module_name, *argv], 0)
 
 
 def parse_args():
@@ -490,7 +543,10 @@ def run_evaluation(args, config, scene, scene_dir, comparison_path):
         "--signal_domain",
         str(params["signal_domain"]),
     ]
-    result = run_subprocess(cmd, scene_summary=True)
+    if _use_in_process(args):
+        result = _run_module_in_process("evaluation.evaluate", cmd[3:], scene_summary=True)
+    else:
+        result = run_subprocess(cmd, scene_summary=True)
     if result.returncode != 0:
         raise RuntimeError("Evaluation failed")
     metrics_dir = scene_dir / "metrics"
@@ -504,7 +560,10 @@ def run_evaluation(args, config, scene, scene_dir, comparison_path):
             "--dr",
             str(params["dr"]),
         ]
-        result = run_subprocess(plot_cmd)
+        if _use_in_process(args):
+            result = _run_module_in_process("evaluation.plot_metrics", plot_cmd[3:])
+        else:
+            result = run_subprocess(plot_cmd)
         if result.returncode != 0:
             raise RuntimeError("Metric plotting failed")
 
@@ -515,6 +574,11 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args()
+    run_scene(args)
+
+
+def run_scene(args, *, executor=None):
+    """Run one comparison scene, optionally offloading post-processing to executor."""
     config = load_config(resolve_path(args.config))
     scene = find_scene(config, args.scene)
     common_parser = argparse.ArgumentParser(add_help=False)
@@ -579,7 +643,12 @@ def main():
         except FileNotFoundError:
             log_offset = 0
         log(f"[COMMAND] {command_line}", path=algorithm_log, console=False)
-        result = run_subprocess(cmd, scene_summary=True, seen_details=seen_details)
+        if _use_in_process(args):
+            result = _run_module_in_process(
+                f"algorithms.{method}", cmd[3:], scene_summary=True, seen_details=seen_details
+            )
+        else:
+            result = run_subprocess(cmd, scene_summary=True, seen_details=seen_details)
         if result.returncode != 0 or not expected.exists():
             log(
                 f"[ALGORITHM] algorithm={method} | exit_code={result.returncode} "
@@ -590,114 +659,120 @@ def main():
         details = read_run_details(algorithm_log, log_offset)
         remember_run_details(seen_details, method, details)
 
-    params = merge_common_params(config)
-    dr = float(params["dr"])
-    extent_mm, gt = load_grid_and_gt(
-        resolve_path(scene["h5_path"]),
-        int(scene["sample_idx"]),
-        has_gt,
-        signal_domain=params["signal_domain"],
-    )
-    expected_shape = (z_grid.size, x_grid.size)
-
-    images = []
-    titles = []
-    image_names = []
-    rf_reference_method = None
-    reference_depth_sampling = None
-    if has_gt and gt is not None:
-        images.append(gt)
-        with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
-            metadata = embedded_config(hf)
-        reference_alg = metadata["generation"]["ground_truth"]["algorithm"]
-        targets = metadata["generation"]["reference_targets"]["domain_targets"]
-        reference = targets[params["signal_domain"]][reference_alg]
-        reference_depth_sampling = reference.get("depth_sampling")
-        log(
-            f"[H5 REFERENCE] algorithm={reference_alg} | interpolation={reference.get('interpolation') or 'not_recorded'} "
-            f"| internal_depth={format_depth_sampling(reference_depth_sampling)}", path=log_path,
+    def _finalize():
+        params = merge_common_params(config)
+        dr = float(params["dr"])
+        extent_mm, gt = load_grid_and_gt(
+            resolve_path(scene["h5_path"]),
+            int(scene["sample_idx"]),
+            has_gt,
+            signal_domain=params["signal_domain"],
         )
-        if params["signal_domain"] == "rf":
-            rf_reference_method = reference.get("rf_envelope_method")
-        titles.append(target_label(metadata, params["signal_domain"], reference_alg))
-        image_names.append("ground_truth")
-    algorithm_depth_sampling = {}
-    sampling_groups = {}
-    for method, label in zip(methods, labels, strict=True):
-        path = scene_dir / method / f"{method}.npy"
-        image = validate_db_output(np.load(path), expected_shape, method)
-        record = path.with_name("params.json")
-        if record.is_file():
-            try:
-                metadata = json.loads(record.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                metadata = None
-            sampling = metadata.get("depth_sampling") if isinstance(metadata, dict) else None
-            if sampling is not None:
-                algorithm_depth_sampling[method] = sampling
-                sampling_groups.setdefault(format_depth_sampling(sampling), []).append(method)
-        images.append(image)
-        titles.append(label)
-        image_names.append(method)
+        expected_shape = (z_grid.size, x_grid.size)
 
-    for sampling, names in sampling_groups.items():
-        log(f"[ALGORITHM GRID] algorithm={','.join(names)} | internal_depth={sampling}",
-            path=log_path, console=False)
-
-    comparison = np.stack(images, axis=0)
-    comparison_path = scene_dir / "comparison.npy"
-    np.save(comparison_path, comparison)
-    save_comparison(images, titles, extent_mm, scene_dir / "comparison.png", dr)
-    individual_dir = None
-    if not args.no_individual_images:
-        individual_dir = scene_dir / "individual_images"
-        save_individual_images(
-            images,
-            titles,
-            image_names,
-            extent_mm,
-            individual_dir,
-            dr,
-        )
-
-    run_params = {
-        "scene": scene,
-        "algorithms": methods,
-        "algorithm_labels": dict(zip(methods, labels, strict=True)),
-        "params": params,
-        "grid": grid,
-        "algorithm_depth_sampling": algorithm_depth_sampling,
-        "rf_reference_method": rf_reference_method,
-        "reference_depth_sampling": reference_depth_sampling,
-        "algorithm_params": {
-            method: algorithm_params(config, method) for method in methods
-        },
-        "extra_algorithm_args": args.extra_algorithm_args,
-        "cache_signatures": {
-            method: result_cache_signature(
-                resolve_path(scene["h5_path"]),
-                method,
-                algorithm_params(config, method),
-                extra_args=args.extra_algorithm_args,
+        images = []
+        titles = []
+        image_names = []
+        rf_reference_method = None
+        reference_depth_sampling = None
+        if has_gt and gt is not None:
+            images.append(gt)
+            with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
+                metadata = embedded_config(hf)
+            reference_alg = metadata["generation"]["ground_truth"]["algorithm"]
+            targets = metadata["generation"]["reference_targets"]["domain_targets"]
+            reference = targets[params["signal_domain"]][reference_alg]
+            reference_depth_sampling = reference.get("depth_sampling")
+            log(
+                f"[H5 REFERENCE] algorithm={reference_alg} | interpolation={reference.get('interpolation') or 'not_recorded'} "
+                f"| internal_depth={format_depth_sampling(reference_depth_sampling)}", path=log_path,
             )
-            for method in methods
-        },
-        "runtime_sec": time.time() - start_all,
-        "output": {"methods": ",".join(methods)},
-    }
-    with open(scene_dir / "run_params.json", "w", encoding="utf-8") as f:
-        json.dump(run_params, f, ensure_ascii=False, indent=2)
+            if params["signal_domain"] == "rf":
+                rf_reference_method = reference.get("rf_envelope_method")
+            titles.append(target_label(metadata, params["signal_domain"], reference_alg))
+            image_names.append("ground_truth")
+        algorithm_depth_sampling = {}
+        sampling_groups = {}
+        for method, label in zip(methods, labels, strict=True):
+            path = scene_dir / method / f"{method}.npy"
+            image = validate_db_output(np.load(path), expected_shape, method)
+            record = path.with_name("params.json")
+            if record.is_file():
+                try:
+                    metadata = json.loads(record.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    metadata = None
+                sampling = metadata.get("depth_sampling") if isinstance(metadata, dict) else None
+                if sampling is not None:
+                    algorithm_depth_sampling[method] = sampling
+                    sampling_groups.setdefault(format_depth_sampling(sampling), []).append(method)
+            images.append(image)
+            titles.append(label)
+            image_names.append(method)
 
-    if not args.no_evaluate and has_gt and evaluation_context is not None:
-        run_evaluation(args, config, scene, scene_dir, comparison_path)
-    elif not args.no_evaluate and evaluation_context is None:
-        log("[EVAL] status=skipped | reason=non_picmus_sample", path=log_path)
-    elif not args.no_evaluate:
-        log(f"[EVAL] status=skipped | reason=missing_display_gt | domain={params['signal_domain']}", path=log_path)
+        for sampling, names in sampling_groups.items():
+            log(f"[ALGORITHM GRID] algorithm={','.join(names)} | internal_depth={sampling}",
+                path=log_path, console=False)
 
-    log(f"[OUTPUT] directory={scene_dir}", "SUCCESS", path=log_path)
-    if individual_dir is not None:
-        log(f"[OUTPUT] individual images={individual_dir}", path=log_path)
+        comparison = np.stack(images, axis=0)
+        comparison_path = scene_dir / "comparison.npy"
+        np.save(comparison_path, comparison)
+        save_comparison(images, titles, extent_mm, scene_dir / "comparison.png", dr)
+        individual_dir = None
+        if not args.no_individual_images:
+            individual_dir = scene_dir / "individual_images"
+            save_individual_images(
+                images,
+                titles,
+                image_names,
+                extent_mm,
+                individual_dir,
+                dr,
+            )
+
+        run_params = {
+            "scene": scene,
+            "algorithms": methods,
+            "algorithm_labels": dict(zip(methods, labels, strict=True)),
+            "params": params,
+            "grid": grid,
+            "algorithm_depth_sampling": algorithm_depth_sampling,
+            "rf_reference_method": rf_reference_method,
+            "reference_depth_sampling": reference_depth_sampling,
+            "algorithm_params": {
+                method: algorithm_params(config, method) for method in methods
+            },
+            "extra_algorithm_args": args.extra_algorithm_args,
+            "cache_signatures": {
+                method: result_cache_signature(
+                    resolve_path(scene["h5_path"]),
+                    method,
+                    algorithm_params(config, method),
+                    extra_args=args.extra_algorithm_args,
+                )
+                for method in methods
+            },
+            "runtime_sec": time.time() - start_all,
+            "output": {"methods": ",".join(methods)},
+        }
+        with open(scene_dir / "run_params.json", "w", encoding="utf-8") as f:
+            json.dump(run_params, f, ensure_ascii=False, indent=2)
+
+        if not args.no_evaluate and has_gt and evaluation_context is not None:
+            run_evaluation(args, config, scene, scene_dir, comparison_path)
+        elif not args.no_evaluate and evaluation_context is None:
+            log("[EVAL] status=skipped | reason=non_picmus_sample", path=log_path)
+        elif not args.no_evaluate:
+            log(f"[EVAL] status=skipped | reason=missing_display_gt | domain={params['signal_domain']}", path=log_path)
+
+        log(f"[OUTPUT] directory={scene_dir}", "SUCCESS", path=log_path)
+        if individual_dir is not None:
+            log(f"[OUTPUT] individual images={individual_dir}", path=log_path)
+
+    if executor is not None:
+        return executor.submit(_finalize)
+    _finalize()
+    return None
 
 
 if __name__ == "__main__":

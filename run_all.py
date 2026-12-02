@@ -3,10 +3,11 @@
 import argparse
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from run_one import load_config as load_comparison_config
-from run_one import resolve_path, scene_ids, select_algorithms
+from run_one import resolve_path, run_scene, scene_ids, select_algorithms
 from shared_core.cli_logging import log
 
 
@@ -58,32 +59,67 @@ def main():
         raise ValueError(f"Unknown scene ids: {unknown}")
     select_algorithms(config, args.algorithms)
 
+    in_process = Path(args.python_exe).resolve() == Path(sys.executable).resolve()
     failed = []
-    for idx, scene_id in enumerate(scenes, 1):
-        cmd = [
-            args.python_exe,
-            str(ROOT / "run_one.py"),
-            "--scene",
-            scene_id,
-            "--config",
-            args.config,
-            "--output_root",
-            args.output_root,
-            "--python_exe",
-            args.python_exe,
-        ]
-        if args.algorithms is not None:
-            cmd.extend(["--algorithms", args.algorithms])
-        if args.no_evaluate:
-            cmd.append("--no_evaluate")
-        if args.keep_existing:
-            cmd.append("--keep_existing")
-        cmd.extend(args.extra_algorithm_args)
+    if in_process:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        pending = []
+        with ThreadPoolExecutor(max_workers=1) as post_executor:
+            for idx, scene_id in enumerate(scenes, 1):
+                scene_args = argparse.Namespace(
+                    scene=scene_id,
+                    config=args.config,
+                    algorithms=args.algorithms,
+                    output_root=args.output_root,
+                    python_exe=args.python_exe,
+                    no_evaluate=args.no_evaluate,
+                    no_individual_images=False,
+                    keep_existing=args.keep_existing,
+                    extra_algorithm_args=list(args.extra_algorithm_args),
+                )
+                log(f"[BATCH] scene={scene_id} | progress={idx}/{len(scenes)}")
+                try:
+                    future = run_scene(scene_args, executor=post_executor)
+                except Exception as exc:
+                    log(f"[BATCH] scene={scene_id} | error={exc}", "ERROR")
+                    failed.append(scene_id)
+                    continue
+                if future is not None:
+                    pending.append((scene_id, future))
+            for scene_id, future in pending:
+                try:
+                    future.result()
+                except Exception as exc:
+                    log(f"[BATCH] scene={scene_id} | post_error={exc}", "ERROR")
+                    failed.append(scene_id)
+    else:
+        for idx, scene_id in enumerate(scenes, 1):
+            cmd = [
+                args.python_exe,
+                str(ROOT / "run_one.py"),
+                "--scene",
+                scene_id,
+                "--config",
+                args.config,
+                "--output_root",
+                args.output_root,
+                "--python_exe",
+                args.python_exe,
+            ]
+            if args.algorithms is not None:
+                cmd.extend(["--algorithms", args.algorithms])
+            if args.no_evaluate:
+                cmd.append("--no_evaluate")
+            if args.keep_existing:
+                cmd.append("--keep_existing")
+            cmd.extend(args.extra_algorithm_args)
 
-        log(f"[BATCH] scene={scene_id} | progress={idx}/{len(scenes)}")
-        result = subprocess.run(cmd, cwd=ROOT, text=True, check=False)
-        if result.returncode != 0:
-            failed.append(scene_id)
+            log(f"[BATCH] scene={scene_id} | progress={idx}/{len(scenes)}")
+            result = subprocess.run(cmd, cwd=ROOT, text=True, check=False)
+            if result.returncode != 0:
+                failed.append(scene_id)
 
     if failed:
         log(f"[BATCH] failed_scenes={failed}", "ERROR")

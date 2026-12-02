@@ -240,7 +240,7 @@ def build_profile_styles(methods, page_methods=None):
     return styles
 
 
-def parse_args():
+def parse_args(argv=None):
     """Parse args."""
     parser = argparse.ArgumentParser(description="Plot evaluation CSV outputs.")
     parser.add_argument("--metrics_dir", "--metrics-dir", default=os.path.join("results", "metrics"))
@@ -248,7 +248,7 @@ def parse_args():
     parser.add_argument("--repeat-references", action="store_true")
     parser.add_argument("--profile-roi-index", type=int, help="Cyst ROI编号，从1开始")
     parser.add_argument("--profile-target-index", type=int, help="Point target编号，从1开始")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def read_rows(path):
@@ -966,9 +966,9 @@ def _render_lateral_profile_plots(
             )
 
 
-def main():
+def main(argv=None):
     """Run the command-line workflow."""
-    args = parse_args()
+    args = parse_args(argv)
     metrics_dir = resolve(args.metrics_dir)
     meta_path = os.path.join(metrics_dir, "evaluation_meta.json")
     meta = {}

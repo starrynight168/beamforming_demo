@@ -455,7 +455,7 @@ class BeamformerRegressionTests(unittest.TestCase):
         with patch.object(torch.linalg, "solve_ex", side_effect=solve_first_row_fails):
             with self.assertRaises(torch.linalg.LinAlgError):
                 engine(i_data, q_data, angles, t_starts, 1.0)
-        self.assertEqual(solve_calls, [False] * 6)
+        self.assertEqual(solve_calls, [False] * (len(engine._row_batches) * 2))
 
         gpu_i, gpu_q = engine(i_data, q_data, angles, t_starts, 1.0)
         cpu_engine = self.beamformer(mv, options, z=(1.0, 2.0, 3.0), device="cpu")

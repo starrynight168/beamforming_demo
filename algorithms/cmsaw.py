@@ -199,6 +199,21 @@ def cmsaw_weight_from_delayed_data(
         [k > 1 for k, _, _ in aperture_rows], dtype=torch.bool, device=data_device
     ).unsqueeze(1)
 
+    # Group rows by aperture size k so gather/covariance/unique(lengths) run in batches.
+    k_groups_raw = {}
+    for iz, (k, channels, weights) in enumerate(aperture_rows):
+        k_groups_raw.setdefault(k, []).append((iz, channels, weights))
+    k_groups = []
+    for k, entries in k_groups_raw.items():
+        row_idx = torch.tensor([iz for iz, _, _ in entries], dtype=torch.long, device=data_device)
+        if k == n_channels:
+            channels_batch = None
+            weights_batch = entries[0][2].unsqueeze(0)
+        else:
+            channels_batch = torch.stack([ch for _, ch, _ in entries], dim=0)
+            weights_batch = torch.stack([w for _, _, w in entries], dim=0)
+        k_groups.append((k, row_idx, channels_batch, weights_batch))
+
     angle_weights = []
     angle_lengths = []
     for angle_index, angle_data in enumerate(data):
@@ -206,19 +221,19 @@ def cmsaw_weight_from_delayed_data(
         angle_data = angle_data / scale
         sigma = torch.empty((height, width), dtype=torch.float32, device=data_device)
         valid_pixel = torch.empty((height, width), dtype=torch.bool, device=data_device)
-        active_rows = []
+        active_groups = []
         angle_valid = valid_mask[angle_index].to(device=data_device, dtype=torch.bool) if valid_mask is not None else None
-        for iz, (k, channels, weights) in enumerate(aperture_rows):
-            row_data = angle_data[iz]
-            active = (row_data if k == n_channels else row_data.gather(1, channels)) * weights
+        for k, row_idx, channels_batch, weights_batch in k_groups:
+            row_data = angle_data[row_idx]
+            active_group = (row_data if channels_batch is None else row_data.gather(2, channels_batch)) * weights_batch
             if angle_valid is not None:
-                row_valid = angle_valid[iz]
-                active_valid = row_valid if k == n_channels else row_valid.gather(1, channels)
-                valid_pixel[iz] = (active_valid & (weights != 0)).any(dim=1)
+                row_valid = angle_valid[row_idx]
+                active_valid = row_valid if channels_batch is None else row_valid.gather(2, channels_batch)
+                valid_pixel[row_idx] = (active_valid & (weights_batch != 0)).any(dim=2)
             else:
-                valid_pixel[iz] = (active.abs() > 0).any(dim=1)
-            sigma[iz] = torch.std(torch.abs(active), dim=1, unbiased=False)
-            active_rows.append(active)
+                valid_pixel[row_idx] = (active_group.abs() > 0).any(dim=2)
+            sigma[row_idx] = torch.std(torch.abs(active_group), dim=2, unbiased=False)
+            active_groups.append((k, row_idx, active_group))
 
         sigma_prime = torch.zeros_like(sigma)
         adaptive_pixels = valid_pixel & adaptive_rows
@@ -234,52 +249,58 @@ def cmsaw_weight_from_delayed_data(
             device=data_device,
         )
 
-        for iz, active in enumerate(active_rows):
-            k = active.shape[1]
+        for k, row_idx, active_group in active_groups:
             lmax = min(
                 max(min_subarray_len, int(np.floor(k * lmax_ratio))),
                 k,
             )
             min_l = min(min_subarray_len, lmax)
-            lengths = (
-                torch.floor(sigma_prime[iz] * lmax)
+            sigma_group = sigma_prime[row_idx]
+            lengths_group = (
+                torch.floor(sigma_group * lmax)
                 .long()
-                .clamp(
-                    min_l,
-                    lmax,
-                )
+                .clamp(min_l, lmax)
             )
-            length_map[iz] = lengths.to(torch.int16)
-            coherent = torch.abs(active.sum(dim=1)).square()
-            total = k * torch.abs(active).square().sum(dim=1)
+            length_map[row_idx] = lengths_group.to(torch.int16)
+            coherent = torch.abs(active_group.sum(dim=2)).square()
+            total = k * torch.abs(active_group).square().sum(dim=2)
             coherence = (coherent / (total + 1e-12)).clamp(0, 1)
-            delta = torch.pow(coherence + 1e-12, sigma_prime[iz]) * delta_max
+            delta_group = torch.pow(coherence + 1e-12, sigma_group) * delta_max
 
-            for length_tensor in torch.unique(lengths):
+            for length_tensor in torch.unique(lengths_group):
                 length = int(length_tensor.item())
-                columns = torch.where(lengths == length)[0]
+                r_idx, c_idx = torch.where(lengths_group == length)
+                target_rows = row_idx[r_idx]
                 if length < 2:
                     # Spatial covariance requires at least a 2x2 subarray; keep neutral gain on valid pixels.
-                    weight[iz, columns] = valid_pixel[iz, columns].to(weight.dtype)
+                    weight[target_rows, c_idx] = valid_pixel[target_rows, c_idx].to(weight.dtype)
                     continue
-                subset = active[columns]
-                sub = subset.unfold(1, length, 1).transpose(1, 2)
-                covariance = sub @ sub.mH / float(k - length + 1)
-                transpose = covariance.transpose(-2, -1)
-                rotary = 0.25 * (
-                    covariance
-                    + transpose.flip(-2)
-                    + covariance.flip((-2, -1))
-                    + transpose.flip(-1)
-                )
-                diagonal = torch.diag_embed(
-                    torch.diagonal(rotary, dim1=-2, dim2=-1),
-                )
-                matrix = rotary - delta[columns, None, None] * diagonal
-                weight[iz, columns] = matrix.mean(dim=(-2, -1)).abs() / (
-                    matrix.std(dim=(-2, -1), unbiased=False) + 1e-12
-                )
-            weight[iz] = torch.where(valid_pixel[iz], weight[iz], torch.zeros_like(weight[iz]))
+                subset_all = active_group[r_idx, c_idx]
+                delta_all = delta_group[r_idx, c_idx]
+                chunk_pixels = max(256, (64 * 1024**2) // max(1, length * length * 32))
+                for start in range(0, subset_all.shape[0], chunk_pixels):
+                    stop = min(start + chunk_pixels, subset_all.shape[0])
+                    subset = subset_all[start:stop]
+                    sub = subset.unfold(1, length, 1).transpose(1, 2)
+                    covariance = sub @ sub.mH / float(k - length + 1)
+                    transpose = covariance.transpose(-2, -1)
+                    rotary = 0.25 * (
+                        covariance
+                        + transpose.flip(-2)
+                        + covariance.flip((-2, -1))
+                        + transpose.flip(-1)
+                    )
+                    diagonal = torch.diag_embed(
+                        torch.diagonal(rotary, dim1=-2, dim2=-1),
+                    )
+                    matrix = rotary - delta_all[start:stop, None, None] * diagonal
+                    weight[target_rows[start:stop], c_idx[start:stop]] = (
+                        matrix.mean(dim=(-2, -1)).abs()
+                        / (matrix.std(dim=(-2, -1), unbiased=False) + 1e-12)
+                    )
+            weight[row_idx] = torch.where(
+                valid_pixel[row_idx], weight[row_idx], torch.zeros_like(weight[row_idx])
+            )
 
         if clip_percentile < 100:
             positive = weight[adaptive_pixels & (weight > 0)]
