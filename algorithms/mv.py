@@ -161,7 +161,7 @@ class RowDynamicMVBeamformerIQ:
         self._covariance_windows = {
             row["aperture_size"]: row["window"] for row in self.row_cache
         }
-        self._row_batches = self._build_row_batches()
+        self._row_batches = self._build_row_batches() if self.mv_axis == "rx" else ()
 
     def _build_row_batches(self):
         batches = []

@@ -31,6 +31,7 @@ def parse_args():
     parser.add_argument("--output_root", "--output-root", default="results")
     parser.add_argument("--python_exe", "--python-exe", default=sys.executable)
     parser.add_argument("--no_evaluate", "--no-evaluate", action="store_true", default=False)
+    parser.add_argument("--no_individual_images", "--no-individual-images", action="store_true", default=False)
     parser.add_argument("--keep_existing", "--keep-existing", action="store_true", default=False)
     args, extra_algorithm_args = parser.parse_known_args()
     args.extra_algorithm_args = extra_algorithm_args
@@ -75,7 +76,7 @@ def main():
                     output_root=args.output_root,
                     python_exe=args.python_exe,
                     no_evaluate=args.no_evaluate,
-                    no_individual_images=False,
+                    no_individual_images=args.no_individual_images,
                     keep_existing=args.keep_existing,
                     extra_algorithm_args=list(args.extra_algorithm_args),
                 )
@@ -112,6 +113,8 @@ def main():
                 cmd.extend(["--algorithms", args.algorithms])
             if args.no_evaluate:
                 cmd.append("--no_evaluate")
+            if args.no_individual_images:
+                cmd.append("--no_individual_images")
             if args.keep_existing:
                 cmd.append("--keep_existing")
             cmd.extend(args.extra_algorithm_args)

@@ -14,7 +14,10 @@ from __future__ import annotations
 import functools
 import math
 import re
+import threading
 import unicodedata
+
+PLOT_LOCK = threading.RLock()
 import uuid
 import warnings
 from collections.abc import Iterator, Sequence

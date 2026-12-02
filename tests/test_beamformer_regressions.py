@@ -849,6 +849,51 @@ class BeamformerRegressionTests(unittest.TestCase):
         torch.testing.assert_close(weights, expected)
         torch.testing.assert_close(lengths, expected_lengths)
 
+    def test_tx_mv_skips_rx_batch_construction_and_cmsaw_keeps_per_row_full_aperture_weights(self):
+        options = self.options(mv, mv_axis="tx")
+        bf = self.beamformer(mv, options, z=(1.0, 2.0, 3.0), device="cpu")
+        self.assertEqual(bf._row_batches, ())
+
+        z = np.array([0.01, 0.02], dtype=np.float32)
+        x = np.linspace(-0.0005, 0.0005, 3, dtype=np.float32)
+        data = torch.arange(1, 2 * 3 * 4 + 1, dtype=torch.float32).reshape(1, 2, 3, 4).to(torch.complex64)
+        ch = torch.arange(4).unsqueeze(0).expand(3, 4)
+        rows_full = [
+            (4, None, torch.tensor([1.0, 1.0, 1.0, 1.0])),
+            (4, None, torch.tensor([0.2, 0.8, 0.8, 0.2])),
+        ]
+        rows_gathered = [
+            (4, ch, torch.tensor([[1.0, 1.0, 1.0, 1.0]])),
+            (4, ch, torch.tensor([[0.2, 0.8, 0.8, 0.2]])),
+        ]
+        actual = cmsaw.cmsaw_weight_from_delayed_data(
+            data, z, x, 0.0003, 0.5, False, "rect", 0.5, 2, 0.8, 1.0, 100.0, aperture_rows=rows_full
+        )
+        expected = cmsaw.cmsaw_weight_from_delayed_data(
+            data, z, x, 0.0003, 0.5, False, "rect", 0.5, 2, 0.8, 1.0, 100.0, aperture_rows=rows_gathered
+        )
+        torch.testing.assert_close(actual, expected)
+
+    def test_h5_cache_validates_sample_idx_type_and_run_all_parses_no_individual_images(self):
+        import run_all
+
+        with patch("sys.argv", ["run_all.py", "--no-individual-images"]):
+            parsed = run_all.parse_args()
+        self.assertTrue(parsed.no_individual_images)
+        self.assertEqual(parsed.extra_algorithm_args, [])
+
+        with tempfile.TemporaryDirectory() as directory:
+            h5_path = Path(directory) / "sample.h5"
+            h5_path.write_bytes(b"placeholder")
+            stat = h5_path.stat()
+            cache_key = (str(h5_path.resolve()), 0, "iq", False, stat.st_mtime_ns, stat.st_size)
+            sentinel = object()
+            with patch.dict(common._H5_SAMPLE_CACHE, {cache_key: sentinel}, clear=True):
+                self.assertIs(common.load_from_h5(h5_path, 0, signal_domain="iq", load_gt=False), sentinel)
+                for bad_idx in (False, 0.9, -1):
+                    with self.subTest(bad_idx=bad_idx), self.assertRaises((TypeError, IndexError)):
+                        common.load_from_h5(h5_path, bad_idx, signal_domain="iq", load_gt=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,11 +32,12 @@ from algorithms.shared_core.common import (
     validate_db_output,
 )
 from evaluation.context import display_target_paths, load_picmus_context
-from shared_core.cli_logging import log
+from shared_core.cli_logging import log, scene_logging_context
 from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.plot_style import (
     DIAGNOSTIC,
     FONT_SIZE,
+    PLOT_LOCK,
     apply_style,
     draw_bmode,
     save_figure,
@@ -84,34 +85,9 @@ def _use_in_process(args):
     )
 
 
-@contextmanager
-def _in_process_env(*, scene_summary=False, seen_details=None):
-    previous_summary = os.environ.get("BEAMFORMING_SCENE_SUMMARY")
-    previous_seen = os.environ.get("BEAMFORMING_SEEN_DETAILS")
-    try:
-        if scene_summary:
-            os.environ["BEAMFORMING_SCENE_SUMMARY"] = "1"
-        else:
-            os.environ.pop("BEAMFORMING_SCENE_SUMMARY", None)
-        if seen_details is not None:
-            os.environ["BEAMFORMING_SEEN_DETAILS"] = json.dumps(seen_details, ensure_ascii=False)
-        else:
-            os.environ.pop("BEAMFORMING_SEEN_DETAILS", None)
-        yield
-    finally:
-        if previous_summary is None:
-            os.environ.pop("BEAMFORMING_SCENE_SUMMARY", None)
-        else:
-            os.environ["BEAMFORMING_SCENE_SUMMARY"] = previous_summary
-        if previous_seen is None:
-            os.environ.pop("BEAMFORMING_SEEN_DETAILS", None)
-        else:
-            os.environ["BEAMFORMING_SEEN_DETAILS"] = previous_seen
-
-
 def _run_module_in_process(module_name, argv, *, scene_summary=False, seen_details=None):
     module = importlib.import_module(module_name)
-    with _in_process_env(scene_summary=scene_summary, seen_details=seen_details):
+    with scene_logging_context(scene_summary=scene_summary, seen_details=seen_details):
         try:
             module.main(argv=argv)
         except SystemExit as exc:
@@ -561,7 +537,8 @@ def run_evaluation(args, config, scene, scene_dir, comparison_path):
             str(params["dr"]),
         ]
         if _use_in_process(args):
-            result = _run_module_in_process("evaluation.plot_metrics", plot_cmd[3:])
+            with PLOT_LOCK:
+                result = _run_module_in_process("evaluation.plot_metrics", plot_cmd[3:])
         else:
             result = run_subprocess(plot_cmd)
         if result.returncode != 0:
@@ -659,7 +636,9 @@ def run_scene(args, *, executor=None):
         details = read_run_details(algorithm_log, log_offset)
         remember_run_details(seen_details, method, details)
 
-    def _finalize():
+    beamforming_elapsed = time.time() - start_all
+
+    def _finalize(beamforming_sec):
         params = merge_common_params(config)
         dr = float(params["dr"])
         extent_mm, gt = load_grid_and_gt(
@@ -717,18 +696,19 @@ def run_scene(args, *, executor=None):
         comparison = np.stack(images, axis=0)
         comparison_path = scene_dir / "comparison.npy"
         np.save(comparison_path, comparison)
-        save_comparison(images, titles, extent_mm, scene_dir / "comparison.png", dr)
-        individual_dir = None
-        if not args.no_individual_images:
-            individual_dir = scene_dir / "individual_images"
-            save_individual_images(
-                images,
-                titles,
-                image_names,
-                extent_mm,
-                individual_dir,
-                dr,
-            )
+        with PLOT_LOCK:
+            save_comparison(images, titles, extent_mm, scene_dir / "comparison.png", dr)
+            individual_dir = None
+            if not args.no_individual_images:
+                individual_dir = scene_dir / "individual_images"
+                save_individual_images(
+                    images,
+                    titles,
+                    image_names,
+                    extent_mm,
+                    individual_dir,
+                    dr,
+                )
 
         run_params = {
             "scene": scene,
@@ -752,7 +732,7 @@ def run_scene(args, *, executor=None):
                 )
                 for method in methods
             },
-            "runtime_sec": time.time() - start_all,
+            "runtime_sec": beamforming_sec,
             "output": {"methods": ",".join(methods)},
         }
         with open(scene_dir / "run_params.json", "w", encoding="utf-8") as f:
@@ -770,8 +750,8 @@ def run_scene(args, *, executor=None):
             log(f"[OUTPUT] individual images={individual_dir}", path=log_path)
 
     if executor is not None:
-        return executor.submit(_finalize)
-    _finalize()
+        return executor.submit(_finalize, beamforming_elapsed)
+    _finalize(beamforming_elapsed)
     return None
 
 

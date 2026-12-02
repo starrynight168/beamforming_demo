@@ -17,6 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import threading
 import yaml
 from matplotlib import patches
 from matplotlib.gridspec import GridSpec
@@ -30,7 +31,8 @@ from shared_core.images import (
     to_db,
     to_envelope,
 )
-from shared_core.cli_logging import log
+from shared_core.cli_logging import get_seen_details, is_scene_summary, log
+from shared_core.plot_style import PLOT_LOCK
 from algorithms.shared_core.run_logging import format_command, show_run_details
 from shared_core.geometry import image_extent_mm
 from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
@@ -316,20 +318,27 @@ def ground_truth_db(hf, sample_idx, signal_domain=None):
 
 _H5_SAMPLE_CACHE = {}
 _H5_SAMPLE_CACHE_MAX = 2
+_H5_SAMPLE_CACHE_LOCK = threading.Lock()
 
 
 def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
+    if isinstance(sample_idx, bool) or not isinstance(sample_idx, (int, np.integer)):
+        raise TypeError(f"sample_idx must be an integer, got {type(sample_idx).__name__}")
+    sample_idx = int(sample_idx)
+    if sample_idx < 0:
+        raise IndexError(f"sample_idx={sample_idx} must be nonnegative")
     resolved = Path(h5_path).resolve()
     stat = resolved.stat()
     cache_key = (
         str(resolved),
-        int(sample_idx),
+        sample_idx,
         str(signal_domain),
         bool(load_gt),
         stat.st_mtime_ns,
         stat.st_size,
     )
-    cached = _H5_SAMPLE_CACHE.get(cache_key)
+    with _H5_SAMPLE_CACHE_LOCK:
+        cached = _H5_SAMPLE_CACHE.get(cache_key)
     if cached is not None:
         return cached
     with h5py.File(h5_path, "r") as hf:
@@ -398,9 +407,10 @@ def load_from_h5(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=True):
             signal_domain=signal_domain,
             input_scale=values["scale"],
         )
-        if len(_H5_SAMPLE_CACHE) >= _H5_SAMPLE_CACHE_MAX:
-            _H5_SAMPLE_CACHE.pop(next(iter(_H5_SAMPLE_CACHE)))
-        _H5_SAMPLE_CACHE[cache_key] = sample
+        with _H5_SAMPLE_CACHE_LOCK:
+            if len(_H5_SAMPLE_CACHE) >= _H5_SAMPLE_CACHE_MAX:
+                _H5_SAMPLE_CACHE.pop(next(iter(_H5_SAMPLE_CACHE)))
+            _H5_SAMPLE_CACHE[cache_key] = sample
         return sample
 
 
@@ -718,14 +728,15 @@ def save_algorithm_result(
     method_dir.mkdir(parents=True, exist_ok=True)
     image_path = method_dir / f"{method_name}.npy"
     np.save(image_path, np.asarray(image_db, dtype=np.float32))
-    save_figure(
-        image_db,
-        input_data.extent_mm,
-        method_dir / f"{method_name}.png",
-        title,
-        dr=args.dr,
-        method_name=method_name,
-    )
+    with PLOT_LOCK:
+        save_figure(
+            image_db,
+            input_data.extent_mm,
+            method_dir / f"{method_name}.png",
+            title,
+            dr=args.dr,
+            method_name=method_name,
+        )
     sample = input_data.sample
     if getattr(args, "save_envelope", False) and linear_envelope is not None:
         envelope = np.asarray(linear_envelope, dtype=np.float32) * sample.input_scale
@@ -733,15 +744,16 @@ def save_algorithm_result(
     if sample.has_gt and args.save_gt:
         with h5py.File(resolve_project_path(args.h5_path, PROJECT_ROOT), "r") as hf:
             gt_db = ground_truth_db(hf, args.h5_sample_idx, signal_domain=args.signal_domain)
-        save_comparison_figure(
-            image_db,
-            gt_db,
-            input_data.extent_mm,
-            method_dir / f"{method_name}_comparison.png",
-            title,
-            dr=args.dr,
-            method_name=method_name,
-        )
+        with PLOT_LOCK:
+            save_comparison_figure(
+                image_db,
+                gt_db,
+                input_data.extent_mm,
+                method_dir / f"{method_name}_comparison.png",
+                title,
+                dr=args.dr,
+                method_name=method_name,
+            )
     for suffix, values in (extra_arrays or {}).items():
         np.save(method_dir / f"{method_name}_{suffix}.npy", np.asarray(values))
     params = {**vars(args), "method": method_name, "runtime_sec": float(runtime_sec)}
@@ -802,7 +814,7 @@ def log_beamforming_start(method_name, args, device, sample, angles, t0, compute
     if device_info.startswith("cuda"):
         memory = torch.cuda.get_device_properties(device).total_memory / 1e9
         device_info = f"{device_info} ({memory:.1f} GB)"
-    nested = os.environ.get("BEAMFORMING_SCENE_SUMMARY") == "1"
+    nested = is_scene_summary()
     if not nested:
         log(f"[COMMAND] {format_command(sys.orig_argv)}", path=path, console=False)
     log(
@@ -828,7 +840,7 @@ def log_beamforming_start(method_name, args, device, sample, angles, t0, compute
     if fields:
         log("[PARAMETERS] " + " | ".join(fields), path=path, console=not nested)
     if nested:
-        seen = json.loads(os.environ.get("BEAMFORMING_SEEN_DETAILS", "{}"))
+        seen = get_seen_details()
         show_run_details(
             {"device": device_info, "depth": internal, "signal": signal, "parameters": fields},
             seen,

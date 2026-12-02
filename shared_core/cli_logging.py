@@ -1,9 +1,41 @@
-import os
 import builtins
+import json
+import os
 import re
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+
+_SCENE_SUMMARY_CTX: ContextVar[bool | None] = ContextVar("beamforming_scene_summary", default=None)
+_SEEN_DETAILS_CTX: ContextVar[str | None] = ContextVar("beamforming_seen_details", default=None)
+
+
+def is_scene_summary() -> bool:
+    ctx = _SCENE_SUMMARY_CTX.get()
+    if ctx is not None:
+        return ctx
+    return os.environ.get("BEAMFORMING_SCENE_SUMMARY") == "1"
+
+
+def get_seen_details() -> dict:
+    ctx = _SEEN_DETAILS_CTX.get()
+    raw = ctx if ctx is not None else os.environ.get("BEAMFORMING_SEEN_DETAILS", "{}")
+    return json.loads(raw)
+
+
+@contextmanager
+def scene_logging_context(*, scene_summary: bool = False, seen_details: dict | None = None):
+    summary_token = _SCENE_SUMMARY_CTX.set(bool(scene_summary))
+    seen_token = _SEEN_DETAILS_CTX.set(
+        json.dumps(seen_details, ensure_ascii=False) if seen_details is not None else "{}"
+    )
+    try:
+        yield
+    finally:
+        _SCENE_SUMMARY_CTX.reset(summary_token)
+        _SEEN_DETAILS_CTX.reset(seen_token)
 
 
 _LEVEL_COLORS = {

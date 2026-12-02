@@ -39,7 +39,7 @@ from evaluation.metrics import (
     standard_speckle_quality,
     target_resolution,
 )
-from shared_core.cli_logging import log
+from shared_core.cli_logging import is_scene_summary, log
 from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
 from shared_core.images import db_to_display
 from shared_core.paths import relative_path
@@ -488,7 +488,7 @@ def main(extra_metadata=None, argv=None):
     algorithm_sampling = recorded_algorithm_sampling(comparison_path, h5_path, args.h5_sample_idx, signal_domain)
     log(f"[EVAL] H5={h5_path} | frame={args.h5_sample_idx} | domain={signal_domain}", path=log_path)
     log(f"[NORMALIZATION] input_peak_db={peaks.tolist()} | output_peak_db=0", path=log_path)
-    standalone = os.environ.get("BEAMFORMING_SCENE_SUMMARY") != "1"
+    standalone = not is_scene_summary()
     log(f"[GRID] {format_grid(grid)}", path=log_path, console=standalone)
     if reference:
         log(
