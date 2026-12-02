@@ -644,14 +644,17 @@ class AlgorithmAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             h5_path = root / "input.h5"
-            h5_path.write_bytes(b"input")
+            with h5py.File(h5_path, "w") as hf:
+                hf["z_grid"] = [1.0, 2.0]
+                hf["x_grid"] = [0.0, 1.0]
             scene = {"id": "smoke", "h5_path": str(h5_path), "sample_idx": 0}
             config = {
                 "params": {},
                 "algorithm_params": {"das": {}},
             }
             scene_dir = root / "scene"
-            scene_dir.mkdir()
+            (scene_dir / "das").mkdir(parents=True)
+            np.save(scene_dir / "das" / "das.npy", [[0, -5], [-10, -20]])
             signature = result_cache_signature(h5_path, "das", {})
             (scene_dir / "run_params.json").write_text(
                 json.dumps(
@@ -686,27 +689,49 @@ class AlgorithmAuditTests(unittest.TestCase):
                 can_reuse_existing(scene_dir, config, scene, "das", args)[0]
             )
 
+    def test_algorithm_command_rejects_scene_overrides(self):
+        from run_one import build_algorithm_cmd
+
+        scene = {"id": "smoke", "h5_path": "input.h5", "sample_idx": 0}
+        for extra in (["--h5-sample-idx", "1"], ["--h5_path=other.h5"], ["--output-d", "other"]):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "不能覆盖场景设置"):
+                build_algorithm_cmd(SimpleNamespace(extra_algorithm_args=extra), {}, scene, "das", Path("out"))
+        for option in ("h5_sample_idx", "output-dir", "signal_domain", "dr"):
+            config = {"algorithm_params": {"das": {option: 1}}}
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "不能覆盖场景设置"):
+                build_algorithm_cmd(SimpleNamespace(extra_algorithm_args=[]), config, scene, "das", Path("out"))
+
     def test_runner_cache_requires_requested_envelope_and_valid_manifest(self):
         from algorithms.shared_core.common import merge_common_params
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             h5_path = root / "input.h5"
-            h5_path.write_bytes(b"input")
-            method_params = {"save_envelope": True}
+            with h5py.File(h5_path, "w") as hf:
+                hf["z_grid"] = [1.0, 2.0]
+                hf["x_grid"] = [0.0, 1.0]
+            method_params = {}
             config = {"algorithm_params": {"das": method_params}}
             scene = {"id": "scene", "h5_path": str(h5_path), "sample_idx": 0}
             (root / "das").mkdir()
-            args = argparse.Namespace(extra_algorithm_args=[])
+            np.save(root / "das" / "das.npy", [[0, -5], [-10, -20]])
+            args = argparse.Namespace(extra_algorithm_args=["--save-envelope"])
             manifest = root / "run_params.json"
             manifest.write_text(json.dumps({
                 "scene": scene, "params": merge_common_params(config),
                 "algorithm_params": {"das": method_params},
+                "extra_algorithm_args": args.extra_algorithm_args,
                 "cache_signatures": {"das": result_cache_signature(h5_path, "das", method_params)},
             }), encoding="utf-8")
             self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
             np.save(root / "das" / "das_envelope.npy", np.ones((2, 2)))
             self.assertTrue(can_reuse_existing(root, config, scene, "das", args)[0])
+            np.save(root / "das" / "das_envelope.npy", np.full((2, 2), np.nan))
+            self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
+            np.save(root / "das" / "das_envelope.npy", np.ones((2, 2)))
+            (root / "das" / "das.npy").write_bytes(b"broken")
+            self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
+            np.save(root / "das" / "das.npy", [[0, -5], [-10, -20]])
             manifest.write_text("[]", encoding="utf-8")
             self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
 
@@ -714,7 +739,9 @@ class AlgorithmAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             h5_path = root / "input.h5"
-            h5_path.write_bytes(b"input")
+            with h5py.File(h5_path, "w") as hf:
+                hf["z_grid"] = [1.0, 2.0]
+                hf["x_grid"] = [0.0, 1.0]
             config = {
                 "algorithms": ["das"],
                 "params": {
@@ -736,7 +763,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
             scene_dir = root / "scene"
             scene_dir.mkdir()
-            (scene_dir / "das.npy").write_bytes(b"output")
+            np.save(scene_dir / "das.npy", [[0, -5], [-10, -20]])
             (scene_dir / "params.json").write_text(
                 json.dumps(
                     {

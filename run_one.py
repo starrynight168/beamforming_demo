@@ -30,6 +30,7 @@ from algorithms.shared_core.common import (
     parse_depth_subdivisions,
     result_cache_signature,
     validate_db_output,
+    validate_cached_outputs,
 )
 from evaluation.context import display_target_paths, load_picmus_context
 from shared_core.cli_logging import log, scene_logging_context
@@ -243,6 +244,13 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
     """Build algorithm cmd."""
     params = merge_common_params(config)
     method_params = algorithm_params(config, algorithm)
+    scene_options = {"h5_path", "h5_sample_idx", "output_dir", "signal_domain", "dr"}
+    cli_options = (arg[2:].partition("=")[0] for arg in args.extra_algorithm_args if arg.startswith("--"))
+    options = [*method_params, *cli_options]
+    for option in options:
+        name = option.replace("-", "_")
+        if name and any(reserved.startswith(name) for reserved in scene_options):
+            raise ValueError(f"算法参数 --{option} 不能覆盖场景设置，请修改运行配置或使用对应的运行参数")
     module = f"algorithms.{algorithm}"
 
     cmd = [
@@ -449,7 +457,7 @@ def save_individual_images(images, titles, image_names, extent_mm, output_dir, d
         replace_file_set(staged_dir, output_dir, generated, managed)
 
 
-def can_reuse_existing(scene_dir, config, scene, method, args):
+def can_reuse_existing(scene_dir, config, scene, method, args, *, expected_shape=None):
     """Execute can reuse existing."""
     params_path = scene_dir / "run_params.json"
     if not params_path.exists():
@@ -467,10 +475,12 @@ def can_reuse_existing(scene_dir, config, scene, method, args):
         return False, "invalid run_params.json"
 
     method_params = algorithm_params(config, method)
-    if (method_params.get("save_envelope") or "--save_envelope" in args.extra_algorithm_args) and not (
-        scene_dir / method / f"{method}_envelope.npy"
-    ).is_file():
-        return False, "missing requested envelope file"
+    save_envelope = any(
+        name.replace("-", "_") == "save_envelope" and enabled for name, enabled in method_params.items()
+    ) or any(
+        arg.startswith("--") and len(arg) > 2 and "save_envelope".startswith(arg[2:].replace("-", "_"))
+        for arg in args.extra_algorithm_args
+    )
 
     expected = {
         "scene": scene,
@@ -492,6 +502,13 @@ def can_reuse_existing(scene_dir, config, scene, method, args):
     }
     if actual != expected:
         return False, "existing result parameters differ from the request"
+    try:
+        validate_cached_outputs(
+            scene_dir / method / f"{method}.npy", resolve_path(scene["h5_path"]),
+            save_envelope=save_envelope, expected_shape=expected_shape,
+        )
+    except (OSError, EOFError, ValueError, TypeError, KeyError, FloatingPointError) as exc:
+        return False, f"invalid cached output: {exc}"
     return True, "parameters match"
 
 
@@ -571,6 +588,8 @@ def run_scene(args, *, executor=None):
     signal_domain = config["params"]["signal_domain"]
     if depth_override is not None:
         config["params"]["depth_subdivisions_by_domain"][signal_domain] = depth_override
+    scene_dir = resolve_path(args.output_root) / scene["id"]
+    commands = {method: build_algorithm_cmd(args, config, scene, method, scene_dir) for method in methods}
     evaluation_context = (
         load_picmus_context(
             resolve_path(scene["h5_path"]), scene["sample_idx"], signal_domain=signal_domain
@@ -579,12 +598,12 @@ def run_scene(args, *, executor=None):
     )
     has_gt = scene_has_gt(scene, signal_domain)
     labels = validate_algorithm_labels(config, methods, has_gt)
-    scene_dir = resolve_path(args.output_root) / scene["id"]
     scene_dir.mkdir(parents=True, exist_ok=True)
     log_path = scene_dir / "run.log"
     with h5py.File(resolve_path(scene["h5_path"]), "r") as hf:
         x_grid, z_grid = hf["x_grid"][:], hf["z_grid"][:]
     grid = grid_metadata(x_grid, z_grid)
+    expected_shape = (z_grid.size, x_grid.size)
     log(f"[SCENE] id={scene['id']} | h5={resolve_path(scene['h5_path'])} | domain={signal_domain} | frame={scene['sample_idx']}", path=log_path)
     log(f"[GRID] {format_grid(grid)}", path=log_path)
     algorithms_started = time.perf_counter()
@@ -593,7 +612,7 @@ def run_scene(args, *, executor=None):
     for method in methods:
         expected = scene_dir / method / f"{method}.npy"
         algorithm_log = expected.with_name("algorithm.log")
-        cmd = build_algorithm_cmd(args, config, scene, method, scene_dir)
+        cmd = commands[method]
         command_line = format_command(cmd)
         print(flush=True)
         if args.keep_existing and expected.exists():
@@ -603,6 +622,7 @@ def run_scene(args, *, executor=None):
                 scene,
                 method,
                 args,
+                expected_shape=expected_shape,
             )
             if reusable:
                 details = read_run_details(algorithm_log)
@@ -651,8 +671,6 @@ def run_scene(args, *, executor=None):
             has_gt,
             signal_domain=params["signal_domain"],
         )
-        expected_shape = (z_grid.size, x_grid.size)
-
         images = []
         titles = []
         image_names = []

@@ -59,7 +59,9 @@ class ResultCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             h5_path = root / "input.h5"
-            h5_path.write_bytes(b"first")
+            with h5py.File(h5_path, "w") as hf:
+                hf["z_grid"] = [1.0, 2.0]
+                hf["x_grid"] = [0.0, 1.0]
             artifact_path = root / "dependency.bin"
             artifact_path.write_bytes(b"data-v1")
             scene = {"id": "custom", "h5_path": str(h5_path), "sample_idx": 0}
@@ -86,6 +88,8 @@ class ResultCacheTests(unittest.TestCase):
             }
             (root / "run_params.json").write_text(json.dumps(previous), encoding="utf-8")
             args = SimpleNamespace(extra_algorithm_args=[])
+            (root / "das").mkdir()
+            np.save(root / "das" / "das.npy", [[0, -5], [-10, -20]])
 
             self.assertTrue(
                 can_reuse_existing(root, config, scene, "das", args)[0]
@@ -133,7 +137,9 @@ class ResultCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             h5_path = root / "input.h5"
-            h5_path.write_bytes(b"input")
+            with h5py.File(h5_path, "w") as hf:
+                hf["z_grid"] = [1.0, 2.0]
+                hf["x_grid"] = [0.0, 1.0]
             scene = {"id": "case", "h5_path": str(h5_path), "sample_idx": 0}
             config = {
                 "algorithms": ["das"],
@@ -143,7 +149,7 @@ class ResultCacheTests(unittest.TestCase):
             }
             config_path = root / "config.yaml"
             config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-            (root / "das.npy").write_bytes(b"output")
+            np.save(root / "das.npy", [[0, -5], [-10, -20]])
             params = {
                 **config["params"],
                 **config["algorithm_params"]["das"],
@@ -159,6 +165,9 @@ class ResultCacheTests(unittest.TestCase):
             params_path.write_text(json.dumps(params), encoding="utf-8")
 
             self.assertTrue(can_reuse_flat_result(config_path, root, "das"))
+            np.save(root / "das.npy", np.zeros((3, 3)))
+            self.assertFalse(can_reuse_flat_result(config_path, root, "das"))
+            np.save(root / "das.npy", [[0, -5], [-10, -20]])
             params.pop("cache_signature")
             params_path.write_text(json.dumps(params), encoding="utf-8")
             self.assertFalse(can_reuse_flat_result(config_path, root, "das"))

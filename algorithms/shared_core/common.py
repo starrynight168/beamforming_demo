@@ -336,12 +336,13 @@ def _load_cached_sample(h5_path, sample_idx=0, signal_domain="iq", *, load_gt=Tr
         bool(load_gt),
         stat.st_mtime_ns,
         stat.st_size,
+        stat.st_ino,
     )
     with _H5_SAMPLE_CACHE_LOCK:
         cached = _H5_SAMPLE_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    with h5py.File(h5_path, "r") as hf:
+    with h5py.File(resolved, "r") as hf:
         values = load_input_from_h5(hf, sample_idx, domain=signal_domain)
         i_data, q_data, fs = values["real"], values["imag"], values["fs"]
         angles, t0_vec = values["angles"].astype(np.float32), values["t0"].astype(np.float32)
@@ -888,6 +889,24 @@ def validate_db_output(image, expected_shape, method_name="algorithm"):
     return image.astype(np.float32, copy=False)
 
 
+def validate_cached_outputs(image_path, h5_path, *, save_envelope=False, expected_shape=None):
+    if expected_shape is None:
+        with h5py.File(h5_path, "r") as hf:
+            expected_shape = (hf["z_grid"].size, hf["x_grid"].size)
+    with image_path.open("rb") as stream:
+        image = np.lib.format.read_array(stream, allow_pickle=False)
+    if image.dtype.kind not in "iuf":
+        raise ValueError(f"{image_path.name} must contain real numbers")
+    validate_db_output(image, expected_shape, image_path.stem)
+    if save_envelope:
+        path = image_path.with_name(f"{image_path.stem}_envelope.npy")
+        with path.open("rb") as stream:
+            envelope = np.lib.format.read_array(stream, allow_pickle=False)
+        if (envelope.shape != expected_shape or envelope.dtype.kind not in "iuf"
+                or not np.isfinite(envelope).all() or np.any(envelope < 0)):
+            raise ValueError(f"{path.name} must contain a finite nonnegative envelope of shape {expected_shape}")
+
+
 def parse_selected_angles(angles, select_str):
     angles = np.asarray(angles)
     if angles.ndim != 1 or len(angles) == 0:
@@ -1030,11 +1049,12 @@ def write_params(path, params):
 def result_cache_signature(h5_path, method_name, parameters=None, *, extra_args=()):
     input_path = Path(resolve_project_path(h5_path, PROJECT_ROOT)).resolve(strict=True)
     input_stat = input_path.stat()
-    effective_parameters = dict(parameters or {})
+    effective_parameters = {name.replace("-", "_"): value for name, value in (parameters or {}).items()}
     for index, argument in enumerate(extra_args):
         if not argument.startswith("--"):
             continue
         name, separator, value = argument[2:].partition("=")
+        name = name.replace("-", "_")
         if separator:
             effective_parameters[name] = value
         elif index + 1 < len(extra_args) and not extra_args[index + 1].startswith("--"):

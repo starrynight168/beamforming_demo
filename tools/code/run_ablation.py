@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from algorithms.shared_core.common import algorithm_depth_sampling_mode, result_cache_signature
+from algorithms.shared_core.common import algorithm_depth_sampling_mode, result_cache_signature, validate_cached_outputs
 from algorithms.shared_core.registry import algorithm_metadata
 from evaluation.context import load_picmus_context
 from tools.shared.workflow_common import (
@@ -463,7 +463,8 @@ def can_reuse_flat_result(config_path, scene_dir, algorithm):
     if not isinstance(actual, dict):
         return False
     expected = dict(config.get("params", {}) or {})
-    expected.update((config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {})
+    method_params = (config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {}
+    expected.update({name.replace("-", "_"): value for name, value in method_params.items()})
     domain = expected.get("signal_domain", actual.get("signal_domain", "iq"))
     if algorithm_metadata(algorithm).get("supports_depth_subdivisions"):
         mode = algorithm_depth_sampling_mode(algorithm, domain, expected)
@@ -472,8 +473,6 @@ def can_reuse_flat_result(config_path, scene_dir, algorithm):
     expected.pop("depth_subdivisions_by_domain", None)
     if "select_angles" in expected and expected["select_angles"] is not None:
         expected["select_angles"] = str(expected["select_angles"])
-    if expected.get("save_envelope") and not (scene_dir / f"{algorithm}_envelope.npy").is_file():
-        return False
     scene = (config.get("scenes", []) or [{}])[0]
     expected["h5_path"] = str((ROOT / scene.get("h5_path", "")).resolve())
     expected["h5_sample_idx"] = int(scene.get("sample_idx", 0))
@@ -484,9 +483,15 @@ def can_reuse_flat_result(config_path, scene_dir, algorithm):
     expected["cache_signature"] = result_cache_signature(
         h5_path,
         algorithm,
-        (config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {},
+        method_params,
     )
-    return all(actual.get(name) == value for name, value in expected.items())
+    if not all(actual.get(name) == value for name, value in expected.items()):
+        return False
+    try:
+        validate_cached_outputs(output_path, h5_path, save_envelope=expected.get("save_envelope", False))
+    except (OSError, EOFError, ValueError, TypeError, KeyError, FloatingPointError):
+        return False
+    return True
 
 
 def find_matching_ablation_run(output_root, expected_configs):

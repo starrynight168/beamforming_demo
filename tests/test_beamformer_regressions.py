@@ -886,7 +886,7 @@ class BeamformerRegressionTests(unittest.TestCase):
             h5_path = Path(directory) / "sample.h5"
             h5_path.write_bytes(b"placeholder")
             stat = h5_path.stat()
-            cache_key = (str(h5_path.resolve()), 0, "iq", False, stat.st_mtime_ns, stat.st_size)
+            cache_key = (str(h5_path.resolve()), 0, "iq", False, stat.st_mtime_ns, stat.st_size, stat.st_ino)
             sentinel = object()
             with patch.dict(common._H5_SAMPLE_CACHE, {cache_key: sentinel}, clear=True):
                 self.assertIs(common._load_cached_sample(h5_path, 0, signal_domain="iq", load_gt=False), sentinel)
