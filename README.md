@@ -124,7 +124,7 @@ pip install -r requirements.txt
 共享 Python 文件在两个工程中使用同一版本。参考图和教师字段按 `config_yaml.generation.reference_targets.domain_targets` 读取；`kind: image_reference` 表示已生成的图像参考，可供不同输入域评估，无需 RF 波束信号的 Hilbert 包络元数据。
 
 4. **进行数据完整性体检**：
-   验证必需字段、数据类型、形状、有限性、归一化尺度、路径元数据和 contract 一致性。模体类型支持 `contrast_speckle`/`resolution_distortion` 与 `simulation`/`experiments` 的组合，以及 `in_vivo`/`in_vivo`；前四种组合的 `phantom_path` 必须指向 `data/PICMUS` 下存在的文件，活体允许空模体路径。`iq_length` 必须是有效整数，其后的 IQ 必须保持零填充；`reference_iq_db` 必须为有限的 `[N,1,H,W]` 且位于 `[0,1]`：
+   四场景和活体共用检查入口。检查器验证样本 ID、信号形状、采样参数、零填充和归一化尺度，并从 `config_yaml` 中的 `reference_targets` 查找参考图，检查其形状 `[N,1,H,W]` 和 `[0,1]` 数值范围。模体场景的 `phantom_path` 必须指向 `data/PICMUS` 下存在的文件，活体允许空路径。默认打包保存 IQ、RF 和解析 RF，采样率与起始时间使用 `float64`：
    ```bash
    python data/check_data.py
    python data/check_data.py data/simulation.h5

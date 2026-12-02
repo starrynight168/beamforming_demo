@@ -21,8 +21,10 @@ DATA_DIR = Path(__file__).resolve().parent
 ROOT = DATA_DIR.parent
 sys.path.insert(0, str(ROOT))
 
-from shared_core.data import embedded_config, load_input_from_h5
-from data.h5_schema import require_h5_schema
+from algorithms.shared_core.envelope import require_rf_envelope_method
+from shared_core.data import decode_compact_sequence as decode_shared_sequence, embedded_config, load_input_from_h5
+from shared_core.h5_schema import require_h5_schema
+from shared_core.reconstruction_metadata import require_reconstruction_config
 from shared_core.normalization import storage_normalization_mode
 LOG_DIR = DATA_DIR / "logs"
 
@@ -46,7 +48,7 @@ KEY_FIELDS = (
     "config_yaml",
 )
 
-REQUIRED_FIELDS = KEY_FIELDS
+REQUIRED_FIELDS = tuple(key for key in KEY_FIELDS if key not in {"reference_iq_db", "reference_iq_ref"}) + ("acquisition_id",)
 PREFERRED_FIELD_ORDER = {name: idx for idx, name in enumerate(KEY_FIELDS)}
 
 MOVED_TO_CONFIG_FIELDS = {
@@ -224,6 +226,8 @@ def dataset_shape(hf: h5py.File, key: str):
 
 def decode_compact_sequence(value) -> np.ndarray:
     """Decode list or arithmetic-sequence config into an array."""
+    if isinstance(value, dict) and value.get("encoding") == "symmetric_interleaved_arithmetic_sequence":
+        return decode_shared_sequence(value)
     if isinstance(value, list):
         return np.asarray(value)
     if not isinstance(value, dict) or value.get("encoding") != "arithmetic_sequence":
@@ -263,6 +267,7 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
         )
 
     dataset = _config_mapping(config, "dataset", "config_yaml.dataset", problems)
+    simulated = dataset.get("type") == "PICMUS_simulation"
     if dataset.get("purpose") != "algorithm_evaluation":
         problems.append("config_yaml.dataset.purpose 应为 algorithm_evaluation")
 
@@ -327,36 +332,10 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
         problems.append("config_yaml.generation.input_iq 必须是非空字典")
     if not ground_truth:
         problems.append("config_yaml.generation.ground_truth 必须是非空字典")
-    if ground_truth.get("algorithm") != "reference":
-        problems.append("ground_truth.algorithm 应为 reference")
-    if ground_truth.get("signal_domain") != "iq":
-        problems.append("ground_truth.signal_domain 应为 iq")
-    targets = _config_mapping(
-        generation,
-        "reference_targets",
-        "config_yaml.generation.reference_targets",
-        problems,
-    )
-    domain_targets = _config_mapping(
-        targets,
-        "domain_targets",
-        "config_yaml.generation.reference_targets.domain_targets",
-        problems,
-    )
-    iq_targets = _config_mapping(
-        domain_targets,
-        "iq",
-        "config_yaml.generation.reference_targets.domain_targets.iq",
-        problems,
-    )
-    reference_target = _config_mapping(
-        iq_targets,
-        "reference",
-        "config_yaml.generation.reference_targets.domain_targets.iq.reference",
-        problems,
-    )
-    if reference_target.get("db") != "/reference_iq_db":
-        problems.append("ground_truth reference target 应指向 /reference_iq_db")
+    try:
+        require_reconstruction_config(config)
+    except ValueError as exc:
+        problems.append(str(exc))
     storage = _config_mapping(
         generation,
         "storage",
@@ -379,18 +358,13 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
     if (not isinstance(output_settings, dict) or set(output_settings) != {"dtype"}
             or output_settings["dtype"] not in ("float16", "float32")):
         problems.append("storage.outputs requires dtype=float16/float32")
-    elif hf["reference_iq_db"].dtype != np.dtype(output_settings["dtype"]):
-        problems.append("reference_iq_db dtype does not match storage.outputs.dtype")
     layouts = {domain: ["sample", "angle", "time", "channel"] for domain in stored_inputs}
     if schema.get("input_layouts") != layouts:
         problems.append("h5_schema.input_layouts 与保存的域不一致")
     lengths = {"iq": "/iq_length", "rf": "/rf_length", "analytic_rf": "/ar_length"}
-    if padding.get("valid_length_datasets") != {domain: lengths[domain] for domain in stored_inputs if domain in lengths}:
-        problems.append("h5_schema.padding.valid_length_datasets 与保存的域不一致")
-    for domain in stored_inputs:
-        reference = domain_targets.get(domain, {}).get("reference", {})
-        if reference.get("db") != "/reference_iq_db" or reference.get("kind") != "image_reference":
-            problems.append(f"{domain} 必须明确关联图像参考 /reference_iq_db")
+    declared_lengths = padding.get("time_valid_length_datasets", padding.get("valid_length_datasets"))
+    if declared_lengths != {domain: lengths[domain] for domain in stored_inputs if domain in lengths}:
+        problems.append("h5_schema.padding.time_valid_length_datasets 与保存的域不一致")
     reference_fs = ground_truth.get("reference_sampling_frequency_hz")
     if (
         type(reference_fs) not in (int, float)
@@ -476,9 +450,8 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
             selected_indices = selected_raw.astype(np.int64)
             if np.unique(selected_indices).size != selected_indices.size:
                 problems.append("config_yaml selected_angle_indices 不能重复")
-        if input_iq.get("input_angle_selection") != "all_available":
-            problems.append("config_yaml input_angle_selection 应为 all_available")
-        elif (
+        selection = input_iq.get("input_angle_selection")
+        if selection == "all_available" and (
             angles_valid
             and indices_valid
             and not np.array_equal(selected_indices, np.arange(all_angles.size))
@@ -486,6 +459,10 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
             problems.append(
                 "config_yaml all_available 必须选择全部输入角度且保持原顺序"
             )
+        elif selection != "all_available" and (
+            not simulated or type(selection) is not int or selection < 1 or selection != selected_raw.size
+        ):
+            problems.append("config_yaml input_angle_selection 与数据集类型或角度数量不一致")
         if (
             angles_valid
             and indices_valid
@@ -510,16 +487,120 @@ def validate_config_schema(config: dict, hf: h5py.File, problems: list[str]) -> 
             )
         ):
             problems.append("config_yaml 输入角度记录与根数据集 iq_angles 不一致")
-    gt_norm = _config_mapping(
-        ground_truth,
-        "normalization",
-        "config_yaml.generation.ground_truth.normalization",
-        problems,
-    )
-    if gt_norm.get("norm_reference_dataset") != "/reference_iq_ref":
-        problems.append(
-            "ground_truth.normalization.norm_reference_dataset 应指向 /reference_iq_ref",
-        )
+
+
+def check_acquisition_ids(hf, count, problems):
+    ids = hf.get("acquisition_id")
+    if (not isinstance(ids, h5py.Dataset) or ids.shape != (count,)
+            or h5py.check_string_dtype(ids.dtype) is None):
+        problems.append("acquisition_id 必须是与样本数一致的一维 UTF-8 字符串数据集")
+        return None
+    try:
+        values = ids.asstr(encoding="utf-8")[:].tolist()
+    except UnicodeDecodeError:
+        problems.append("acquisition_id 包含无效 UTF-8")
+        return None
+    if not all(value.strip() for value in values) or len(set(values)) != count:
+        problems.append("acquisition_id 必须非空且唯一")
+    return values
+
+
+def main_reference_path(config):
+    generation = config["generation"]
+    reference = generation["ground_truth"]
+    entries = generation["reference_targets"]["domain_targets"]
+    return entries[reference["signal_domain"]][reference["algorithm"]]["db"]
+
+
+def reference_label(ground_truth):
+    sources = []
+    if "official_picmus_reference" in ground_truth:
+        sources.append("PICMUS 官方参考")
+    if "generated_multi_angle_das" in ground_truth:
+        sources.append("多角度 DAS")
+    return " / ".join(sources) or ground_truth.get("algorithm")
+
+
+def check_reference_targets(hf, config, count, problems):
+    try:
+        main_path = main_reference_path(config)
+        generation = config["generation"]
+        domains = generation["reference_targets"]["domain_targets"]
+        dtype = np.dtype(generation["storage"]["outputs"]["dtype"])
+        normalizer = generation["ground_truth"]["normalization"]["norm_reference_dataset"]
+    except (KeyError, TypeError, ValueError):
+        problems.append("主参考图、归一化字段或输出类型未在 config_yaml 中正确声明")
+        return
+
+    fields = {}
+
+    def add_field(path, kind):
+        if not isinstance(path, str) or not path.startswith("/") or path == "/":
+            problems.append(f"参考字段 {path!r} 必须是 H5 绝对路径")
+            return
+        if path in fields and fields[path] != kind:
+            problems.append(f"参考字段 {path} 声明了不一致的用途")
+            return
+        fields[path] = kind
+
+    add_field(main_path, "db")
+    add_field(normalizer, "display_reference")
+    for domain, entries in domains.items():
+        if domain not in {"rf", "analytic_rf", "iq"} or not isinstance(entries, dict):
+            problems.append(f"参考数据域声明无效: {domain}")
+            continue
+        for algorithm, entry in entries.items():
+            if not isinstance(entry, dict):
+                problems.append(f"参考输出声明无效: {domain}/{algorithm}")
+                continue
+            if domain == "rf" and (entry.get("db") or entry.get("envelope")) and entry.get("kind") != "image_reference":
+                try:
+                    require_rf_envelope_method(entry, algorithm)
+                except ValueError as exc:
+                    problems.append(f"{domain}/{algorithm}: {exc}")
+            for kind in ("db", "envelope", "display_reference", "display_peak"):
+                if kind in entry:
+                    add_field(entry[kind], kind)
+            signal = entry.get("signal", {})
+            if isinstance(signal, dict):
+                for path in signal.values():
+                    if path is not None:
+                        add_field(path, "signal")
+            else:
+                problems.append(f"参考信号声明无效: {domain}/{algorithm}")
+
+    grid = (hf["z_grid"].size, hf["x_grid"].size) if "z_grid" in hf and "x_grid" in hf else None
+    for path, kind in fields.items():
+        values = hf.get(path)
+        key = path.lstrip("/")
+        scalar = kind in {"display_reference", "display_peak"}
+        if not isinstance(values, h5py.Dataset):
+            problems.append(f"缺少声明的参考字段 {path}")
+            continue
+        if values.dtype != (np.dtype("float32") if scalar else dtype):
+            problems.append(f"{key} 类型与参考输出声明不一致")
+            continue
+        shape = values.shape
+        if scalar:
+            valid_shape = shape == (count,)
+        else:
+            valid_shape = len(shape) == 4 and shape[:2] == (count, 1) and min(shape[2:]) > 0
+            if valid_shape and grid is not None:
+                valid_shape = shape[-1] == grid[-1] if kind == "signal" else shape[2:] == grid
+        if not valid_shape:
+            problems.append(f"{key} 形状与样本数或成像网格不一致: {shape}")
+            continue
+        for index in range(count):
+            frame = values[index]
+            if not np.isfinite(frame).all():
+                problems.append(f"{key} 第 {index} 帧包含 NaN/Inf")
+                break
+            if (scalar and frame <= 0) or (kind == "envelope" and np.any(frame < 0)):
+                problems.append(f"{key} 第 {index} 帧的参考尺度或包络无效")
+                break
+            if kind == "db" and (np.any(frame < -1e-3) or np.any(frame > 1.0 + 1e-3)):
+                problems.append(f"{key} 必须位于 [0,1]")
+                break
 
 
 def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
@@ -545,7 +626,7 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
         stored_inputs = {}
     required = REQUIRED_FIELDS if "iq" in stored_inputs or not stored_inputs else tuple(
         key for key in REQUIRED_FIELDS if key not in ("iq_i", "iq_q")
-    ) + ("acquisition_id",)
+    )
     missing = [key for key in required if key not in hf]
     if missing:
         problems.append("缺少字段: " + ", ".join(missing))
@@ -589,41 +670,26 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
         if key in hf:
             if hf[key].shape != ():
                 problems.append(f"{key} 必须是标量 dataset")
-            if hf[key].dtype != np.float32:
-                problems.append(f"{key} 类型应为 float32，实际为 {hf[key].dtype}")
+            dtypes = (np.float32, np.float64) if key == "iq_fs" else (np.float32,)
+            if hf[key].dtype not in dtypes:
+                problems.append(f"{key} 类型不符合浮点要求，实际为 {hf[key].dtype}")
     if "num_channels" in hf and hf["num_channels"].dtype != np.int32:
         problems.append(
             f"num_channels 类型应为 int32，实际为 {hf['num_channels'].dtype}"
         )
     if "num_channels" in hf and hf["num_channels"].shape != ():
         problems.append("num_channels 必须是标量 dataset")
-    for key in ("linear_scale_ref", "reference_iq_ref"):
-        if key in hf and hf[key].dtype != np.float32:
-            problems.append(f"{key} 类型应为 float32，实际为 {hf[key].dtype}")
-    for key in ("iq_t0", "iq_angles", "z_grid", "x_grid"):
+    if "linear_scale_ref" in hf and hf["linear_scale_ref"].dtype != np.float32:
+        problems.append("linear_scale_ref 类型应为 float32")
+    if "iq_t0" in hf and hf["iq_t0"].dtype not in (np.float32, np.float64):
+        problems.append("iq_t0 类型应为 float32 或 float64")
+    for key in ("iq_angles", "z_grid", "x_grid"):
         if key in hf and hf[key].dtype != np.float32:
             problems.append(f"{key} 类型应为 float32，实际为 {hf[key].dtype}")
     if "iq_length" in hf and hf["iq_length"].dtype != np.int32:
         problems.append(
             f"iq_length 类型应为 int32，实际为 {hf['iq_length'].dtype}",
         )
-
-    if "reference_iq_db" in hf:
-        gt_shape = hf["reference_iq_db"].shape
-        if (
-            len(gt_shape) != 4
-            or gt_shape[1] != 1
-            or min(gt_shape[0], gt_shape[2], gt_shape[3]) < 1
-        ):
-            problems.append(f"reference_iq_db 应为 [N,1,H,W]，实际 {gt_shape}")
-        elif iq_shape is not None and gt_shape[0] != iq_shape[0]:
-            problems.append("输入 IQ 与 GT 帧数不一致")
-        elif (
-            "z_grid" in hf
-            and "x_grid" in hf
-            and gt_shape[2:] != (hf["z_grid"].size, hf["x_grid"].size)
-        ):
-            problems.append("GT 空间形状必须匹配 z_grid/x_grid")
 
     if iq_shape is not None and "iq_t0" in hf:
         time_start = np.asarray(hf["iq_t0"][:])
@@ -688,19 +754,15 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
                         f"样本 {sample_idx} 在 iq_length={valid_time} 之后包含非零 IQ",
                     )
 
-    if iq_shape is not None:
-        for key in ("linear_scale_ref", "reference_iq_ref"):
-            if key not in hf:
-                continue
-            values = np.asarray(hf[key][:])
-            if values.ndim != 1 or values.size != iq_shape[0]:
-                problems.append(f"{key} 必须是长度 {iq_shape[0]} 的一维数组")
-            elif (
-                values.dtype.kind not in "iuf"
-                or not np.isfinite(values).all()
-                or np.any(values <= 0)
-            ):
-                problems.append(f"{key} 必须全部为有限正数")
+    domain_fields = {"iq": ("iq_i", "iq_q"), "rf": ("rf",), "analytic_rf": ("ar_i", "ar_q")}
+    count = next((hf[key].shape[0] for key in ("iq_i", "rf", "ar_i")
+                  if isinstance(hf.get(key), h5py.Dataset) and hf[key].ndim == 4), 0)
+    if "linear_scale_ref" in hf:
+        values = hf["linear_scale_ref"][()]
+        if np.shape(values) != (count,):
+            problems.append(f"linear_scale_ref 必须是长度 {count} 的一维数组")
+        elif values.dtype.kind not in "iuf" or not np.isfinite(values).all() or np.any(values <= 0):
+            problems.append("linear_scale_ref 必须全部为有限正数")
 
     for key in ("x_grid", "z_grid"):
         if key in hf:
@@ -733,7 +795,9 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
         )
         validate_config_schema(config, hf, problems)
         sample_metadata = config.get("source_samples")
-        n_samples = hf["reference_iq_db"].shape[0] if "reference_iq_db" in hf else 0
+        n_samples = count
+        labels = check_acquisition_ids(hf, count, problems)
+        simulated = isinstance(config.get("dataset"), dict) and config["dataset"].get("type") == "PICMUS_simulation"
         if not isinstance(sample_metadata, dict) or sample_metadata.get("encoding") != "root_labels" or sample_metadata.get("count") != n_samples or sample_metadata.get("acquisition_id_dataset") != "/acquisition_id":
             problems.append("config_yaml.source_samples 必须描述根级样本标签")
             samples = None
@@ -748,14 +812,17 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
                 if not isinstance(sample, dict):
                     problems.append(f"source_samples[{index}] 必须是字典")
                     continue
-                if sample.get("sample_index") != index:
+                if (not simulated or "sample_index" in sample) and sample.get("sample_index") != index:
                     problems.append(
                         f"source_samples[{index}].sample_index 应为 {index}",
                     )
-                if not str(sample.get("id") or "").strip():
-                    problems.append(f"source_samples[{index}].id 不能为空")
+                if not simulated or "id" in sample:
+                    label = sample.get("id")
+                    if not isinstance(label, str) or not label.strip():
+                        problems.append(f"source_samples[{index}].id 不能为空，且必须是字符串")
+                    elif labels is not None and labels[index] != label:
+                        problems.append(f"acquisition_id[{index}] 与 source_samples[{index}].id 不一致")
                 for key in (
-                    "id",
                     "phantom_mode",
                     "phantom_source",
                     "iq_path",
@@ -821,7 +888,7 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
                         else "read_input"
                     ),
                 }
-                if sample.get("path_roles") != expected_path_roles:
+                if not simulated and sample.get("path_roles") != expected_path_roles:
                     problems.append(
                         f"source_samples[{index}].path_roles 未准确记录路径用途",
                     )
@@ -836,10 +903,8 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
         if convention.get("base") != "PICMUS_ROOT":
             problems.append("config_yaml.path_convention.base 应为 PICMUS_ROOT")
 
-    domain_fields = {"iq": ("iq_i", "iq_q"), "rf": ("rf",), "analytic_rf": ("ar_i", "ar_q")}
-    count = len(hf["reference_iq_db"]) if "reference_iq_db" in hf else 0
-    if "acquisition_id" in hf and hf["acquisition_id"].shape != (count,):
-        problems.append("acquisition_id 样本数与 GT 不一致")
+        check_reference_targets(hf, config, count, problems)
+
     for domain, options in stored_inputs.items():
         if domain not in domain_fields or not isinstance(options, dict):
             continue
@@ -865,27 +930,6 @@ def run_checks(hf: h5py.File) -> tuple[str, list[str]]:
         if domain not in stored_inputs and any(field in hf for field in fields):
             problems.append(f"{domain} 数据未在 storage.inputs 中声明")
 
-    gt_min = np.inf
-    gt_max = -np.inf
-    for key in ("iq_i", "iq_q", "reference_iq_db"):
-        if key in hf and hf[key].shape and hf[key].dtype.kind in "iuf":
-            for sample_idx in range(hf[key].shape[0]):
-                arr = np.asarray(hf[key][sample_idx])
-                finite_mask = np.isfinite(arr)
-                if not finite_mask.all():
-                    problems.append(f"{key} 第 {sample_idx} 帧包含 NaN/Inf")
-                if key == "reference_iq_db" and arr.size and finite_mask.any():
-                    finite = arr[finite_mask]
-                    gt_min = min(gt_min, float(np.min(finite)))
-                    gt_max = max(gt_max, float(np.max(finite)))
-
-    if np.isfinite(gt_min) and (
-        gt_min < -1e-3 or gt_max > 1.0 + 1e-3
-    ):
-        problems.append(
-            f"reference_iq_db 必须位于 [0,1]，实际范围 [{gt_min:g},{gt_max:g}]"
-        )
-
     return ("通过" if not problems else "失败"), problems
 
 
@@ -907,10 +951,10 @@ def inspect_file(path: Path) -> bool:
             file_size = path.stat().st_size / 1024**2
             input_field = next((key for key in ("iq_i", "rf", "ar_i") if key in hf), "iq_i")
             input_shape = dataset_shape(hf, input_field)
-            gt_shape = dataset_shape(hf, "reference_iq_db")
+            gt_shape = None
+            gt_algorithm = gt_domain = gt_path = None
             n_frames = input_shape[0] if input_shape else "?"
             input_shape = format_shape(input_shape) if input_shape else "缺失"
-            gt_shape = format_shape(gt_shape) if gt_shape else "无"
             fs = scalar_float(hf, {"rf": "rf_fs", "ar_i": "ar_fs"}.get(input_field, "iq_fs"))
             gt_reference_fs = None
             decimation = None
@@ -919,24 +963,30 @@ def inspect_file(path: Path) -> bool:
                 try:
                     config = embedded_config(hf)
                     generation = config.get("generation", {}) or {}
-                    gt_reference_fs = (generation.get("ground_truth", {}) or {}).get(
-                        "reference_sampling_frequency_hz"
-                    )
+                    ground_truth = generation.get("ground_truth", {}) or {}
+                    gt_reference_fs = ground_truth.get("reference_sampling_frequency_hz")
+                    gt_domain = ground_truth.get("signal_domain")
+                    gt_algorithm = reference_label(ground_truth)
+                    gt_path = main_reference_path(config)
                     decimation = (generation.get("input_iq", {}) or {}).get(
                         "decimation_factor"
                     )
-                except (AttributeError, TypeError, ValueError):
+                except (AttributeError, KeyError, TypeError, ValueError):
                     gt_reference_fs = None
                     decimation = None
 
+            gt_shape = dataset_shape(hf, gt_path) if gt_path else None
             summary_rows = [
                 ("检查状态", status),
                 ("文件大小", f"{file_size:.3f} MiB"),
                 ("样本帧数", n_frames),
                 (f"输入 {input_field}", input_shape),
-                ("主 GT", gt_shape),
+                ("主参考图", format_shape(gt_shape) if gt_shape else "无"),
+                ("参考生成方式", gt_algorithm or "无"),
+                ("参考信号域", gt_domain or "无"),
+                ("参考字段", gt_path or "无"),
                 ("输入采样率", format_frequency_mhz(fs)),
-                ("GT 参考采样率", format_frequency_mhz(gt_reference_fs)),
+                ("参考采样率", format_frequency_mhz(gt_reference_fs)),
                 ("降采样倍数", format_positive_integer(decimation)),
                 ("全部字段数", len(hf.keys())),
             ]
@@ -992,7 +1042,7 @@ def inspect_file(path: Path) -> bool:
         TypeError,
         ValueError,
         RuntimeError,
-        h5py.Error,
+        AttributeError,
         yaml.YAMLError,
     ) as exc:
         print("状态: 失败")
@@ -1050,6 +1100,9 @@ def main() -> None:
     else:
         log_path = Path(args.log) if args.log else default_log_path()
         log_path = log_path if log_path.is_absolute() else (ROOT / log_path).resolve()
+        if any(path.resolve() == log_path.resolve() or
+               (path.exists() and log_path.exists() and path.samefile(log_path)) for path in files):
+            parser.error("日志路径不能与输入 H5 相同")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("w", encoding="utf-8", errors="replace") as f:
             old_stdout = sys.stdout

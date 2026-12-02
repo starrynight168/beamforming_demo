@@ -419,7 +419,7 @@ def process_scene(scene, source_root, row_block=24, storage=None):
             pitch = float(np.median(np.abs(spacing)))
         else:
             raise KeyError("IQ 源文件缺少 pitch/probe_geometry，不能推导阵元间距")
-        t0_raw = np.asarray(f[f"{BASE}/initial_time"], dtype=np.float32).reshape(-1)
+        t0_raw = np.asarray(f[f"{BASE}/initial_time"], dtype=np.float64).reshape(-1)
         if t0_raw.size == 1:
             t0 = np.repeat(t0_raw, i_trans.shape[0])
         elif t0_raw.size == i_trans.shape[0]:
@@ -482,7 +482,7 @@ def process_scene(scene, source_root, row_block=24, storage=None):
             rf_fs = _read_h5_scalar(handle, f"{BASE}/sampling_frequency")
             rf_c = _read_h5_scalar(handle, f"{BASE}/sound_speed")
             rf_angles = np.asarray(handle[f"{BASE}/angles"]).reshape(-1)
-            rf_t0 = np.asarray(handle[f"{BASE}/initial_time"], dtype=np.float32).reshape(-1)
+            rf_t0 = np.asarray(handle[f"{BASE}/initial_time"], dtype=np.float64).reshape(-1)
             geometry = np.asarray(handle[f"{BASE}/probe_geometry"])
         if (real.ndim != 3 or real.shape[:2] != (len(angles), i_trans.shape[2])
                 or real.shape[2] < 2 or imag.shape != real.shape
@@ -655,12 +655,13 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
             "ground_truth_layout": ["sample", "image_channel", "z", "x"],
             "padding": {
                 "value": 0.0,
-                "valid_length_datasets": {
+                "time_valid_length_datasets": {
                     domain: {"iq": "/iq_length", "rf": "/rf_length", "analytic_rf": "/ar_length"}[domain]
                     for domain in storage
                 },
             },
             "sample_metadata": "config_yaml.source_samples",
+            "sample_labels": {"acquisition_id": "/acquisition_id"},
             "units": {
                 "iq_fs": "Hz",
                 "c": "m/s",
@@ -670,6 +671,9 @@ def build_embedded_config(items, output_path, row_block, storage=None, output_dt
                 "z_grid": "m",
                 "iq_angles": "rad",
                 "iq_t0": "s",
+                **{f"{prefix}_{field}": unit
+                   for domain, prefix in (("rf", "rf"), ("analytic_rf", "ar")) if domain in storage
+                   for field, unit in (("fs", "Hz"), ("t0", "s"), ("angles", "rad"))},
             },
             "coordinate_system": {
                 "x": "lateral_positive_right",
@@ -1023,15 +1027,13 @@ def pack_dataset(
 
         hf.create_dataset(
             "iq_t0",
-            data=np.concatenate([item["t0"] for item in items], axis=0).astype(
-                np.float32, copy=False
-            ),
+            data=np.concatenate([item["t0"] for item in items], axis=0),
             compression="gzip",
             compression_opts=4,
         )
 
         scalar_dtypes = {
-            "iq_fs": np.float32,
+            "iq_fs": np.float64,
             "c": np.float32,
             "fc": np.float32,
             "pitch": np.float32,
@@ -1062,7 +1064,7 @@ def pack_dataset(
             prefix = "rf" if domain == "rf" else "ar"
             for field in fields:
                 write_channels(hf, field, items, field, storage[domain])
-            hf.create_dataset(f"{prefix}_fs", data=np.float32(items[0]["rf_fs"]))
+            hf.create_dataset(f"{prefix}_fs", data=np.float64(items[0]["rf_fs"]))
             hf.create_dataset(f"{prefix}_angles", data=items[0]["rf_angles"])
             hf.create_dataset(f"{prefix}_t0", data=np.concatenate([item["rf_t0"] for item in items]))
             hf.create_dataset("rf_length" if domain == "rf" else "ar_length", data=np.array([item[fields[0]].shape[2] for item in items], dtype=np.int32))

@@ -149,6 +149,41 @@ class DataUtilityTests(unittest.TestCase):
 
 
 class DataPipelineTests(unittest.TestCase):
+    def test_checker_uses_declared_reference_and_validates_sample_labels(self):
+        with tempfile.TemporaryDirectory() as directory, patch("data.check_data.DATA_DIR", Path(directory)):
+            root = Path(directory)
+            output = root / "packed.h5"
+            pack_dataset(self._write_sources(root), output, root, save_gt_images_enabled=False)
+            with h5py.File(output, "r+") as handle:
+                self.assertEqual(handle["iq_fs"].dtype, np.dtype("float64"))
+                self.assertEqual(handle["iq_t0"].dtype, np.dtype("float64"))
+                labels = handle["acquisition_id"].asstr()[:].tolist()
+                handle.move("reference_iq_db", "mv_iq_db")
+                config = yaml.safe_load(handle["config_yaml"][()])
+                generation = config["generation"]
+                generation["ground_truth"]["algorithm"] = "mv"
+                entries = generation["reference_targets"]["domain_targets"]["iq"]
+                entries["mv"] = entries.pop("reference")
+                entries["mv"]["db"] = "/mv_iq_db"
+                handle["config_yaml"][()] = yaml.safe_dump(config)
+                self.assertEqual(run_checks(handle), ("通过", []))
+                for broken in (None, [1, 2], ["", labels[1]], [labels[0]] * 2,
+                               labels[::-1], [b"\xff", labels[1]]):
+                    with self.subTest(labels=broken):
+                        del handle["acquisition_id"]
+                        if broken is not None:
+                            dtype = None if isinstance(broken[0], int) else h5py.string_dtype("utf-8")
+                            handle.create_dataset("acquisition_id", data=broken, dtype=dtype)
+                        status, problems = run_checks(handle)
+                        self.assertEqual(status, "失败")
+                        self.assertTrue(any("acquisition_id" in problem for problem in problems))
+                        if broken is None:
+                            handle.create_dataset("acquisition_id", data=labels, dtype=h5py.string_dtype("utf-8"))
+                del handle["mv_iq_db"]
+                status, problems = run_checks(handle)
+                self.assertEqual(status, "失败")
+                self.assertIn("缺少声明的参考字段 /mv_iq_db", problems)
+
     def test_storage_rejects_unsupported_options(self):
         from data.pack_data import validate_storage
         for storage in ({}, {"unknown": {}}, {"rf": {}}, {"iq": {"dtype": "int16", "normalization": "rms"}},

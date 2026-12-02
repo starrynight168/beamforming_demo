@@ -6,8 +6,8 @@ storage:
     iq:
       dtype: float16
       normalization: rms
-    # analytic_rf:
-    #   dtype: float16
-    #   normalization: rms
+    analytic_rf:
+      dtype: float16
+      normalization: rms
   outputs:
     dtype: float16
