@@ -90,6 +90,10 @@ class ResultCacheTests(unittest.TestCase):
             args = SimpleNamespace(extra_algorithm_args=[])
             (root / "das").mkdir()
             np.save(root / "das" / "das.npy", [[0, -5], [-10, -20]])
+            from PIL import Image
+            Image.new("L", (2, 2)).save(root / "das" / "das.png")
+            record = {"method": "das", "depth_sampling": {}, "cache_signature": previous["cache_signatures"]["das"]}
+            (root / "das" / "params.json").write_text(json.dumps(record), encoding="utf-8")
 
             self.assertTrue(
                 can_reuse_existing(root, config, scene, "das", args)[0]
@@ -102,6 +106,8 @@ class ResultCacheTests(unittest.TestCase):
                 h5_path, "das", method_params
             )
             (root / "run_params.json").write_text(json.dumps(previous), encoding="utf-8")
+            record["cache_signature"] = previous["cache_signatures"]["das"]
+            (root / "das" / "params.json").write_text(json.dumps(record), encoding="utf-8")
             h5_path.write_bytes(b"replacement with same path")
             self.assertFalse(
                 can_reuse_existing(root, config, scene, "das", args)[0]

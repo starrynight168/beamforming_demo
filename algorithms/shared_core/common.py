@@ -2,6 +2,7 @@
 
 import argparse
 import inspect
+import importlib
 import json
 import math
 import os
@@ -1061,6 +1062,10 @@ def result_cache_signature(h5_path, method_name, parameters=None, *, extra_args=
             effective_parameters[name] = extra_args[index + 1]
     sources = {}
     metadata = algorithm_metadata(method_name)
+    resolver = metadata.get("dependency_resolver")
+    if resolver:
+        module = importlib.import_module(f"algorithms.{method_name}")
+        effective_parameters.update(getattr(module, resolver)(effective_parameters))
     root_parameter = metadata.get("dependency_root_parameter")
     for source_path in algorithm_source_paths(method_name, effective_parameters.get(root_parameter)):
         sources[str(source_path.resolve())] = sha256_file(source_path)

@@ -19,6 +19,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import yaml
+from PIL import Image
 
 from algorithms.shared_core.common import (
     add_common_arguments,
@@ -457,7 +458,7 @@ def save_individual_images(images, titles, image_names, extent_mm, output_dir, d
         replace_file_set(staged_dir, output_dir, generated, managed)
 
 
-def can_reuse_existing(scene_dir, config, scene, method, args, *, expected_shape=None):
+def can_reuse_existing(scene_dir, config, scene, method, args, *, expected_shape=None, has_gt=False):
     """Execute can reuse existing."""
     params_path = scene_dir / "run_params.json"
     if not params_path.exists():
@@ -503,11 +504,29 @@ def can_reuse_existing(scene_dir, config, scene, method, args, *, expected_shape
     if actual != expected:
         return False, "existing result parameters differ from the request"
     try:
+        method_dir = scene_dir / method
+        record = json.loads((method_dir / "params.json").read_text(encoding="utf-8"))
+        if (not isinstance(record, dict) or record.get("method") != method
+                or not isinstance(record.get("depth_sampling"), dict)
+                or record.get("cache_signature") != expected["cache_signature"]):
+            raise ValueError("invalid algorithm parameters")
+        images = [method_dir / f"{method}.png"]
+        save_gt = any(
+            name.replace("-", "_") == "save_gt" and enabled for name, enabled in method_params.items()
+        ) or any(
+            arg.startswith("--") and len(arg) > 2 and "save_gt".startswith(arg[2:].replace("-", "_").split("=")[0])
+            for arg in args.extra_algorithm_args
+        )
+        if has_gt and save_gt:
+            images.append(method_dir / f"{method}_comparison.png")
+        for image_path in images:
+            with Image.open(image_path) as image:
+                image.verify()
         validate_cached_outputs(
-            scene_dir / method / f"{method}.npy", resolve_path(scene["h5_path"]),
+            method_dir / f"{method}.npy", resolve_path(scene["h5_path"]),
             save_envelope=save_envelope, expected_shape=expected_shape,
         )
-    except (OSError, EOFError, ValueError, TypeError, KeyError, FloatingPointError) as exc:
+    except (OSError, EOFError, ValueError, TypeError, KeyError, FloatingPointError, UnicodeError) as exc:
         return False, f"invalid cached output: {exc}"
     return True, "parameters match"
 
@@ -571,6 +590,18 @@ def main():
     run_scene(args)
 
 
+def archive_previous_outputs(scene_dir):
+    outputs = [scene_dir / name for name in ("metrics", "comparison.npy", "comparison.png", "individual_images") if (scene_dir / name).exists()]
+    if outputs:
+        archive_root = scene_dir / "previous_runs"
+        archive_root.mkdir(exist_ok=True)
+        archive = Path(tempfile.mkdtemp(prefix="run-", dir=archive_root))
+        for output in outputs:
+            output.rename(archive / output.name)
+        return archive
+    return None
+
+
 def run_scene(args, *, executor=None):
     """Run one comparison scene, optionally offloading post-processing to executor."""
     scene_started = time.perf_counter()
@@ -604,6 +635,7 @@ def run_scene(args, *, executor=None):
         x_grid, z_grid = hf["x_grid"][:], hf["z_grid"][:]
     grid = grid_metadata(x_grid, z_grid)
     expected_shape = (z_grid.size, x_grid.size)
+    archive_previous_outputs(scene_dir)
     log(f"[SCENE] id={scene['id']} | h5={resolve_path(scene['h5_path'])} | domain={signal_domain} | frame={scene['sample_idx']}", path=log_path)
     log(f"[GRID] {format_grid(grid)}", path=log_path)
     algorithms_started = time.perf_counter()
@@ -623,6 +655,7 @@ def run_scene(args, *, executor=None):
                 method,
                 args,
                 expected_shape=expected_shape,
+                has_gt=has_gt,
             )
             if reusable:
                 details = read_run_details(algorithm_log)
@@ -635,6 +668,11 @@ def run_scene(args, *, executor=None):
                     continue
                 reason = "missing, incomplete, or mismatched algorithm.log"
             log(f"[CACHE] action=recompute | algorithm={method} | reason={reason}", "WARNING", path=log_path)
+        if expected.parent.exists():
+            archive_root = scene_dir / "previous_runs"
+            archive_root.mkdir(exist_ok=True)
+            archive = Path(tempfile.mkdtemp(prefix=f"{method}-", dir=archive_root))
+            expected.parent.rename(archive / method)
         log(f"[ALGORITHM] algorithm={method} | log={algorithm_log}", path=log_path)
         log(f"[COMMAND] {command_line}", path=log_path, console=False)
         try:

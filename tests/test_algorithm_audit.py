@@ -489,10 +489,16 @@ class AlgorithmAuditTests(unittest.TestCase):
                 no_evaluate=True, no_individual_images=True, keep_existing=False,
                 extra_algorithm_args=["--dr", "40", "--no_tgc", "--depth-subdivisions=3"],
             )
+            def run_algorithm(*_args, **_kwargs):
+                (scene_dir / "das").mkdir(exist_ok=True)
+                np.save(scene_dir / "das" / "das.npy", [[0.0, -10.0], [-20.0, -30.0]])
+                return SimpleNamespace(returncode=0)
+
             with patch("run_one.parse_args", return_value=args), patch(
-                "run_one.subprocess.run", return_value=SimpleNamespace(returncode=0)
+                "run_one.subprocess.run", side_effect=run_algorithm
             ) as process, patch("run_one.save_comparison"):
                 run_scene()
+            self.assertTrue(list((scene_dir / "previous_runs").glob("das-*/das/das.npy")))
             command = process.call_args_list[0].args[0]
             self.assertEqual(command.count("--dr"), 1)
             self.assertEqual(float(command[command.index("--dr") + 1]), 40)
@@ -506,6 +512,13 @@ class AlgorithmAuditTests(unittest.TestCase):
             self.assertEqual(params["params"]["depth_subdivisions_by_domain"]["iq"], 3)
             comparison = np.load(scene_dir / "comparison.npy")
             np.testing.assert_array_equal(comparison[0], gt * 60 - 60)
+            with patch("run_one.parse_args", return_value=args), patch(
+                "run_one.subprocess.run", return_value=SimpleNamespace(returncode=0)
+            ):
+                with self.assertRaisesRegex(RuntimeError, "output missing"):
+                    run_scene()
+            self.assertFalse((scene_dir / "das" / "das.npy").exists())
+            self.assertGreaterEqual(len(list((scene_dir / "previous_runs").glob("das-*/das/das.npy"))), 2)
 
     def test_runner_rejects_unsupported_algorithm_before_reading_scene(self):
         project_root = Path(__file__).resolve().parents[1]
@@ -640,6 +653,21 @@ class AlgorithmAuditTests(unittest.TestCase):
             third = result_cache_signature(h5_path, "das", params)
             self.assertNotEqual(second["dependencies"], third["dependencies"])
 
+    def test_archive_previous_outputs_preserves_stale_results(self):
+        from run_one import archive_previous_outputs
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "metrics").mkdir()
+            (root / "metrics" / "summary_metrics.csv").write_text("old", encoding="utf-8")
+            (root / "comparison.npy").write_bytes(b"old")
+            archive = archive_previous_outputs(root)
+            self.assertEqual((archive / "metrics" / "summary_metrics.csv").read_text(), "old")
+            self.assertEqual((archive / "comparison.npy").read_bytes(), b"old")
+            self.assertFalse((root / "metrics").exists())
+            self.assertFalse((root / "comparison.npy").exists())
+            self.assertIsNone(archive_previous_outputs(root))
+
     def test_run_one_reuse_rejects_changed_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -655,7 +683,10 @@ class AlgorithmAuditTests(unittest.TestCase):
             scene_dir = root / "scene"
             (scene_dir / "das").mkdir(parents=True)
             np.save(scene_dir / "das" / "das.npy", [[0, -5], [-10, -20]])
+            from PIL import Image
+            Image.new("L", (2, 2)).save(scene_dir / "das" / "das.png")
             signature = result_cache_signature(h5_path, "das", {})
+            (scene_dir / "das" / "params.json").write_text(json.dumps({"method": "das", "depth_sampling": {}, "cache_signature": signature}), encoding="utf-8")
             (scene_dir / "run_params.json").write_text(
                 json.dumps(
                     {
@@ -715,6 +746,9 @@ class AlgorithmAuditTests(unittest.TestCase):
             scene = {"id": "scene", "h5_path": str(h5_path), "sample_idx": 0}
             (root / "das").mkdir()
             np.save(root / "das" / "das.npy", [[0, -5], [-10, -20]])
+            from PIL import Image
+            Image.new("L", (2, 2)).save(root / "das" / "das.png")
+            (root / "das" / "params.json").write_text(json.dumps({"method": "das", "depth_sampling": {}, "cache_signature": result_cache_signature(h5_path, "das", method_params)}), encoding="utf-8")
             args = argparse.Namespace(extra_algorithm_args=["--save-envelope"])
             manifest = root / "run_params.json"
             manifest.write_text(json.dumps({
@@ -726,6 +760,22 @@ class AlgorithmAuditTests(unittest.TestCase):
             self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
             np.save(root / "das" / "das_envelope.npy", np.ones((2, 2)))
             self.assertTrue(can_reuse_existing(root, config, scene, "das", args)[0])
+            (root / "das" / "params.json").write_text("{}", encoding="utf-8")
+            self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
+            (root / "das" / "params.json").write_text(json.dumps({"method": "das", "depth_sampling": {}, "cache_signature": result_cache_signature(h5_path, "das", method_params)}), encoding="utf-8")
+            (root / "das" / "das.png").unlink()
+            self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
+            Image.new("L", (2, 2)).save(root / "das" / "das.png")
+            args.extra_algorithm_args.append("--save-gt")
+            manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+            manifest_data["extra_algorithm_args"] = args.extra_algorithm_args
+            manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
+            self.assertFalse(can_reuse_existing(root, config, scene, "das", args, has_gt=True)[0])
+            Image.new("L", (2, 2)).save(root / "das" / "das_comparison.png")
+            self.assertTrue(can_reuse_existing(root, config, scene, "das", args, has_gt=True)[0])
+            args.extra_algorithm_args.pop()
+            manifest_data["extra_algorithm_args"] = args.extra_algorithm_args
+            manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
             np.save(root / "das" / "das_envelope.npy", np.full((2, 2), np.nan))
             self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
             np.save(root / "das" / "das_envelope.npy", np.ones((2, 2)))
