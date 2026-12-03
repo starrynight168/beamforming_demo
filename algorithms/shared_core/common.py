@@ -303,7 +303,12 @@ def resolve_beamformer_parameters(alg, params, alg_params):
     }
     resolved.update({key: value for key, value in params.items() if key in resolved})
     resolved.update(alg_params)
-    if "interp" in resolved and "interp_by_domain" in params:
+    if (
+        "interp" in resolved
+        and "interp_by_domain" in params
+        and "interp" not in params
+        and "interp" not in alg_params
+    ):
         resolved["interp"] = params["interp_by_domain"][resolved["signal_domain"]]
     return resolved
 

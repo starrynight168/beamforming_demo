@@ -55,7 +55,10 @@ def write_picmus_sample(
                     },
                     "reference_targets": {
                         "domain_targets": {
-                            domain: {"mv": {"db": "/mv_iq_db"}}
+                            domain: {"mv": {
+                                "db": "/mv_iq_db",
+                                **({"kind": "image_reference"} if domain == "rf" else {}),
+                            }}
                         }
                     },
                 },

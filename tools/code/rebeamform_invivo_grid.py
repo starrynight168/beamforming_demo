@@ -454,6 +454,25 @@ def main(argv=None) -> None:
         )
     else:
         output_root = resolve_output_dir("rebeamform_invivo_grid", resolve_path(args.output_dir))
+    planned = []
+    used_dirs = set()
+    for requested_x, requested_z, width_count, depth_count in grids:
+        x_grid = make_grid(native_x, list(requested_x), width_count)
+        z_grid = make_grid(native_z, list(requested_z), depth_count)
+        x_range = tuple(round(float(x_grid[i]) * 1000, 4) for i in (0, -1))
+        z_range = tuple(round(float(z_grid[i]) * 1000, 4) for i in (0, -1))
+        width_mm = round(x_range[1] - x_range[0], 3)
+        depth_mm = round(z_range[1] - z_range[0], 3)
+        center_mm = round((x_range[0] + x_range[1]) / 2.0, 3)
+        folder = (
+            f"x{number_token(center_mm)}_w{number_token(width_mm)}"
+            f"_z{number_token(z_range[0])}h{number_token(depth_mm)}_{len(x_grid)}x{len(z_grid)}"
+        )
+        output_dir = output_root / folder
+        if output_dir in used_dirs or output_dir.exists():
+            raise FileExistsError(f"网格输出目录冲突: {output_dir}")
+        used_dirs.add(output_dir)
+        planned.append((x_grid, z_grid, x_range, z_range, width_mm, depth_mm, output_dir))
     prepare_output_tree(output_root)
     emit(output_root, "prepare", f"[GRID SWEEP] algorithm=das | cases={len(grids)} | sample={sample_tag} | frame={args.frame}")
     write_json(
@@ -478,23 +497,12 @@ def main(argv=None) -> None:
     )
 
     results = []
-    for index, (x_range_requested, z_range_requested, width_count, depth_count) in enumerate(grids, 1):
-        x_grid = make_grid(native_x, list(x_range_requested), width_count)
-        z_grid = make_grid(native_z, list(z_range_requested), depth_count)
-        image_db, elapsed, sampling = run_das(input_data, x_grid, z_grid, args, device)
+    for index, (x_grid, z_grid, x_range, z_range, width_mm, depth_mm, output_dir) in enumerate(planned, 1):
         grid = grid_metadata(x_grid, z_grid)
         x_mm = x_grid.astype(np.float64) * 1000.0
         z_mm = z_grid.astype(np.float64) * 1000.0
-        x_range = (round(float(x_mm[0]), 4), round(float(x_mm[-1]), 4))
-        z_range = (round(float(z_mm[0]), 4), round(float(z_mm[-1]), 4))
-        width_mm = round(x_range[1] - x_range[0], 3)
-        depth_mm = round(z_range[1] - z_range[0], 3)
-        center_mm = round((x_range[0] + x_range[1]) / 2.0, 3)
-        folder = (
-            f"x{number_token(center_mm)}_w{number_token(width_mm)}"
-            f"_z{number_token(z_range[0])}h{number_token(depth_mm)}_{len(x_grid)}x{len(z_grid)}"
-        )
-        output_dir = output_root / folder
+        image_db, elapsed, sampling = run_das(input_data, x_grid, z_grid, args, device)
+        output_dir.mkdir()
         figure_dir, data_dir = output_dir / "figures", output_dir / "data"
         figure_dir.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)

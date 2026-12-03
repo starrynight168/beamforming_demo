@@ -28,7 +28,7 @@ def number(prompt, default, cast=float, valid=lambda value: True, *, allow_back=
             value = cast(raw)
             if math.isfinite(value) and valid(value):
                 return value
-        except ValueError:
+        except (ValueError, OverflowError):
             pass
         print("输入不合法，请重新输入。")
 

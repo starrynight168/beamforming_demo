@@ -60,10 +60,13 @@ class SoundSpeedEvaluationTest(unittest.TestCase):
                   patch.object(tool.workflow, "load_picmus_context", return_value={}),
                   patch.object(tool.workflow, "run_process", return_value=0) as run_process,
                   patch.object(tool.workflow, "append_run_log"),
-                  patch.object(tool, "collect_metrics", return_value=None)):
+                  patch.object(tool, "collect_metrics", return_value=None) as collect):
                 tool.main()
 
             self.assertEqual(run_process.call_count, 2)
+            [(evaluated_scene, metrics_dir)] = collect.call_args.args[0]
+            self.assertEqual(evaluated_scene, scene)
+            self.assertEqual(metrics_dir.name, "metrics")
             command = run_process.call_args_list[0].args[0]
             self.assertEqual(command[command.index("--signal_domain") + 1], "rf")
             self.assertEqual(command[command.index("--dr") + 1], "55.0")
@@ -197,11 +200,12 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
                     interp_tool.workflow, "run_process", return_value=0
                 ) as run_process,
                 patch.object(interp_tool.workflow, "append_run_log"),
-                patch.object(interp_tool, "collect_metrics", return_value=None),
+                patch.object(interp_tool, "collect_metrics", return_value=None) as collect,
             ):
                 interp_tool.main()
 
             self.assertEqual(run_one.call_count, 8)
+            self.assertEqual(collect.call_args.args[-1], {("rf", scene["id"]), ("iq", scene["id"])})
             # 2 domains x 2 commands (evaluate + plot_metrics)
             self.assertEqual(run_process.call_count, 4)
             eval_domains = [
@@ -321,9 +325,40 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
                     "sample_idx": 0,
                 }
             ]
-            _, records = interp_tool.collect_metrics(scenes, ["iq"], run_root)
+            stale_metrics = run_root / "rf" / scenes[0]["id"] / "metrics"
+            stale_metrics.mkdir(parents=True)
+            (stale_metrics / "summary_metrics.csv").write_text("method,CR_dB\nold,99\n", encoding="utf-8")
+            _, records = interp_tool.collect_metrics(scenes, ["rf", "iq"], run_root, {("iq", scenes[0]["id"])})
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]["ROI2_CR_dB"], "5.0")
+
+    def test_empty_ablation_rerun_removes_stale_aggregate_outputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            metrics = root / "metrics"
+            figures = root / "figures"
+            metrics.mkdir()
+            figures.mkdir()
+            summary = metrics / "four_scene_metrics.csv"
+            sound_curve = figures / "c_sweep_metrics.png"
+            interp_curve = figures / "interp_sweep_metrics.png"
+            pairwise = metrics / "pairwise_metrics.csv"
+
+            summary.touch()
+            sound_curve.touch()
+            self.assertIsNone(tool.collect_metrics([], root))
+            self.assertIsNone(tool.save_c_sweep_curve([], [], figures))
+            self.assertFalse(summary.exists())
+            self.assertFalse(sound_curve.exists())
+
+            summary.touch()
+            interp_curve.touch()
+            pairwise.touch()
+            self.assertIsNone(interp_tool.collect_metrics([], ["iq"], root, set()))
+            self.assertIsNone(interp_tool.save_interp_sweep_curve([], [], ["iq"], ["linear"], figures))
+            self.assertIsNone(interp_tool.write_pairwise_metrics([], root, "das", 60.0))
+            for output in (summary, interp_curve, pairwise):
+                self.assertFalse(output.exists(), output)
 
 
 if __name__ == "__main__":

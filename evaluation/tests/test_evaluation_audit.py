@@ -28,7 +28,8 @@ from evaluation.context import (
     read_sample_meta,
     validate_picmus_geometry,
 )
-from evaluation.metrics import picmus_distortion_pass, target_resolution
+from evaluation.metrics import build_square_label_map, picmus_distortion_pass, target_resolution
+from shared_core.hashing import sha256_file
 from shared_core.images import RF_ENVELOPE_OPERATION, RF_IMAGING_GRID_SUBDIVISIONS
 from shared_core.paths import resolve_picmus_path
 from evaluation.evaluate import (
@@ -38,6 +39,7 @@ from evaluation.plot_metrics import (
     build_page_method_colors,
     is_reference_method,
     method_sort_key,
+    read_rows,
     save_lateral_profile_plot,
 )
 from evaluation.plot_metrics import (
@@ -154,6 +156,19 @@ class EvaluationInputTests(unittest.TestCase):
             image, x_mm, z_mm, target, 1.1, target_idx=1
         )
         self.assertEqual((resolution["peak_x_mm"], resolution["peak_z_mm"]), (1.0, 1.0))
+
+    def test_overlapping_windows_cannot_become_another_target(self):
+        x_mm = np.linspace(-2, 12, 141)
+        z_mm = np.linspace(-2, 2, 41)
+        targets = [{"x_mm": value, "z_mm": 0.0} for value in (0.0, 0.9, 10.0)]
+        image = np.full((z_mm.size, x_mm.size), -40.0)
+        image[20, 24] = 0.0
+        image[20, 120] = -5.0
+        labels = build_square_label_map(x_mm, z_mm, targets, 1.0)
+        self.assertEqual(labels[20, 24], -1)
+        result = target_resolution(image, x_mm, z_mm, targets[2], 1.0, target_idx=3, label_map=labels)
+        self.assertAlmostEqual(result["peak_x_mm"], 10.0)
+        self.assertAlmostEqual(result["localization_error_mm"], 0.0)
 
     def test_distortion_peak_stays_inside_target_roi(self):
         image = np.full((3, 3), -60.0)
@@ -399,7 +414,16 @@ class EvaluationInputTests(unittest.TestCase):
             ]
             with patch.object(sys, "argv", argv):
                 evaluate_main()
-            self.assertFalse((root / "metrics").exists())
+            output = root / "metrics"
+            self.assertFalse(output.exists())
+
+            output.mkdir()
+            stale = ("summary_metrics.csv", "evaluation_meta.json", "standard_metrics_page2.png", "point_profile.png")
+            for name in (*stale, "notes.txt"):
+                (output / name).write_text("old", encoding="utf-8")
+            evaluate_main(argv=argv[1:])
+            self.assertTrue(all(not (output / name).exists() for name in stale))
+            self.assertEqual((output / "notes.txt").read_text(encoding="utf-8"), "old")
 
     def test_unknown_protocol_fails_instead_of_skipping(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -739,17 +763,62 @@ class EvaluationInputTests(unittest.TestCase):
                 )
             self.assertEqual(picmus_distortion_z_offset_mm(path, "simulation"), 1.25)
 
+    def test_evaluation_rejects_conflicting_comparison_source_and_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            h5_path = write_picmus_sample(root)
+            comparison = root / "comparison.npy"
+            output = root / "metrics"
+            argv = [
+                "--comparison_npy", str(comparison), "--h5_path", str(h5_path),
+                "--out_dir", str(output), "--methods", "DAS",
+            ]
+            image = np.zeros((2, 201, 201))
+            np.save(comparison, image)
+            scene = {"h5_path": str(h5_path), "sample_idx": 0}
+            record = {
+                "scene": scene,
+                "params": {"signal_domain": "iq"},
+                "algorithms": ["das"],
+                "comparison_sha256": sha256_file(comparison),
+            }
+            metadata = root / "run_params.json"
+            cases = (
+                ("H5 路径或帧号", {"scene": {**scene, "h5_path": str(root / "other.h5")}}),
+                ("H5 路径或帧号", {"scene": {**scene, "sample_idx": 99}}),
+                ("信号域", {"params": {"signal_domain": "rf"}}),
+                ("SHA-256", {"comparison_sha256": "wrong"}),
+                ("--methods 顺序", {"algorithms": ["mv"]}),
+            )
+            for message, changes in cases:
+                with self.subTest(changes=changes):
+                    metadata.write_text(json.dumps({**record, **changes}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, message):
+                        evaluate_main(argv=argv)
+                    self.assertFalse(output.exists())
+            image[0, 100, 100] = -10.0
+            np.save(comparison, image)
+            metadata.write_text(json.dumps({**record, "comparison_sha256": sha256_file(comparison)}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "首个面板"):
+                evaluate_main(argv=argv)
+            self.assertFalse(output.exists())
+
     def test_evaluation_and_plotting_smoke(self):
         project_root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(dir=project_root) as directory:
             root = Path(directory)
             h5_path = write_picmus_sample(root)
-            comparison_path = root / "comparison.npy"
+            comparison_path = root / "alternate.npy"
             metrics_dir = root / "metrics"
+            original = root / "comparison.npy"
+            np.save(original, np.zeros((2, 201, 201)))
             (root / "run_params.json").write_text(
-                json.dumps({"algorithms": ["candidate"], "algorithm_labels": {"candidate": "CANDIDATE"}}), encoding="utf-8"
+                json.dumps({"algorithms": ["das"], "comparison_sha256": sha256_file(original)}),
+                encoding="utf-8",
             )
             image = np.linspace(-50.0, -5.0, 201 * 201).reshape(201, 201)
+            with h5py.File(h5_path, "r+") as handle:
+                handle["mv_iq_db"][0, 0] = (image + 60.0) / 60.0
             np.save(comparison_path, np.stack((image, image - 1.0)))
             command = [
                 sys.executable,
@@ -832,6 +901,8 @@ class EvaluationInputTests(unittest.TestCase):
                 dx = (x[None, :] - target["x_mm"]) / 0.4
                 dz = (z[:, None] - target["z_mm"]) / 0.2
                 image = np.maximum(image, -3.0 - 6.0 * (dx**2 + dz**2))
+            with h5py.File(h5_path, "r+") as handle:
+                handle["mv_iq_db"][0, 0] = (image + 60.0) / 60.0
             np.save(comparison_path, np.stack((image, image - 1.0)))
             args = SimpleNamespace(
                 comparison_npy=str(comparison_path),
@@ -901,6 +972,16 @@ class EvaluationInputTests(unittest.TestCase):
 
 
 class PlotOutputTests(unittest.TestCase):
+    def test_plot_reader_preserves_numeric_method_labels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary_metrics.csv"
+            path.write_text("method,SSIM_dB_vs_GT\n001,0.5\n1,0.8\n", encoding="utf-8")
+
+            self.assertEqual(read_rows(path), [
+                {"method": "001", "SSIM_dB_vs_GT": 0.5},
+                {"method": "1", "SSIM_dB_vs_GT": 0.8},
+            ])
+
     def test_missing_required_summary_metrics_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

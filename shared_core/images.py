@@ -168,7 +168,8 @@ def tgc_gain_from_depth_tensor(depth, fc, alpha, enabled=True):
         return torch.ones_like(depth)
     fc, alpha = float(fc), float(alpha)
     _validate_tgc_parameters(fc, alpha)
-    return torch.pow(10.0, tgc_attenuation_db(depth, fc, alpha) / 20.0)
+    depth_f = depth.to(dtype=torch.promote_types(depth.dtype, torch.float32))
+    return torch.pow(10.0, tgc_attenuation_db(depth_f, fc, alpha) / 20.0)
 
 
 def apply_tgc(envelope, depth, fc, alpha, enabled=True, *, depth_axis=0):
@@ -237,7 +238,7 @@ def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, rf_enve
     if not isinstance(ground_truth, dict) or not isinstance(targets, dict):
         raise ValueError("H5 ground_truth/reference_targets 必须是映射")
     main_algorithm = ground_truth.get("algorithm")
-    main_domain = ground_truth["signal_domain"]
+    main_domain = ground_truth.get("signal_domain")
     domain = main_domain if signal_domain is None else signal_domain
     algorithm = main_algorithm if algorithm is None else algorithm
     if not isinstance(algorithm, str) or not algorithm:

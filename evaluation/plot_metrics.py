@@ -15,8 +15,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from evaluation.comparison import load_comparison
 from evaluation.context import load_grids, read_phantom, resolve
-from evaluation.metrics import cyst_lateral_profile, db_to_display, normalize_db_panels
+from evaluation.metrics import (
+    build_square_label_map,
+    cyst_lateral_profile,
+    db_to_display,
+    normalize_db_panels,
+    target_response_peak,
+)
 from shared_core.cli_logging import log
 from shared_core.csv_io import read_dict_csv
 from shared_core.file_sets import replace_file_set
@@ -262,6 +269,9 @@ def read_rows(path):
         for key, value in row.items():
             if value is None or value.strip() == "":
                 converted[key] = np.nan
+                continue
+            if key == "method":
+                converted[key] = value
                 continue
             try:
                 converted[key] = float(value)
@@ -804,6 +814,7 @@ def _render_lateral_profile_plots(
     target_rows=None,
     profile_roi_index=None,
     profile_target_index=None,
+    profile_label=None,
 ):
     """Save lateral profile plot."""
     apply_style(DIAGNOSTIC)
@@ -825,6 +836,13 @@ def _render_lateral_profile_plots(
         center_x_mm,
         center_z_mm,
     )
+    target_mask = None
+    if selected_target_position is not None:
+        target_mask = (
+            build_square_label_map(x_mm, z_mm, targets, fwhm_window_mm)
+            == selected_target_position + 1
+        )
+    source_suffix = f" — {profile_label}" if profile_label else ""
     for page_idx, page_methods in enumerate(method_pages, start=1):
         profile_styles = build_profile_styles(methods, page_methods)
         page_suffix = "" if page_idx == 1 else f"_page{page_idx}"
@@ -867,7 +885,7 @@ def _render_lateral_profile_plots(
             ax.axhline(0.0, color="black", linestyle="--", linewidth=0.8, alpha=0.55)
             ax.set_title(
                 f"Lateral Cyst Profile (ROI {selected_roi_position + 1}; "
-                f"central axial-band envelope mean){page_title_suffix}",
+                f"central axial-band envelope mean){source_suffix}{page_title_suffix}",
                 pad=10,
             )
             ax.set_xlabel("Lateral offset from cyst center (mm)")
@@ -890,21 +908,16 @@ def _render_lateral_profile_plots(
             )
         if targets:
             target_point = targets[selected_target_position]
-            target_x_indices = np.flatnonzero(np.abs(x_mm - target_point["x_mm"]) < fwhm_window_mm)
-            target_z_indices = np.flatnonzero(np.abs(z_mm - target_point["z_mm"]) < fwhm_window_mm)
             display_x_mask = np.abs(x_mm - target_point["x_mm"]) < display_window_mm
             fig, ax = plt.subplots(figsize=(9.5, 3.6))
             y_upper = 0.0
             for i, method in zip(method_indices, page_methods, strict=True):
                 style = profile_styles[method]
-                if target_x_indices.size == 0 or target_z_indices.size == 0:
+                peak = target_response_peak(comparison[i], target_mask)
+                if peak is None:
                     continue
-                target_patch = comparison[i][np.ix_(target_z_indices, target_x_indices)]
-                if not np.any(np.isfinite(target_patch)):
-                    continue
-                peak_flat_index = int(np.nanargmax(target_patch))
-                target_peak = float(target_patch.flat[peak_flat_index])
-                peak_z_index = int(target_z_indices[peak_flat_index // target_x_indices.size])
+                peak_z_index, peak_x_index, _ = peak
+                target_peak = comparison[i, peak_z_index, peak_x_index]
                 profile = comparison[i, peak_z_index, display_x_mask].astype(np.float64)
                 if profile.size == 0 or not np.any(np.isfinite(profile)):
                     continue
@@ -940,7 +953,7 @@ def _render_lateral_profile_plots(
             ax.axvline(fwhm_window_mm, color="grey", linestyle=":", alpha=0.65, label="Target window")
             ax.axhline(-6.0, color="grey", linestyle=":", linewidth=0.8, alpha=0.7)
             ax.set_title(
-                f"Lateral Point-Target Profile (peak row within target window){page_title_suffix}",
+                f"Lateral Point-Target Profile (peak row within target window){source_suffix}{page_title_suffix}",
                 pad=10,
             )
             ax.set_xlabel("Lateral offset from target (mm)")
@@ -994,6 +1007,17 @@ def main(argv=None):
     )
     target_rows = read_rows(os.path.join(metrics_dir, "resolution_target_metrics.csv"))
 
+    comparison_path = resolve(meta.get("comparison_npy"))
+    h5_path = resolve(meta.get("h5_path"))
+    comparison = None
+    if comparison_path and h5_path and os.path.exists(comparison_path) and os.path.exists(h5_path):
+        digest = meta.get("comparison_sha256")
+        if digest:
+            comparison, _ = load_comparison(comparison_path, digest)
+            comparison = comparison.astype(np.float64)
+        else:
+            log("[PLOTS] comparison 缺少评估时的 SHA-256，跳过图像与剖面叠加", "WARNING")
+
     standard_metrics, auxiliary_metrics = build_metric_plots(summary_rows)
     save_bar_plot(
         os.path.join(metrics_dir, "standard_metrics.png"),
@@ -1030,15 +1054,17 @@ def main(argv=None):
         "Resolution groups",
         _repeat_references=repeat_references,
     )
-    comparison_path = meta.get("comparison_npy")
-    h5_path = meta.get("h5_path")
     phantom_path = meta.get("phantom_path")
-    if comparison_path:
-        comparison_path = resolve(comparison_path)
-    if h5_path:
-        h5_path = resolve(h5_path)
-    if comparison_path and h5_path and os.path.exists(comparison_path) and os.path.exists(h5_path):
-        comparison = np.load(comparison_path).astype(np.float64)
+    if comparison is not None:
+        profile_label = None
+        seed = meta.get("profile_realization_seed")
+        if seed is not None:
+            profile_label = f"MC realization 1 (seed {seed})"
+            target_rows = read_rows(os.path.join(metrics_dir, "profile_resolution_target_metrics.csv"))
+        elif (Path(metrics_dir) / "mc_protocol.json").is_file():
+            profile_label = "MC realization 1"
+            target_rows = read_rows(Path(comparison_path).parent / "metrics" / "resolution_target_metrics.csv")
+
         x_mm, z_mm = load_grids(h5_path)
         methods = meta.get("methods") or [row["method"] for row in summary_rows]
         if (
@@ -1129,6 +1155,7 @@ def main(argv=None):
             target_rows=target_rows,
             profile_roi_index=selected_roi_position + 1 if selected_roi_position is not None else None,
             profile_target_index=selected_target_position + 1 if selected_target_position is not None else None,
+            profile_label=profile_label,
         )
     else:
         remove_profile_outputs(metrics_dir)

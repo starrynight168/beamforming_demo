@@ -10,16 +10,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from pathlib import Path
 
-import numpy as np
-
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from evaluation.comparison import comparison_meta, load_comparison
 from evaluation.context import load_grids
 from shared_core.cli_logging import log
 from shared_core.file_sets import replace_files
@@ -40,13 +38,6 @@ def replace_pages(pending: list[tuple[Path, Path]]) -> None:
 
 
 
-def comparison_meta(directory: Path) -> dict | None:
-    candidate = directory / "metrics" / "evaluation_meta.json"
-    if not candidate.is_file():
-        return None
-    return json.loads(candidate.read_text(encoding="utf-8"))
-
-
 def replot_comparison(directory: Path) -> bool:
     array_path = directory / "comparison.npy"
     meta = comparison_meta(directory)
@@ -56,7 +47,7 @@ def replot_comparison(directory: Path) -> bool:
     if not h5_path.is_file():
         return False
     methods = [str(name) for name in meta.get("methods", [])]
-    images = np.load(array_path)
+    images, _ = load_comparison(array_path, meta.get("comparison_sha256"))
     if not methods or images.ndim != 3 or images.shape[0] != len(methods):
         return False
     x_mm, z_mm = load_grids(h5_path)

@@ -363,11 +363,14 @@ def run_comparison(args):
     result_images = {}
     depth_profiles = {}
     timings = {}
+    default_interps = {
+        domain: settings["algorithm_params"].get("interp", settings["interp_by_domain"][domain])
+        for domain in domain_inputs
+    }
     for domain, data in domain_inputs.items():
         result_images[domain] = {}
         depth_profiles[domain] = {}
-        default_interp = settings["algorithm_params"].get("interp", settings["interp_by_domain"][domain])
-        domain_interps = args.interps or (default_interp,)
+        domain_interps = args.interps or (default_interps[domain],)
         for interp in domain_interps:
             domain_settings = dict(settings)
             domain_settings["algorithm_params"] = settings["algorithm_params"] | {"interp": interp}
@@ -546,9 +549,7 @@ def run_comparison(args):
         "x_used_mm": x_selected,
         "depth_range_mm": args.depth_range_mm,
         "domains": list(args.domains),
-        "interps": list(args.interps) if args.interps else {
-            domain: settings["interp_by_domain"][domain] for domain in args.domains
-        },
+        "interps": list(args.interps) if args.interps else default_interps,
         "device": str(device),
         "iq_reference_mode": args.iq_reference,
         "iq_reference_source": iq_source,

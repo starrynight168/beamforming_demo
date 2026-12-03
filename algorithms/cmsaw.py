@@ -529,7 +529,7 @@ def main(argv=None):
     output = validate_db_output(output, (height, width), METHOD_NAME)
     weight_np = mv_bf.last_weight.cpu().numpy().astype(np.float32)
     dynamic_l_np = mv_bf.last_lengths.cpu().numpy()
-    if args.signal_domain == "rf":
+    if weight_np.shape[-2] != height:
         weight_np = resample_depth(weight_np, compute_z, z_grid).astype(np.float32)
         rows = nearest_row_indices(compute_z, z_grid)
         dynamic_l_np = dynamic_l_np[:, rows]

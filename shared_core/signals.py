@@ -28,7 +28,7 @@ def ddc_lowpass_coefficients(
     if type(taps) is not int or taps < 2:
         raise ValueError("DDC 低通阶数必须是至少为 2 的整数")
     cutoff = cutoff_over_fc * fc if cutoff_hz is None else cutoff_hz
-    if not 0.0 < cutoff < fs / 2.0:
+    if isinstance(cutoff, bool) or not 0.0 < cutoff < fs / 2.0:
         raise ValueError("DDC 低通截止频率必须位于 (0, fs/2)")
     return firwin(taps, cutoff / (fs / 2.0), window=window)
 
@@ -65,6 +65,10 @@ def _validate_iq_sampling(fs, fc):
         raise ValueError("IQ conversion requires fs > 0 and 0 < fc < fs/2")
 
 
+def minimum_ddc_samples(taps=DDC_LOWPASS_TAPS):
+    return 3 * taps + 1
+
+
 def _validate_iq_filter(lpf_coeffs, time_count):
     coefficients = np.asarray(lpf_coeffs)
     if (
@@ -74,7 +78,7 @@ def _validate_iq_filter(lpf_coeffs, time_count):
         or not np.isfinite(coefficients).all()
     ):
         raise ValueError("lpf_coeffs must be a finite real one-dimensional FIR filter")
-    if time_count <= 3 * coefficients.size:
+    if time_count < minimum_ddc_samples(coefficients.size):
         raise ValueError("RF time samples must exceed the filtfilt padding length")
     return coefficients
 

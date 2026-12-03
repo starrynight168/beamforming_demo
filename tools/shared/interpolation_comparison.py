@@ -44,5 +44,8 @@ def write_pairwise_metrics(rows, run_root, algorithm, dr):
                 "envelope_nrmse_relative_to_a_pct": 100 * np.sqrt(np.mean((env[a] - env[b]) ** 2)) / rms_a,
                 "envelope_rms_b_minus_a_db": 20 * np.log10(rms_b / rms_a),
             })
-    if records:
-        return write_csv(run_root / "metrics" / "pairwise_metrics.csv", records)
+    output_path = run_root / "metrics" / "pairwise_metrics.csv"
+    if not records:
+        output_path.unlink(missing_ok=True)
+        return None
+    return write_csv(output_path, records)

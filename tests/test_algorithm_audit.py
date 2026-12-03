@@ -113,6 +113,14 @@ class AlgorithmAuditTests(unittest.TestCase):
             resolve_beamformer_parameters("das", {}, {})
         self.assertIs(caught.exception, error)
 
+    def test_domain_interpolation_is_the_fallback_for_explicit_options(self):
+        defaults = {"interp_by_domain": {"iq": "linear"}}
+        domain = {"signal_domain": "iq"}
+        self.assertEqual(resolve_beamformer_parameters("mv", defaults, domain)["interp"], "linear")
+        common = {**defaults, "interp": "nearest"}
+        self.assertEqual(resolve_beamformer_parameters("mv", common, domain)["interp"], "nearest")
+        self.assertEqual(resolve_beamformer_parameters("mv", common, {**domain, "interp": "cubic"})["interp"], "cubic")
+
     def test_tool_wrapper_does_not_create_output_before_child_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "pending-output"
@@ -935,18 +943,21 @@ class AlgorithmAuditTests(unittest.TestCase):
 
             results = root / "results"
             with (
-                patch.object(compare_rf_iq_grid, "build_mv", return_value=(
+                patch.object(compare_rf_iq_grid, "build_beamformer") as beamform,
+                patch.object(compare_rf_iq_grid, "run_beamformer", return_value=(
                     cached, np.zeros_like(cached), 0.0,
-                )) as beamform,
+                )),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 compare_rf_iq_grid.main([
                     "--h5-path", str(path), "--output-dir", str(results),
                     "--iq-reference", "cached", "--domains", "rf", "--factors", "1",
-                    "--device", "cpu",
+                    "--interps", "nearest,cubic", "--device", "cpu",
                 ])
-            beamform.assert_called_once()
-            self.assertEqual(beamform.call_args.args[0], "rf")
+            self.assertEqual(
+                [(call.args[-2].signal_domain, call.args[-2].interp) for call in beamform.call_args_list],
+                [("rf", "nearest"), ("rf", "cubic")],
+            )
             with np.load(results / "data/iq_reference.npz") as reference:
                 gain = 10.0 ** (z * 100.0 / 20.0)
                 np.testing.assert_allclose(reference["envelope"], cached * 4.0 * gain[:, None])
@@ -1017,6 +1028,51 @@ class AlgorithmAuditTests(unittest.TestCase):
             with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     parse_rebeamform_args([option, value])
+
+    def test_grid_sweep_rejects_colliding_output_names_before_reconstruction(self):
+        from tools.code import rebeamform_invivo_grid as grid_tool
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample = root / "sample.h5"
+            sample.touch()
+            output = root / "output"
+            data = SimpleNamespace(sample=SimpleNamespace(
+                x_grid=np.linspace(-0.01, 0.01, 9), z_grid=np.linspace(0.001, 0.02, 9),
+            ))
+            with (
+                patch.object(grid_tool, "inspect_h5", return_value={"n": 1}),
+                patch.object(grid_tool, "read_sample_meta", return_value={"phantom_source": "in_vivo"}),
+                patch.object(grid_tool, "prepare_beamforming_input", return_value=data),
+                patch.object(grid_tool, "run_das") as run,
+                self.assertRaisesRegex(FileExistsError, "网格输出目录冲突"),
+            ):
+                grid_tool.main(["--data", str(sample), "--output-dir", str(output), "--device", "cpu",
+                                "--widths-mm", "4.0,4.00001", "--width-pixels", "5"])
+            run.assert_not_called()
+            self.assertFalse((output / "run_config.json").exists())
+
+    def test_grid_sweep_can_retry_failed_reconstruction(self):
+        from tools.code import rebeamform_invivo_grid as grid_tool
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample = root / "sample.h5"
+            sample.touch()
+            data = SimpleNamespace(sample=SimpleNamespace(
+                x_grid=np.linspace(-0.01, 0.01, 9), z_grid=np.linspace(0.001, 0.02, 9), c=1540.0,
+            ))
+            argv = ["--data", str(sample), "--output-dir", str(root / "output"), "--device", "cpu"]
+            with (
+                patch.object(grid_tool, "inspect_h5", return_value={"n": 1}),
+                patch.object(grid_tool, "read_sample_meta", return_value={"phantom_source": "in_vivo", "phantom_mode": "in_vivo"}),
+                patch.object(grid_tool, "prepare_beamforming_input", return_value=data),
+                patch.object(grid_tool, "run_das", side_effect=RuntimeError("reconstruction failed")) as run,
+            ):
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, "reconstruction failed"):
+                        grid_tool.main(argv)
+            self.assertEqual(run.call_count, 2)
 
     def test_stft_frequency_mv_matches_center_sample_with_full_spectrum(self):
         phase = 2 * np.pi * 3 * np.arange(128) / 16

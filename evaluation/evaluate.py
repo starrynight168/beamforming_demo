@@ -9,13 +9,16 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import h5py
 import numpy as np
 
+from evaluation.comparison import load_comparison
 from evaluation.context import (
     EXPERIMENT_CONTRAST_ROIS,
     EXPERIMENT_RESOLUTION_TARGETS,
@@ -41,7 +44,8 @@ from evaluation.metrics import (
 )
 from shared_core.cli_logging import is_scene_summary, log
 from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
-from shared_core.images import db_to_display
+from shared_core.file_sets import replace_files
+from shared_core.images import db_to_display, ground_truth_db
 from shared_core.paths import relative_path
 
 
@@ -62,7 +66,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--methods",
         default=None,
-        help="逗号分隔算法名,不含GT;省略或设为auto时从run_params.json读取",
+        help="逗号分隔算法名（不含 GT）。仅 comparison.npy 支持从 run_params.json 自动读取。",
     )
     parser.add_argument(
         "--method_labels", "--method-labels",
@@ -124,7 +128,7 @@ def resolve_signal_domain(explicit, stored_domains):
     )
 
 
-def load_method_names(args, comparison_path, n_panels, has_gt):
+def load_method_names(args, comparison_path, n_panels, has_gt, *, run_params=None):
     """Load method names."""
     methods_arg = args.methods
     if methods_arg is not None and methods_arg.strip().lower() == "auto":
@@ -133,6 +137,8 @@ def load_method_names(args, comparison_path, n_panels, has_gt):
         raise ValueError("--method_labels 必须与 --methods 一起使用")
     if methods_arg:
         methods = [m.strip().lower() for m in methods_arg.split(",") if m.strip()]
+        if run_params and "algorithms" in run_params and methods != run_params["algorithms"]:
+            raise ValueError("--methods 顺序与 run_params.json algorithms 不一致")
         names = [m.upper() for m in methods]
         if args.method_labels:
             labels = [m.strip() for m in args.method_labels.split(",") if m.strip()]
@@ -140,13 +146,9 @@ def load_method_names(args, comparison_path, n_panels, has_gt):
                 raise ValueError("--method_labels 数量必须与 --methods 数量一致")
             names = labels
     else:
-        params_path = os.path.join(os.path.dirname(comparison_path), "run_params.json")
-        if not os.path.exists(params_path):
-            raise FileNotFoundError(f"缺少当前格式的 run_params.json: {params_path}")
-        with open(params_path, encoding="utf-8") as f:
-            params = json.load(f)
-        if not isinstance(params, dict):
-            raise ValueError(f"run_params.json 顶层必须是对象: {params_path}")
+        params = run_params if run_params is not None else read_run_params(comparison_path)
+        if params is None:
+            raise FileNotFoundError("自动读取算法需要 comparison.npy 和同目录的 run_params.json，请显式指定 --methods")
         algorithms = params.get("algorithms")
         if algorithms is not None:
             if not isinstance(algorithms, list) or not all(
@@ -172,23 +174,54 @@ def load_method_names(args, comparison_path, n_panels, has_gt):
     return names
 
 
-def recorded_algorithm_sampling(comparison_path, h5_path, sample_index, signal_domain):
-    path = Path(comparison_path).with_name("run_params.json")
+def read_run_params(comparison_path):
+    comparison_path = Path(comparison_path)
+    if comparison_path.name.lower() != "comparison.npy":
+        return None
+    path = comparison_path.with_name("run_params.json")
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    except FileNotFoundError:
+        return None
     if not isinstance(record, dict):
-        return {}
-    scene, params = record.get("scene"), record.get("params")
-    if (
-        not isinstance(scene, dict) or not isinstance(params, dict)
-        or not isinstance(scene.get("h5_path"), str) or resolve(scene["h5_path"]) != h5_path
-        or scene.get("sample_idx") != sample_index or params.get("signal_domain") != signal_domain
+        raise ValueError(f"run_params.json 顶层必须是对象: {path}")
+    return record
+
+
+def validate_comparison_source(record, h5_path, sample_index, signal_domain):
+    scene = record.get("scene")
+    if "scene" in record and (
+        not isinstance(scene, dict)
+        or not isinstance(scene.get("h5_path"), str)
+        or Path(resolve(scene["h5_path"])).resolve() != Path(h5_path).resolve()
+        or type(scene.get("sample_idx")) is not int
+        or scene["sample_idx"] != sample_index
     ):
-        return {}
+        raise ValueError("comparison 的 run_params.json H5 路径或帧号与评估参数不一致")
+
+    params = record.get("params", {})
+    if not isinstance(params, dict):
+        raise ValueError("run_params.json params 必须是对象")
+    for domain in (params.get("signal_domain"), record.get("signal_domain")):
+        if domain is not None and domain != signal_domain:
+            raise ValueError("comparison 的 run_params.json 信号域与评估参数不一致")
     sampling = record.get("algorithm_depth_sampling")
-    return sampling if isinstance(sampling, dict) else {}
+    if scene is not None and params.get("signal_domain") == signal_domain and isinstance(sampling, dict):
+        return sampling
+    return {}
+
+
+def validate_comparison_reference(panel, h5_path, sample_index, signal_domain):
+    from algorithms.shared_core.envelope import rf_envelope_grid
+
+    with h5py.File(h5_path, "r") as hf:
+        reference = ground_truth_db(
+            hf, sample_index, rf_envelope_grid=rf_envelope_grid, signal_domain=signal_domain,
+        ).astype(np.float64)
+    if reference.shape != panel.shape or not np.allclose(
+        panel, reference - reference.max(), rtol=0, atol=1e-4,
+    ):
+        raise ValueError("comparison 的首个面板与所选 H5 帧的 GT 不一致")
 
 
 def picmus_resolution_groups(source, target_count):
@@ -433,6 +466,28 @@ def write_csv(path, rows, fieldnames):
         writer.writerows(rows)
 
 
+def clear_skipped_evaluation(out_dir, *input_paths):
+    root = Path(out_dir)
+    protected = {Path(path).resolve() for path in input_paths}
+    reports = (
+        "evaluation_meta.json", "evaluation_protocol_summary.txt", "summary_metrics.csv",
+        "contrast_roi_metrics.csv", "resolution_target_metrics.csv", "contrast_group_metrics.csv",
+        "resolution_group_metrics.csv", "profile_selection.json", "profile_resolution_target_metrics.csv",
+        "mc_protocol.json", "mc_metrics_by_run.csv", "mc_metrics_summary.csv",
+    )
+    plots = re.compile(
+        r"(standard_metrics|auxiliary_metrics|contrast_group_metrics|resolution_group_metrics"
+        r"|roi_targets|point_profile|cyst_profile)(?:_page[0-9]+)?\.png"
+    )
+    managed = [
+        path for path in root.glob("*")
+        if (path.name in reports or plots.fullmatch(path.name))
+        and path.is_file() and path.resolve() not in protected
+    ]
+    if managed:
+        replace_files((), managed, root)
+
+
 def main(extra_metadata=None, argv=None):
     """Run the command-line workflow."""
     args = parse_args(argv)
@@ -453,7 +508,11 @@ def main(extra_metadata=None, argv=None):
         fwhm_window_mm=args.fwhm_window_mm, signal_domain=requested_domain, infer_signal_domain=True,
     )
     if context is None:
-        log("[EVAL] Skipped | non-PICMUS sample")
+        clear_skipped_evaluation(out_dir, comparison_path, h5_path)
+        log(
+            "[EVAL] Skipped | non-PICMUS sample",
+            path=Path(out_dir) / "evaluation.log" if Path(out_dir).is_dir() else None,
+        )
         return
     meta_from_h5 = context["meta"]
     mode, source = context["mode"], context["source"]
@@ -463,7 +522,15 @@ def main(extra_metadata=None, argv=None):
     )
     has_gt = meta_from_h5["has_gt_by_domain"][signal_domain]
 
-    comparison = np.load(comparison_path).astype(np.float64)
+    run_params = read_run_params(comparison_path)
+    record = run_params or {}
+    if "comparison_sha256" in record and not isinstance(record["comparison_sha256"], str):
+        raise ValueError("run_params.json 的 comparison_sha256 必须是字符串")
+    algorithm_sampling = validate_comparison_source(record, h5_path, args.h5_sample_idx, signal_domain)
+    comparison, comparison_sha256 = load_comparison(
+        comparison_path, record.get("comparison_sha256"), record_sha256=True,
+    )
+    comparison = comparison.astype(np.float64)
     x_mm, z_mm = context["x_mm"], context["z_mm"]
     if comparison.ndim != IMAGE_STACK_DIMENSIONS or comparison.shape[0] < 1:
         raise ValueError(
@@ -476,16 +543,17 @@ def main(extra_metadata=None, argv=None):
     if not np.all(np.isfinite(comparison)):
         bad_count = int(comparison.size - np.count_nonzero(np.isfinite(comparison)))
         raise ValueError(f"comparison 包含 {bad_count} 个 NaN/Inf,拒绝生成无效指标")
-    methods = load_method_names(args, comparison_path, comparison.shape[0], has_gt)
+    methods = load_method_names(args, comparison_path, comparison.shape[0], has_gt, run_params=run_params)
     peaks = comparison.max(axis=(1, 2))
     comparison = normalize_db_panels(comparison)
+    if has_gt:
+        validate_comparison_reference(comparison[0], h5_path, args.h5_sample_idx, signal_domain)
 
     distortion_z_offset_mm = context["distortion_z_offset_mm"]
     os.makedirs(out_dir, exist_ok=True)
     log_path = os.path.join(out_dir, "evaluation.log")
     grid = grid_metadata(x_mm / 1000.0, z_mm / 1000.0)
     reference = meta_from_h5.get("reference_by_domain", {}).get(signal_domain)
-    algorithm_sampling = recorded_algorithm_sampling(comparison_path, h5_path, args.h5_sample_idx, signal_domain)
     log(f"[EVAL] H5={h5_path} | frame={args.h5_sample_idx} | domain={signal_domain}", path=log_path)
     log(f"[NORMALIZATION] input_peak_db={peaks.tolist()} | output_peak_db=0", path=log_path)
     standalone = not is_scene_summary()
@@ -744,6 +812,7 @@ def main(extra_metadata=None, argv=None):
     meta = {
         "evaluation_protocol": "picmus",
         "comparison_npy": relative_path(comparison_path),
+        "comparison_sha256": comparison_sha256,
         "h5_path": relative_path(h5_path),
         "h5_sample_idx": args.h5_sample_idx,
         "mode": mode,

@@ -181,12 +181,14 @@ def write_all_rows(rows, path):
     return write_csv(path, rows, fields)
 
 
-def collect_metrics(scenes, domains, run_root):
+def collect_metrics(scenes, domains, run_root, evaluated_scenes):
     """Collect evaluated PICMUS metrics and beamforming runtimes across (domain x scene)."""
     records = []
     metric_fields = None
     for domain in domains:
         for scene in scenes:
+            if (domain, scene["id"]) not in evaluated_scenes:
+                continue
             scene_root = run_root / domain / scene["id"]
             metrics_path = scene_root / "metrics" / "summary_metrics.csv"
             if not metrics_path.is_file():
@@ -230,9 +232,10 @@ def collect_metrics(scenes, domains, run_root):
                             "runtime_sec": runtime_sec,
                         }
                     )
-    if not records or not metric_fields:
-        return None
     output_path = run_root / "metrics" / "four_scene_metrics.csv"
+    if not records or not metric_fields:
+        output_path.unlink(missing_ok=True)
+        return None
     fields = ["signal_domain", "scenario", "h5_path", "sample_idx"]
     for field in (*metric_fields, "ssim_reference_scope", "ROI2_CR_dB", "runtime_sec"):
         if field not in fields:
@@ -243,7 +246,7 @@ def collect_metrics(scenes, domains, run_root):
 
 def save_interp_sweep_curve(records, scenes, domains, interps, output_dir):
     """Plot dot-and-line metric sweeps across (signal_domain x interp) using shared style."""
-    apply_style(DIAGNOSTIC)
+    output_path = Path(output_dir) / "interp_sweep_metrics.png"
     available = []
     for metric, label in CURVE_METRICS:
         seen_interps = set()
@@ -260,8 +263,10 @@ def save_interp_sweep_curve(records, scenes, domains, interps, output_dir):
         if len(seen_interps) >= 2:
             available.append((metric, label))
     if not available:
+        output_path.unlink(missing_ok=True)
         return None
 
+    apply_style(DIAGNOSTIC)
     ncols = 3
     nrows = math.ceil(len(available) / ncols)
     fig, axes = plt.subplots(
@@ -331,11 +336,10 @@ def save_interp_sweep_curve(records, scenes, domains, interps, output_dir):
     for ax in list(axes.flat)[len(available):]:
         ax.set_visible(False)
 
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     return save_figure(
         fig,
-        output_dir / "interp_sweep_metrics.png",
+        output_path,
         profile=DIAGNOSTIC,
     )[0]
 
@@ -514,6 +518,7 @@ def main(argv=None):
 
     dr = float((config.get("params", {}) or {}).get("dr", 60.0))
     all_rows = []
+    evaluated_scenes = set()
     for domain in domains:
         domain_config = deepcopy(config)
         domain_config.setdefault("params", {})["signal_domain"] = domain
@@ -577,7 +582,7 @@ def main(argv=None):
                 rows, scene_root, algorithm, "interp"
             )
             if metrics_enabled and scene["role"] == "picmus":
-                workflow.run_ablation_evaluation(
+                metrics_dir = workflow.run_ablation_evaluation(
                     rows,
                     scene_root,
                     scene["h5_path"],
@@ -587,6 +592,8 @@ def main(argv=None):
                     dr,
                     domain,
                 )
+                if metrics_dir is not None:
+                    evaluated_scenes.add((domain, scene["id"]))
 
     all_rows_path = run_root / "metrics" / "all_scene_runs.csv"
     write_all_rows(all_rows, all_rows_path)
@@ -599,13 +606,8 @@ def main(argv=None):
     pairwise_path = None
     if metrics_enabled:
         pairwise_path = write_pairwise_metrics(all_rows, run_root, algorithm, dr)
-    if metrics_enabled:
-        collected = collect_metrics([scene for scene in scenes if scene["role"] == "picmus"], domains, run_root)
-        if collected:
-            metrics_path, records = collected
-            curve_path = save_interp_sweep_curve(
-                records, scenes, domains, interps, run_root / "figures"
-            )
+        metrics_path, records = collect_metrics(scenes, domains, run_root, evaluated_scenes) or (None, ())
+        curve_path = save_interp_sweep_curve(records, scenes, domains, interps, run_root / "figures")
 
     workflow.append_run_log(
         {

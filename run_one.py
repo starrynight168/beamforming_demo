@@ -46,6 +46,7 @@ from shared_core.plot_style import (
     style_axes,
 )
 from shared_core.h5_schema import require_h5_schema
+from shared_core.hashing import sha256_file
 from shared_core.data import embedded_config
 from shared_core.geometry import image_extent_mm
 from shared_core.file_sets import replace_file_set
@@ -213,7 +214,15 @@ def value_to_cli_args(name, value):
         return []
     option = f"--{name}"
     if isinstance(value, bool):
-        return [option] if value else [f"--no_{name}"]
+        if value:
+            return [option]
+        negative_options = {
+            "fbss": "--no_fbss",
+            "dynamic_aperture": "--no_dynamic_aperture",
+            "tgc": "--no_tgc",
+        }
+        negative = negative_options.get(name)
+        return [negative] if negative else []
     if isinstance(value, (list, tuple)):
         return [option, ",".join(str(item) for item in value)]
     return [option, str(value)]
@@ -789,6 +798,7 @@ def run_scene(args, *, executor=None):
         }
         run_params = {
             "scene": scene,
+            "comparison_sha256": sha256_file(comparison_path),
             "algorithms": methods,
             "algorithm_labels": dict(zip(methods, labels, strict=True)),
             "params": params,

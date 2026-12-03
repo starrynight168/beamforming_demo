@@ -1,0 +1,69 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from algorithms import cmsaw
+from run_one import value_to_cli_args
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_algorithm_boolean_false_omits_unsupported_negative_switch(self):
+        self.assertEqual(value_to_cli_args("force_gpu_eigh", False), [])
+        self.assertEqual(value_to_cli_args("fbss", False), ["--no_fbss"])
+        self.assertEqual(value_to_cli_args("force_gpu_eigh", True), ["--force_gpu_eigh"])
+
+    def test_cmsaw_resamples_iq_auxiliary_arrays_to_native_depth(self):
+        z_grid = np.array([0.0, 1.0, 2.0], dtype=np.float32)
+        compute_z = np.linspace(0.0, 2.0, 5, dtype=np.float32)
+        sample = SimpleNamespace(c=1540.0, fc=5e6, fs=20e6, pitch=0.0003, n_elem=3,
+                                 z_grid=z_grid, x_grid=np.arange(3, dtype=np.float32))
+        input_data = SimpleNamespace(sample=sample, selected_angles=np.array([0.0]),
+                                     i_data=np.zeros((1, 3, 3)), q_data=np.zeros((1, 3, 3)),
+                                     t0=np.zeros(1))
+        args = SimpleNamespace(
+            h5_path="unused.h5", h5_sample_idx=0, select_angles="all", signal_domain="iq",
+            c=None, dynamic_aperture=False, fbss=False, mv_axis="rx", f_number=1.5,
+            mv_dl=0.01, subarray_ratio=0.5, temporal_win=1, window="rect", interp="linear",
+            lmax_ratio=0.5, min_subarray_len=2, delta_max=1.0, gamma=1.0,
+            clip_percentile=100.0, tgc=False, tgc_alpha=0.5, dr=60.0, output_dir="unused",
+        )
+        beamformer = SimpleNamespace(last_weight=torch.ones((5, 3)),
+                                     last_lengths=torch.ones((1, 5, 3), dtype=torch.int64))
+        saved = {}
+
+        def save_algorithm_result(*values, **kwargs):
+            saved.update(kwargs["extra_arrays"])
+            return Path(tempfile.gettempdir()) / "cmsaw-review"
+
+        with (
+            patch.object(cmsaw, "build_parser", return_value=SimpleNamespace(parse_args=lambda _argv: args)),
+            patch.object(cmsaw, "resolve_device", return_value="cpu"),
+            patch.object(cmsaw, "resolve_project_path", side_effect=lambda path, _root: Path(path)),
+            patch.object(cmsaw, "validate_cmsaw_params"),
+            patch.object(cmsaw, "prepare_beamforming_input", return_value=input_data),
+            patch.object(cmsaw, "algorithm_depth_grid", return_value=compute_z),
+            patch.object(cmsaw, "log_beamforming_start"),
+            patch.object(cmsaw, "build_beamformer", return_value=beamformer),
+            patch.object(cmsaw, "run_beamformer", return_value=(None, None, 0.0)),
+            patch.object(cmsaw, "beamformed_image", return_value=(
+                np.ones((3, 3)), np.array([[0.0, -1.0, -2.0]] * 3),
+            )),
+            patch.object(cmsaw, "save_algorithm_result", side_effect=save_algorithm_result),
+            patch.object(cmsaw, "log"),
+        ):
+            cmsaw.main([])
+
+        self.assertEqual(saved["weight"].shape, (3, 3))
+        self.assertEqual(saved["subarray_length"].shape, (1, 3, 3))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -121,13 +121,11 @@ def write_all_rows(rows, path):
     return write_csv(path, rows, fields)
 
 
-def collect_metrics(scenes, run_root):
+def collect_metrics(evaluated_scenes, run_root):
     records = []
     metric_fields = None
-    for scene in scenes:
-        if scene["role"] != "picmus":
-            continue
-        metrics_path = run_root / scene["id"] / "metrics" / "summary_metrics.csv"
+    for scene, metrics_dir in evaluated_scenes:
+        metrics_path = metrics_dir / "summary_metrics.csv"
         if not metrics_path.is_file():
             continue
         with metrics_path.open(encoding="utf-8-sig", newline="") as stream:
@@ -142,9 +140,10 @@ def collect_metrics(scenes, run_root):
                         **row,
                     },
                 )
-    if not records or not metric_fields:
-        return None
     output_path = run_root / "metrics" / "four_scene_metrics.csv"
+    if not records or not metric_fields:
+        output_path.unlink(missing_ok=True)
+        return None
     fields = ["scenario", "h5_path", "sample_idx", *metric_fields]
     write_csv(output_path, records, fields)
     return output_path, records
@@ -158,7 +157,7 @@ def method_c(method):
 
 
 def save_c_sweep_curve(records, scenes, output_dir):
-    apply_style(DIAGNOSTIC)
+    output_path = output_dir / "c_sweep_metrics.png"
     available = []
     for metric, label in CURVE_METRICS:
         speeds = set()
@@ -173,7 +172,9 @@ def save_c_sweep_curve(records, scenes, output_dir):
         if len(speeds) >= 2:
             available.append((metric, label))
     if not available:
+        output_path.unlink(missing_ok=True)
         return None
+    apply_style(DIAGNOSTIC)
     ncols = 3
     nrows = math.ceil(len(available) / ncols)
     fig, axes = plt.subplots(
@@ -229,7 +230,7 @@ def save_c_sweep_curve(records, scenes, output_dir):
         ax.set_visible(False)
     return save_figure(
         fig,
-        output_dir / "c_sweep_metrics.png",
+        output_path,
         profile=DIAGNOSTIC,
     )[0]
 
@@ -371,13 +372,14 @@ def main():
         rows_by_scene[scene["id"]] = rows
         workflow.write_summary(rows, scene_root / "metrics" / "ablation_summary.csv")
 
+    evaluated_scenes = []
     for scene in scenes:
         scene_root = run_root / scene["id"]
         rows = rows_by_scene[scene["id"]]
         workflow.save_ablation_overview(rows, scene_root, "mv", "c")
         workflow.collect_ablation_individual_images(rows, scene_root, "mv", "c")
         if metrics_enabled and scene["role"] == "picmus":
-            workflow.run_ablation_evaluation(
+            metrics_dir = workflow.run_ablation_evaluation(
                 rows,
                 scene_root,
                 scene["h5_path"],
@@ -387,16 +389,16 @@ def main():
                 float((config.get("params", {}) or {}).get("dr", 60.0)),
                 (config.get("params", {}) or {}).get("signal_domain", "iq"),
             )
+            if metrics_dir is not None:
+                evaluated_scenes.append((scene, metrics_dir))
 
     all_rows_path = run_root / "metrics" / "all_scene_runs.csv"
     write_all_rows(all_rows, all_rows_path)
     curve_path = None
     metrics_path = None
     if metrics_enabled:
-        collected = collect_metrics(scenes, run_root)
-        if collected:
-            metrics_path, records = collected
-            curve_path = save_c_sweep_curve(records, scenes, run_root / "figures")
+        metrics_path, records = collect_metrics(evaluated_scenes, run_root) or (None, ())
+        curve_path = save_c_sweep_curve(records, scenes, run_root / "figures")
 
     workflow.append_run_log(
         {

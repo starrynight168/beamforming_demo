@@ -258,12 +258,13 @@ def profile_sidelobe_metrics(profile_db):
 
 
 def build_square_label_map(x_mm, z_mm, targets, half_width_mm, z_offset_mm=0.0):
-    """Build the additive, one-based target mask used by PICMUS MATLAB code."""
+    """Label pixels owned by exactly one target, leaving overlapping pixels unassigned."""
     labels = np.zeros((len(z_mm), len(x_mm)), dtype=np.int32)
     for target_idx, target in enumerate(targets, 1):
         x_mask = np.abs(x_mm - target["x_mm"]) < half_width_mm
         z_mask = np.abs(z_mm - (target["z_mm"] + z_offset_mm)) < half_width_mm
-        labels[np.ix_(z_mask, x_mask)] += target_idx
+        region = np.ix_(z_mask, x_mask)
+        labels[region] = np.where(labels[region] == 0, target_idx, -1)
     return labels
 
 
@@ -292,10 +293,9 @@ def target_resolution(
     window_mm,
     target_idx=None,
     label_map=None,
+    include_unmeasurable=False,
 ):
-    # The official implementation first adds all numbered ROIs into one label
-    # image. Thus overlaps are intentionally excluded from each individual ROI.
-    """Execute target resolution."""
+    """Measure the peak and profiles inside the target's exclusive window."""
     if target_idx is None:
         raise ValueError("target_idx is required for PICMUS resolution evaluation")
     if label_map is None:
@@ -304,13 +304,10 @@ def target_resolution(
     else:
         target_label = target_idx
     target_mask = label_map == target_label
-    z_ids, x_ids = np.where(target_mask)
-    if z_ids.size == 0:
-        return None
     peak = target_response_peak(db_img, target_mask)
-    if peak is None:
+    if peak is None and not include_unmeasurable:
         return None
-    iz, ix, response_detected = peak
+    response_detected = peak is not None and peak[2]
     result = {
         "target_x_mm": target["x_mm"],
         "target_z_mm": target["z_mm"],
@@ -327,8 +324,12 @@ def target_resolution(
         "localization_error_mm": np.nan,
         "target_response_detected": response_detected,
     }
+    if include_unmeasurable:
+        result["target_window_sampled"] = peak is not None
     if not response_detected:
         return result
+    iz, ix, _ = peak
+    z_ids, x_ids = np.where(target_mask)
     masked = np.full_like(db_img, np.nanmin(db_img), dtype=np.float64)
     masked[target_mask] = db_img[target_mask]
     z_slice = slice(int(z_ids.min()), int(z_ids.max()) + 1)

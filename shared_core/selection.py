@@ -26,7 +26,7 @@ def select_angle_indices(angles, selection):
             return np.arange(values.size, dtype=np.int64)
         if mode == "center":
             return np.asarray([int(np.argmin(np.abs(values)))], dtype=np.int64)
-        if not mode.isdigit():
+        if not (mode.isascii() and mode.isdigit()):
             raise ValueError(f"不支持的角度选择: {selection!r}")
         selection = int(mode)
     if isinstance(selection, (bool, np.bool_)):
