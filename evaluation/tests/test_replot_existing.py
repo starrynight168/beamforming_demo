@@ -14,8 +14,9 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from evaluation.replot_existing import comparison_meta, replace_pages, replot_comparison
+from evaluation.replot_existing import comparison_meta, main, replace_pages, replot_comparison
 from shared_core.h5_schema import write_h5_schema
+from shared_core.hashing import sha256_file
 
 
 class ReplotExistingTests(unittest.TestCase):
@@ -61,19 +62,38 @@ class ReplotExistingTests(unittest.TestCase):
                 write_h5_schema(handle)
                 handle.create_dataset("x_grid", data=[0.0, 0.001, 0.002])
                 handle.create_dataset("z_grid", data=[0.01, 0.02])
-            np.save(root / "comparison.npy", np.zeros((1, 2, 3)))
-            (metrics / "evaluation_meta.json").write_text(
-                json.dumps({"h5_path": str(h5_path), "methods": ["das"]}),
-                encoding="utf-8",
-            )
+            comparison = root / "comparison.npy"
+            np.save(comparison, np.zeros((1, 2, 3)))
+            metadata = metrics / "evaluation_meta.json"
+            record = {
+                "comparison_npy": str(comparison),
+                "h5_path": str(h5_path),
+                "methods": ["das"],
+                "comparison_sha256": sha256_file(comparison),
+            }
+            metadata.write_text(json.dumps(record), encoding="utf-8")
             save_comparison = Mock()
             fake_run_one = types.ModuleType("run_one")
             fake_run_one.save_comparison = save_comparison
 
             with patch.dict(sys.modules, {"run_one": fake_run_one}):
                 self.assertTrue(replot_comparison(root))
+                self.assertEqual(save_comparison.call_args.args[2], [0.0, 2.0, 20.0, 10.0])
+                self.assertEqual(save_comparison.call_args.args[3], root / "comparison.png")
 
-            self.assertEqual(save_comparison.call_args.args[2], [0.0, 2.0, 20.0, 10.0])
+                alternate = root / "alternate.npy"
+                np.save(alternate, np.ones((1, 2, 3)))
+                record.update(comparison_npy=str(alternate), comparison_sha256=sha256_file(alternate))
+                metadata.write_text(json.dumps(record), encoding="utf-8")
+                for original_exists in (True, False):
+                    with self.subTest(original_exists=original_exists):
+                        if not original_exists:
+                            comparison.unlink()
+                        save_comparison.reset_mock()
+                        self.assertEqual(main(["--root", str(root)]), 0)
+                        save_comparison.assert_called_once()
+                        np.testing.assert_array_equal(save_comparison.call_args.args[0], np.ones((1, 2, 3)))
+                        self.assertEqual(save_comparison.call_args.args[3], root / "alternate.png")
 
 
 if __name__ == "__main__":

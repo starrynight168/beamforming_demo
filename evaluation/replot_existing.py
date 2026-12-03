@@ -39,12 +39,12 @@ def replace_pages(pending: list[tuple[Path, Path]]) -> None:
 
 
 def replot_comparison(directory: Path) -> bool:
-    array_path = directory / "comparison.npy"
     meta = comparison_meta(directory)
-    if meta is None or not array_path.is_file():
+    if meta is None or not meta.get("comparison_npy"):
         return False
+    array_path = portable_path(meta["comparison_npy"])
     h5_path = portable_path(meta.get("h5_path", ""))
-    if not h5_path.is_file():
+    if not array_path.is_file() or not h5_path.is_file():
         return False
     methods = [str(name) for name in meta.get("methods", [])]
     images, _ = load_comparison(array_path, meta.get("comparison_sha256"))
@@ -61,7 +61,7 @@ def replot_comparison(directory: Path) -> bool:
         [images[index] for index in range(len(methods))],
         titles,
         extent,
-        directory / "comparison.png",
+        directory / array_path.with_suffix(".png").name,
         float(meta.get("dr", 60.0)),
     )
     return True
@@ -73,8 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root
     comparisons = skipped = 0
-    for path in sorted(root.rglob("comparison.npy")):
-        if replot_comparison(path.parent):
+    for path in sorted(root.rglob("metrics/evaluation_meta.json")):
+        if replot_comparison(path.parent.parent):
             comparisons += 1
         else:
             skipped += 1
