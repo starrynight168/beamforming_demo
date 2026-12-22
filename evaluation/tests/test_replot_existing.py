@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -14,9 +13,10 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from evaluation.replot_existing import comparison_meta, main, replace_pages, replot_comparison
-from shared_core.h5_schema import write_h5_schema
-from shared_core.hashing import sha256_file
+from evaluation.replot_existing import comparison_meta, main, replot_comparison
+from shared_core.io_utils import replace_pages
+from shared_core.h5_metadata import write_h5_schema
+from shared_core.io_utils import sha256_file
 
 
 class ReplotExistingTests(unittest.TestCase):
@@ -73,10 +73,7 @@ class ReplotExistingTests(unittest.TestCase):
             }
             metadata.write_text(json.dumps(record), encoding="utf-8")
             save_comparison = Mock()
-            fake_run_one = types.ModuleType("run_one")
-            fake_run_one.save_comparison = save_comparison
-
-            with patch.dict(sys.modules, {"run_one": fake_run_one}):
+            with patch("evaluation.replot_existing.save_comparison", save_comparison):
                 self.assertTrue(replot_comparison(root))
                 self.assertEqual(save_comparison.call_args.args[2], [0.0, 2.0, 20.0, 10.0])
                 self.assertEqual(save_comparison.call_args.args[3], root / "comparison.png")

@@ -2,11 +2,11 @@
 
 # ruff: noqa: E402
 
+import sys
 from pathlib import Path
 
 import numpy as np
 import torch
-
 
 if __package__:
     from algorithms.bootstrap import initialize_project_path
@@ -15,30 +15,28 @@ else:
 
 PROJECT_ROOT = initialize_project_path(__file__)
 
-from shared_core.geometry import element_positions, plane_wave_distance, receive_distance
-from shared_core.phase import carrier_phase, phase_factors, rotate_components
-
 from algorithms import mv
 from algorithms.shared_core.beamforming import (
     aperture_window_1d,
     discrete_receive_rows,
     interpolate_multi_angle_channel_samples,
 )
-from shared_core.cli_logging import log
-from algorithms.shared_core.common import (
+from algorithms.shared_core.runtime import (
     build_beamformer,
-    resolve_device,
-    algorithm_depth_grid,
-    beamformed_image,
-    nearest_row_indices,
-    prepare_beamforming_input,
-    log_beamforming_start,
-    resolve_project_path,
-    resample_depth,
-    run_beamformer,
-    save_algorithm_result,
-    validate_db_output,
+    format_common_title_parts,
+    run_algorithm_cli,
 )
+from shared_core.cli_logging import log
+from shared_core.depth_grid import nearest_row_indices, resample_depth
+from shared_core.geometry import (
+    element_positions,
+    geometric_aperture,
+    plane_wave_distance,
+    receive_distance,
+)
+from shared_core.signals import carrier_phase, phase_factors, rotate_components
+from shared_core.validation import resolve_device
+
 
 # ================= 命令行参数配置 =================
 def build_parser(params=None):
@@ -69,6 +67,7 @@ ALGORITHM_METADATA = {
     "description": "CMSAW:基于 MV 相位的内存加权方法",
     "supports_depth_subdivisions": True,
     "project_sources": ("algorithms/mv.py",),
+    "required_cache_arrays": (("weight", "image"), ("subarray_length", "angle_image")),
 }
 
 METHOD_NAME = "cmsaw"
@@ -144,11 +143,75 @@ def delayed_iq(sample, angle_idx, interp, device=None, *, geometry=None, return_
     return delayed
 
 
-def _aperture_rows(z_grid, x_grid, n_channels, pitch, f_number, dynamic_aperture, window, device):
+def _aperture_rows(z_grid, x_grid, n_channels, pitch, f_number, dynamic_aperture, window, device,
+                   aperture_counts=None, aperture_starts=None):
     x_t = torch.from_numpy(x_grid).to(device)
-    rows = list(discrete_receive_rows(z_grid, x_t, n_channels, pitch, f_number, dynamic_aperture))
+    rows = list(discrete_receive_rows(z_grid, x_t, n_channels, pitch, f_number, dynamic_aperture,
+                                      aperture_counts=aperture_counts, aperture_starts=aperture_starts))
     windows = {k: aperture_window_1d(k, window, device)[None] for k in {row[0] for row in rows}}
     return [(k, channels, windows[k]) for k, _, channels in rows]
+
+
+def _geometric_cmsaw_weights(data, geometry, window, lmax_ratio, min_subarray_len,
+                             delta_max, gamma, clip_percentile, valid_mask, return_lengths):
+    counts, starts = (np.asarray(part) for part in geometry)
+    height, width, channels = data.shape[1:]
+    if (counts.shape != (height, width) or starts.shape != counts.shape
+            or np.any(counts < 0) or np.any(starts < 0) or np.any(starts + counts > channels)):
+        raise ValueError("Invalid geometric receive aperture")
+    device = data.device
+    if valid_mask is not None:
+        valid_mask = valid_mask.to(device=device, dtype=torch.bool)
+    groups = []
+    for k in np.unique(counts):
+        if k == 0:
+            continue
+        pixels = np.flatnonzero(counts.reshape(-1) == k)
+        first = starts.reshape(-1)[pixels]
+        groups.append((int(k), torch.as_tensor(pixels, device=device), torch.as_tensor(first, device=device),
+                       aperture_window_1d(int(k), window, device)))
+    angle_weights, angle_lengths = [], []
+    for angle_index, angle in enumerate(data):
+        angle = angle / angle.abs().amax().clamp_min(torch.finfo(angle.real.dtype).tiny)
+        flat = angle.reshape(-1, channels)
+        mask = valid_mask[angle_index].reshape(-1, channels) if valid_mask is not None else None
+        sigma = torch.zeros(height * width, device=device, dtype=torch.float32)
+        adaptive = torch.zeros(height * width, device=device, dtype=torch.bool)
+        for k, pixels, first, weights in groups:
+            indices = first[:, None] + torch.arange(k, device=device)
+            active = flat[pixels].gather(1, indices) * weights
+            valid = ((mask[pixels].gather(1, indices) & (weights != 0)).any(dim=1)
+                     if mask is not None else (active.abs() > 0).any(dim=1))
+            sigma[pixels] = active.abs().std(dim=1, unbiased=False)
+            adaptive[pixels] = valid & (k > 1)
+        sigma_prime = torch.zeros_like(sigma)
+        if adaptive.any():
+            raw = (sigma[adaptive] + 1e-12).pow(-1.0 / 3.0)
+            sigma_prime[adaptive] = (raw - raw.min()) / (raw.max() - raw.min() + 1e-12)
+        weight = torch.zeros_like(sigma)
+        lengths = torch.zeros(height * width, device=device, dtype=torch.int16)
+        for k, pixels, first, weights in groups:
+            indices = first[:, None] + torch.arange(k, device=device)
+            raw = flat[pixels].gather(1, indices).reshape(1, 1, -1, k)
+            valid = mask[pixels].gather(1, indices).reshape_as(raw) if mask is not None else None
+            group_weight, group_length = cmsaw_weight_from_delayed_data(
+                raw, [0], np.arange(pixels.numel()), 1, 1, True, window,
+                lmax_ratio, min_subarray_len, delta_max, 1.0, 100.0, True,
+                aperture_rows=[(k, None, weights[None])], valid_mask=valid,
+                _normalize_input=False, _sigma_prime_override=sigma_prime[pixels].reshape(1, -1),
+            )
+            weight[pixels] = group_weight.reshape(-1)
+            lengths[pixels] = group_length.reshape(-1)
+        if clip_percentile < 100:
+            positive = weight[adaptive & (weight > 0)]
+            if positive.numel():
+                weight = torch.where(adaptive, weight.clamp(max=torch.quantile(positive, clip_percentile / 100)), weight)
+        if gamma != 1:
+            weight.pow_(gamma)
+        angle_weights.append(weight.reshape(height, width))
+        angle_lengths.append(lengths.reshape(height, width))
+    combined = torch.stack(angle_weights).mean(dim=0)
+    return (combined, torch.stack(angle_lengths)) if return_lengths else combined
 
 
 def cmsaw_weight_from_delayed_data(
@@ -168,6 +231,9 @@ def cmsaw_weight_from_delayed_data(
     *,
     aperture_rows=None,
     valid_mask=None,
+    aperture_geometry=None,
+    _normalize_input=True,
+    _sigma_prime_override=None,
 ):
     """Compute CMSAW weights for delayed channel data."""
     validate_cmsaw_params(
@@ -191,6 +257,11 @@ def cmsaw_weight_from_delayed_data(
     x_grid = np.asarray(x_grid, dtype=np.float32)
     if z_grid.shape != (height,) or x_grid.shape != (width,) or n_channels < 1:
         raise ValueError("delayed IQ shape must match the image grids and have channels")
+    if aperture_geometry is not None:
+        return _geometric_cmsaw_weights(
+            data, aperture_geometry, window, lmax_ratio, min_subarray_len,
+            delta_max, gamma, clip_percentile, valid_mask, return_lengths,
+        )
     if aperture_rows is None:
         aperture_rows = _aperture_rows(
             z_grid, x_grid, n_channels, pitch, f_number, dynamic_aperture, window, data_device,
@@ -217,8 +288,9 @@ def cmsaw_weight_from_delayed_data(
     angle_weights = []
     angle_lengths = []
     for angle_index, angle_data in enumerate(data):
-        scale = angle_data.abs().amax().clamp_min(torch.finfo(angle_data.real.dtype).tiny)
-        angle_data = angle_data / scale
+        if _normalize_input:
+            scale = angle_data.abs().amax().clamp_min(torch.finfo(angle_data.real.dtype).tiny)
+            angle_data = angle_data / scale
         sigma = torch.empty((height, width), dtype=torch.float32, device=data_device)
         valid_pixel = torch.empty((height, width), dtype=torch.bool, device=data_device)
         active_groups = []
@@ -242,6 +314,8 @@ def cmsaw_weight_from_delayed_data(
             sigma_prime[adaptive_pixels] = (raw_sigma_prime - raw_sigma_prime.min()) / (
                 raw_sigma_prime.max() - raw_sigma_prime.min() + 1e-12
             )
+        if _sigma_prime_override is not None:
+            sigma_prime = _sigma_prime_override
         weight = torch.zeros_like(sigma)
         length_map = torch.zeros(
             (height, width),
@@ -364,6 +438,11 @@ class CMSAWBeamformerIQ:
         self.c = float(c)
         self.fs = float(fs)
         self.fc = float(fc)
+        self.aperture_geometry = (
+            geometric_aperture(self.x_grid, self.z_grid, self.pitch, self.n_elem, self.options.f_number)[:2]
+            if getattr(self.options, "dynamic_aperture", False)
+            and getattr(self.options, "aperture_mode", "discrete") == "geometry" else None
+        )
         self.lmax_ratio = float(lmax_ratio)
         self.min_subarray_len = int(min_subarray_len)
         self.delta_max = float(delta_max)
@@ -417,7 +496,8 @@ class CMSAWBeamformerIQ:
         aperture_rows = _aperture_rows(
             self.z_grid, self.x_grid, self.n_elem, self.pitch, self.options.f_number,
             self.options.dynamic_aperture, self.options.window, self.device,
-        )
+            getattr(self.options, "_receive_counts", None), getattr(self.options, "_receive_starts", None),
+        ) if self.aperture_geometry is None else None
         angle_weights = []
         angle_lengths = []
         for angle_idx in range(len(selected_angles)):
@@ -440,6 +520,7 @@ class CMSAWBeamformerIQ:
                 return_lengths=True,
                 aperture_rows=aperture_rows,
                 valid_mask=valid,
+                aperture_geometry=self.aperture_geometry,
             )
             angle_weights.append(angle_weight)
             angle_lengths.append(angle_length[0])
@@ -453,42 +534,42 @@ class CMSAWBeamformerIQ:
 # ================= 主程序 =================
 def main(argv=None):
     """Run the command-line workflow."""
-    args = build_parser().parse_args(argv)
-    device = resolve_device()
-    h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
+    def _postprocess(mv_bf, compute_z, sample, args):
+        height = len(sample.z_grid)
+        weight_np = mv_bf.last_weight.cpu().numpy().astype(np.float32)
+        dynamic_l_np = mv_bf.last_lengths.cpu().numpy()
+        if weight_np.shape[-2] != height:
+            weight_np = resample_depth(weight_np, compute_z, sample.z_grid).astype(np.float32)
+            rows = nearest_row_indices(compute_z, sample.z_grid)
+            dynamic_l_np = dynamic_l_np[:, rows]
 
-    validate_cmsaw_params(
-        args.lmax_ratio,
-        args.min_subarray_len,
-        args.delta_max,
-        args.gamma,
-        args.clip_percentile,
-        args.temporal_win,
-    )
+        def _after_save(method_dir):
+            p1, p50, p99 = np.percentile(weight_np, [1, 50, 99])
+            log(f"[WEIGHTS] p1={p1:.8g} | p50={p50:.8g} | p99={p99:.8g}", path=method_dir / "algorithm.log")
 
-    input_data = prepare_beamforming_input(
-        h5_path,
-        args.h5_sample_idx,
-        args.select_angles,
-        signal_domain=args.signal_domain,
-    )
-    sample = input_data.sample
-    c, fc, fs, pitch, n_elem = (
-        sample.c if args.c is None else args.c,
-        sample.fc,
-        sample.fs,
-        sample.pitch,
-        sample.n_elem,
-    )
-    z_grid, x_grid = sample.z_grid, sample.x_grid
-    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
-    selected_angles = input_data.selected_angles
-    i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
+        return (
+            {"weight": weight_np, "subarray_length": dynamic_l_np},
+            {"method_dir": str(Path(args.output_dir) / METHOD_NAME), "mv_phase_source": "in_memory"},
+            _after_save,
+        )
 
-    height, width = len(z_grid), len(x_grid)
-    log_beamforming_start(
-        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
-        parameters=[
+    return run_algorithm_cli(
+        argv,
+        module=sys.modules[__name__],
+        method_name=METHOD_NAME,
+        beamformer_class=CMSAWBeamformerIQ,
+        prepare_args=lambda args: validate_cmsaw_params(
+            args.lmax_ratio,
+            args.min_subarray_len,
+            args.delta_max,
+            args.gamma,
+            args.clip_percentile,
+            args.temporal_win,
+        ),
+        use_selected_angles_for_init=True,
+        no_grad=True,
+        postprocess_fn=_postprocess,
+        parameters_fn=lambda args, _sample, _compute_z: [
             ("mv_axis", args.mv_axis),
             ("f_number", args.f_number),
             ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
@@ -507,71 +588,17 @@ def main(argv=None):
             *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
             ("dynamic_range", f"{args.dr} dB"),
         ],
+        title_fn=lambda args, selected_angles: " | ".join([
+            f"F{args.f_number}",
+            f"{args.window.upper()}",
+            f"{args.interp[:3]}",
+            f"subarray_size{args.lmax_ratio}",
+            f"min{args.min_subarray_len}",
+            f"g{args.gamma}",
+            f"P{args.clip_percentile:.0f}",
+            *format_common_title_parts(args, selected_angles, include_tgc=False),
+        ]),
     )
-
-    mv_bf = build_beamformer(
-        CMSAWBeamformerIQ, compute_z, x_grid, n_elem, pitch, c, fc, fs,
-        t0_sub, selected_angles, args, device,
-    )
-    with torch.no_grad():
-        i_out, q_out, dt = run_beamformer(
-            mv_bf,
-            i_sub,
-            q_sub,
-            selected_angles,
-            t0_sub,
-            fs,
-            device,
-        )
-    envelope, output = beamformed_image(
-        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
-    )
-    output = validate_db_output(output, (height, width), METHOD_NAME)
-    weight_np = mv_bf.last_weight.cpu().numpy().astype(np.float32)
-    dynamic_l_np = mv_bf.last_lengths.cpu().numpy()
-    if weight_np.shape[-2] != height:
-        weight_np = resample_depth(weight_np, compute_z, z_grid).astype(np.float32)
-        rows = nearest_row_indices(compute_z, z_grid)
-        dynamic_l_np = dynamic_l_np[:, rows]
-
-    # ========== 生成图标题(所有参数简写) ==========
-    title_parts = [
-        f"F{args.f_number}",
-        f"{args.window.upper()}",
-        f"{args.interp[:3]}",
-        f"subarray_size{args.lmax_ratio}",
-        f"min{args.min_subarray_len}",
-        f"g{args.gamma}",
-        f"P{args.clip_percentile:.0f}",
-    ]
-    if len(selected_angles) == 1:
-        title_parts.append(f"{np.degrees(selected_angles[0]):.1f}°")
-    else:
-        title_parts.append(f"{len(selected_angles)}A")
-    if args.dynamic_aperture:
-        title_parts.append("Dyn")
-    else:
-        title_parts.append("Full")
-    title_params = " | ".join(title_parts)
-
-    method_dir = save_algorithm_result(
-        output,
-        input_data,
-        args,
-        METHOD_NAME,
-        title_params,
-        dt,
-        linear_envelope=envelope,
-        compute_z=compute_z,
-        extra_arrays={"weight": weight_np, "subarray_length": dynamic_l_np},
-        extra_params={
-            "method_dir": str(Path(args.output_dir) / METHOD_NAME),
-            "mv_phase_source": "in_memory",
-        },
-    )
-
-    p1, p50, p99 = np.percentile(weight_np, [1, 50, 99])
-    log(f"[WEIGHTS] p1={p1:.8g} | p50={p50:.8g} | p99={p99:.8g}", path=method_dir / "algorithm.log")
 
 
 if __name__ == "__main__":

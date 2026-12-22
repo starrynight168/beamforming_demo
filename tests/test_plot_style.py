@@ -12,7 +12,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from shared_core import plot_style
-from tools.shared.run_output import ToolOutput
+from tools.shared.run_output import RunOutput
 
 
 class PlotStyleTests(unittest.TestCase):
@@ -114,7 +114,7 @@ class PlotStyleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fig, axis = plt.subplots(figsize=(2, 2))
             axis.plot([0, 1], [0, 1])
-            path = ToolOutput("plot_test", directory).figure("plot.png", fig)
+            path = RunOutput("plot_test", directory).figure("plot.png", fig)
             with Image.open(path) as image:
                 self.assertAlmostEqual(image.info["dpi"][0], 300, delta=1)
 

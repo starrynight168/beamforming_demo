@@ -1,19 +1,20 @@
-import csv
+from shared_core.paths import PROJECT_ROOT
 import json
 import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from shared_core.cli_logging import STAGES as STAGES, emit
+from shared_core.cli_logging import emit
+from shared_core.io_utils import write_csv
 
-ROOT = Path(__file__).resolve().parents[2]
-TOOLS_OUTPUT_ROOT = ROOT / "tools" / "output"
+ROOT = PROJECT_ROOT
+DEFAULT_OUTPUT_ROOT = ROOT / "tools" / "output"
 
 
 def resolve_output_dir(tool_name, output_dir=None):
     if output_dir is None:
-        path = TOOLS_OUTPUT_ROOT / tool_name / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = DEFAULT_OUTPUT_ROOT / tool_name / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     else:
         path = Path(output_dir).expanduser()
         if not path.is_absolute():
@@ -65,19 +66,9 @@ def write_json(path, payload):
     return path
 
 
-def write_csv(path, rows, fieldnames=None):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = list(rows)
-    columns = list(fieldnames or (rows[0].keys() if rows else ()))
-    with path.open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-    return path
 
 
-class ToolOutput:
+class RunOutput:
     def __init__(self, tool_name, output_dir=None):
         self.root = prepare_output_tree(resolve_output_dir(tool_name, output_dir))
 
@@ -111,3 +102,12 @@ class ToolOutput:
             formats=formats,
         )
         return paths[0] if len(paths) == 1 else paths
+
+
+def append_run_log(entry):
+    """追加一条运行记录到工具统一输出目录。"""
+    log_path = DEFAULT_OUTPUT_ROOT / "run_log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    entry.setdefault("time", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")

@@ -10,6 +10,8 @@ if __package__ in (None, ""):
     _project_sys.path.insert(0, str(_project_root))
 
 import argparse
+import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,11 +23,75 @@ import yaml
 from tools.code import ablate_sound_speed as tool
 from tools.code import compare_input_normalization as normalization_tool
 from tools.code import compare_interpolation as interp_tool
-from tools.shared.scenes import load_scenes
+from tools.shared.workflow_common import load_scenes
 from evaluation.evaluate import resolve_signal_domain
 
 
 class SoundSpeedEvaluationTest(unittest.TestCase):
+    def test_resume_refreshes_reference_after_reconstruction(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = root / "run"
+            run.mkdir()
+            scene = {"id": "scene", "h5_path": root / "input.h5", "sample_idx": 0,
+                     "role": "picmus", "nominal_c": 1540.0}
+            args = argparse.Namespace(config="unused", c_values="1520,1540", output_dir=root,
+                                      run_dir=run, metrics=False)
+            protocol = {
+                "parameter": "MV sound speed c (m/s)", "c_values_mps": [1520.0, 1540.0],
+                "metrics_enabled": False,
+                "scenes": [{"id": "scene", "role": "picmus", "h5_path": str(scene["h5_path"]),
+                            "sample_idx": 0, "nominal_c_mps": 1540.0}],
+                "in_vivo_metrics": "image comparison only; no independent ground truth",
+            }
+            (run / "protocol.json").write_text(json.dumps(protocol), encoding="utf-8")
+            reference = run / "scene" / "data" / "ground_truth.npy"
+            reference.parent.mkdir(parents=True)
+            np.save(reference, np.ones((2, 2)))
+
+            def run_one(_config, scene_id, output, _reuse):
+                target = Path(output) / scene_id
+                target.mkdir(parents=True, exist_ok=True)
+                np.save(target / "comparison.npy", np.stack([np.full((2, 2), 2), np.zeros((2, 2))]))
+                return 0, ["run_one.py"]
+
+            with (patch.object(tool, "parse_args", return_value=args),
+                  patch.object(tool, "load_config", return_value={"params": {}}),
+                  patch.object(tool, "select_scenes", return_value=[scene]),
+                  patch.object(tool.workflow, "run_one", side_effect=run_one),
+                  patch.object(tool.workflow, "save_ablation_overview"),
+                  patch.object(tool.workflow, "collect_ablation_individual_images"),
+                  patch.object(tool, "append_run_log"),
+                  patch.object(tool, "emit")):
+                tool.main()
+            np.testing.assert_array_equal(np.load(reference), np.full((2, 2), 2))
+
+    def test_failed_sweeps_report_failure_and_keep_summary(self):
+        for module, prefix in ((tool, "ablation_"), (interp_tool, "matrix_")):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                scene = {"id": "scene", "h5_path": root / "input.h5", "sample_idx": 0,
+                         "role": "generic", "nominal_c": 1540.0}
+                args = argparse.Namespace(config="unused", c_values="1520,1540", output_dir=root,
+                                          run_dir=None, metrics=False, algorithm="mv", domains="iq",
+                                          interps="linear,sinc")
+                with (patch.object(module, "parse_args", return_value=args),
+                      patch.object(module, "load_config", return_value={"params": {}}),
+                      patch.object(module, "select_scenes", return_value=[scene]),
+                      patch.object(module.workflow, "run_one", return_value=(7, ["run_one.py"])),
+                      patch.object(module.workflow, "save_ablation_overview"),
+                      patch.object(module.workflow, "collect_ablation_individual_images"),
+                      patch.object(module, "append_run_log"),
+                      patch.object(module, "emit") as emit):
+                    with self.assertRaisesRegex(RuntimeError, "任务失败"):
+                        module.main()
+                self.assertTrue(any(call.args[1] == "error" for call in emit.call_args_list))
+                self.assertFalse(any(call.args[1] == "done" for call in emit.call_args_list))
+                summary = next(root.glob(f"{prefix}*")) / "metrics" / "all_scene_runs.csv"
+                with summary.open(encoding="utf-8-sig", newline="") as stream:
+                    self.assertEqual([row["status"] for row in csv.DictReader(stream)],
+                                     ["failed(7)", "failed(7)"])
+
     def test_signal_domain_resolution(self):
         self.assertEqual(resolve_signal_domain(None, ["rf"]), "rf")
         self.assertEqual(resolve_signal_domain("iq", ["rf"]), "iq")
@@ -59,7 +125,7 @@ class SoundSpeedEvaluationTest(unittest.TestCase):
                   patch.object(tool.workflow, "method_output_path", return_value=Path(__file__)),
                   patch.object(tool.workflow, "load_picmus_context", return_value={}),
                   patch.object(tool.workflow, "run_process", return_value=0) as run_process,
-                  patch.object(tool.workflow, "append_run_log"),
+                  patch.object(tool, "append_run_log"),
                   patch.object(tool, "collect_metrics", return_value=None) as collect):
                 tool.main()
 
@@ -73,6 +139,27 @@ class SoundSpeedEvaluationTest(unittest.TestCase):
 
 
 class InterpolationMatrixEvaluationTest(unittest.TestCase):
+    def test_matrix_omits_failed_runs_and_removes_stale_overview(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene = {"id": "scene"}
+            for interp, value in (("linear", -10), ("sinc", -20)):
+                result = root / "iq" / "scene" / interp_tool.workflow.value_scene_id("interp", interp)
+                result.mkdir(parents=True)
+                np.save(result / "mv.npy", np.full((2, 2), value))
+            rows = [
+                {"scenario": "scene", "signal_domain": "iq", "value": "linear", "status": "failed(7)"},
+                {"scenario": "scene", "signal_domain": "iq", "value": "sinc", "status": "ok"},
+            ]
+            with patch.object(interp_tool, "draw_bmode", wraps=interp_tool.draw_bmode) as draw:
+                outputs = interp_tool.save_scene_matrix_overviews([scene], ["iq"], ["linear", "sinc"], root, "mv", 60, rows)
+            self.assertEqual(len(outputs), 1)
+            self.assertEqual(draw.call_count, 1)
+            np.testing.assert_array_equal(draw.call_args.args[1], np.full((2, 2), -20))
+            rows[1]["status"] = "failed(7)"
+            self.assertEqual(interp_tool.save_scene_matrix_overviews([scene], ["iq"], ["linear", "sinc"], root, "mv", 60, rows), [])
+            self.assertFalse(outputs[0].exists())
+
     def test_interpolation_cli_uses_kebab_case_options(self):
         args = interp_tool.parse_args(["--output-dir", "results", "--run-dir", "run"])
         self.assertEqual(args.output_dir, "results")
@@ -199,7 +286,7 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
                 patch.object(
                     interp_tool.workflow, "run_process", return_value=0
                 ) as run_process,
-                patch.object(interp_tool.workflow, "append_run_log"),
+                patch.object(interp_tool, "append_run_log"),
                 patch.object(interp_tool, "collect_metrics", return_value=None) as collect,
             ):
                 interp_tool.main()
@@ -275,8 +362,8 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
                 return {"n": 2, "domains": ["iq", "rf", "analytic_rf"]}
 
             with (
-                patch.object(interp_tool.workflow, "inspect_h5", side_effect=fake_inspect),
-                patch.object(interp_tool.workflow, "load_picmus_context", return_value={}),
+                patch.object(interp_tool, "inspect_h5", side_effect=fake_inspect),
+                patch.object(interp_tool.common, "load_picmus_context", return_value={}),
             ):
                 selected = interp_tool.select_scenes(
                     config, domains=["rf", "analytic_rf", "iq"]
@@ -291,11 +378,11 @@ class InterpolationMatrixEvaluationTest(unittest.TestCase):
 
             with (
                 patch.object(
-                    interp_tool.workflow,
+                    interp_tool,
                     "inspect_h5",
                     return_value={"n": 2, "domains": ["iq"]},
                 ),
-                patch.object(interp_tool.workflow, "load_picmus_context", return_value={}),
+                patch.object(interp_tool.common, "load_picmus_context", return_value={}),
             ):
                 with self.assertRaises(ValueError):
                     interp_tool.select_scenes(config, domains=["rf", "iq"])

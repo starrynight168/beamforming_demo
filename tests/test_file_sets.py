@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from shared_core.file_sets import replace_file_set, replace_files
+from shared_core.io_utils import replace_file_set, replace_files
 
 
 class ReplaceFileSetTests(unittest.TestCase):

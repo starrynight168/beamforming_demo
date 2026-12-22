@@ -8,26 +8,19 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from algorithms.das import DASBeamformerIQ
-from algorithms.shared_core.common import (
-    add_common_arguments,
-    build_beamformer,
-    beamformed_image_db,
-    algorithm_depth_grid,
-    configured_depth_subdivisions,
-    depth_sampling_metadata,
-    prepare_beamforming_input,
-    run_beamformer,
-    validate_db_output,
-)
+from algorithms.shared_core.runtime import add_common_arguments, build_beamformer, algorithm_depth_grid, run_beamformer
+from shared_core.images import beamformed_image_db
+from shared_core.depth_grid import configured_depth_subdivisions, depth_sampling_metadata
+from algorithms.shared_core.inputs import prepare_beamforming_input
+from shared_core.validation import validate_db_output
 from evaluation.context import read_sample_meta
 from shared_core.cli_logging import log
-from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
+from shared_core.depth_grid import format_depth_sampling, format_grid, grid_metadata
 from shared_core.plot_style import (
     DIAGNOSTIC,
     PAPER,
@@ -36,30 +29,22 @@ from shared_core.plot_style import (
     save_figure,
     style_axes,
 )
-from tools.shared.workflow_common import TOOLS_OUTPUT_ROOT, inspect_h5
-from tools.shared.run_output import (
-    emit,
-    prepare_output_tree,
-    resolve_output_dir,
-    write_csv,
-    write_json,
-)
-from tools.shared.scenes import (
-    STANDARD_SCENE_IDS as SCENE_IDS,
-    resolve_project_path as resolve_path,
-    scene_sample_index,
-)
+from shared_core.cli_logging import emit
+from shared_core.io_utils import write_csv
+from shared_core.paths import resolved_project_path as resolve_path
+from tools.shared.run_output import DEFAULT_OUTPUT_ROOT, prepare_output_tree, resolve_output_dir, write_json
+from tools.shared.workflow_common import STANDARD_SCENE_IDS as SCENE_IDS, DEFAULT_SCENE, configured_scene, parse_float_list, parse_int_list
+from shared_core.data import inspect_h5
 
 
-DEFAULT_OUTPUT = TOOLS_OUTPUT_ROOT / "rebeamform_invivo_grid"
-DEFAULT_SCENE = "simulation_contrast_speckle"
+DEFAULT_OUTPUT = DEFAULT_OUTPUT_ROOT / "rebeamform_invivo_grid"
 
 
 def parse_args(argv=None) -> argparse.Namespace:
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     pre_args, _ = pre_parser.parse_known_args(argv)
-    from algorithms.shared_core.common import load_common_params
+    from algorithms.shared_core.runtime import load_common_params
 
     config_path = resolve_path(pre_args.config)
     common_params = load_common_params(config_path) if config_path.is_file() else None
@@ -102,41 +87,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--row-block", type=int, default=24)
-    parser.add_argument("--aperture-mode", choices=("discrete", "geometry"), default="discrete")
     return parser.parse_args(argv)
 
 
-def parse_float_list(text: str) -> list[float]:
-    try:
-        values = [float(value.strip()) for value in text.split(",") if value.strip()]
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("请输入逗号分隔的数字") from error
-    if not values or not np.isfinite(values).all():
-        raise argparse.ArgumentTypeError("列表不能为空，且所有值必须为有限数")
-    return values
 
 
-def parse_int_list(text: str) -> list[int]:
-    try:
-        values = [int(value.strip()) for value in text.split(",") if value.strip()]
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("请输入逗号分隔的整数") from error
-    if not values or any(value < 2 for value in values):
-        raise argparse.ArgumentTypeError("像素数列表不能为空，且每个值至少为 2")
-    return values
 
 
-def configured_scene(config_path: Path, scene_id: str) -> tuple[Path, int]:
-    with resolve_path(config_path).open(encoding="utf-8") as stream:
-        config = yaml.safe_load(stream) or {}
-    scenes = config.get("scenes")
-    if not isinstance(scenes, list):
-        raise ValueError("config.yaml 必须包含 scenes 列表")
-    matches = [scene for scene in scenes if isinstance(scene, dict) and scene.get("id") == scene_id]
-    if len(matches) != 1:
-        raise ValueError(f"config.yaml 中必须恰好包含场景 {scene_id!r}")
-    scene = matches[0]
-    return resolve_path(Path(scene["h5_path"])), scene_sample_index(scene) + 1
 
 
 def make_grid(

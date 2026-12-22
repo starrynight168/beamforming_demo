@@ -217,7 +217,7 @@ class DataPipelineTests(unittest.TestCase):
     def test_configurable_signal_domains_round_trip(self):
         from itertools import combinations
         from scipy.signal import hilbert
-        from algorithms.shared_core.common import ground_truth_db, load_from_h5
+        from algorithms.shared_core.inputs import ground_truth_db, load_from_h5
         from shared_core.data import load_input_from_h5
         from run_one import scene_has_gt
         from evaluation.context import read_sample_meta
@@ -375,7 +375,7 @@ class DataPipelineTests(unittest.TestCase):
                     generation["ground_truth"],
                 )
 
-            from algorithms.shared_core.common import load_from_h5
+            from algorithms.shared_core.inputs import load_from_h5
             from evaluation.context import read_sample_meta
             from run_one import scene_has_gt
 

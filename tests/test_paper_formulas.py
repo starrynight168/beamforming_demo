@@ -4,9 +4,12 @@ from pathlib import Path
 
 import torch
 
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from algorithms import ccmv, cmsaw, mv
+from algorithms.shared_core.beamforming import joint_spatial_covariance
+
+from algorithms import ccmv, cmsaw
 from algorithms.shared_core.beamforming import normalized_mv_weights
 
 
@@ -74,12 +77,12 @@ class PaperFormulaTests(unittest.TestCase):
     def test_joint_covariance_divides_by_actual_fractional_weight_sum(self):
         data = torch.tensor([[[[1.0], [2.0]], [[0.0], [0.0]]]], dtype=torch.complex64)
         valid = torch.tensor([[[[True], [True]], [[False], [False]]]])
-        covariance = mv.joint_spatial_covariance(
+        covariance = joint_spatial_covariance(
             data, valid, 2, 2, False, torch.tensor([0.25]),
         )
         expected = torch.tensor([[[0.25, 0.5], [0.5, 1.0]]], dtype=torch.complex64)
         torch.testing.assert_close(covariance, expected)
-        empty = mv.joint_spatial_covariance(
+        empty = joint_spatial_covariance(
             data * 0, valid & False, 2, 2, False, torch.tensor([0.25]),
         )
         torch.testing.assert_close(empty, torch.zeros_like(expected))
@@ -112,7 +115,7 @@ class PaperFormulaTests(unittest.TestCase):
                             count += 1
                 expected[pixel] /= count
             for fbss in (False, True):
-                actual = mv.joint_spatial_covariance(data, valid, axis, 2, fbss, weights, cross=True)
+                actual = joint_spatial_covariance(data, valid, axis, 2, fbss, weights, cross=True)
                 target = 0.5*(expected+expected.conj().flip(-1, -2)) if fbss else expected
                 torch.testing.assert_close(actual, target)
 

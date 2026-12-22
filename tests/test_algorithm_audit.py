@@ -28,30 +28,34 @@ from algorithms.shared_core.beamforming import (
     normalized_mv_weights,
     spatial_temporal_covariance,
 )
-from algorithms.shared_core.common import (
-    ground_truth_db,
-    parse_selected_angles,
+from algorithms.shared_core.inputs import ground_truth_db
+from shared_core.selection import parse_selected_angles
+from algorithms.shared_core.runtime import (
     resolve_beamformer_parameters,
+    merge_common_params,
     result_cache_signature,
     save_algorithm_result,
 )
-from run_one import can_reuse_existing, scene_has_gt
+from run_one import can_reuse_existing
+from shared_core.data import scene_has_gt
 from run_one import main as run_scene
 from shared_core.paths import resolve_picmus_path
 from tools.code.ablate_sound_speed import method_c, parse_c_values
-from tools.code.run_ablation import (
+from tools.shared.ablation import (
     can_reuse_flat_result,
-    choose_values,
     collect_ablation_individual_images,
-    find_matching_ablation_run,
     flatten_ablation_result,
     method_output_path,
-    numeric_range_values,
     preserve_ground_truth,
     run_ablation_evaluation,
     save_ablation_overview,
-    should_evaluate_ablation,
     validate_available_signal_domains,
+)
+from tools.code.run_ablation import (
+    choose_values,
+    find_matching_ablation_run,
+    numeric_range_values,
+    should_evaluate_ablation,
     validate_values,
 )
 from tools.code.compare_rf_iq import (
@@ -65,8 +69,8 @@ from tools.code.evaluate_point_targets import (
 )
 from tools.code.rebeamform_invivo_grid import parse_args as parse_rebeamform_args
 from tools.code import (
-    compare_rf_iq_grid,
     comparison_workbench,
+    compare_rf_iq_grid,
     evaluate_mv_dl_sweep,
     generate_point_target_images,
     run_ablation,
@@ -74,16 +78,12 @@ from tools.code import (
 from tools.shared.rf_beamforming import (
     estimate_stft_frequency_bands, prepare_analytic_rf, read_center_iq, rf_mv, stft_frequency_mv,
 )
-from tools.shared.workflow_common import (
-    ALGORITHMS,
-    ask_multi_choice,
-    configured_choice_index,
-    inspect_h5,
-    sample_can_be_evaluated,
-)
+from tools.shared.workflow_common import ALGORITHMS, sample_can_be_evaluated
+from tools.shared.interactive import ask_multi_choice, configured_choice_index
+from shared_core.data import inspect_h5
 from tools.shared.interactive import run as run_tool_process
 from tools.shared.run_output import run_process
-from tools.shared.tool_wizard import run_registered_tool, run_tool
+from tools.shared.interactive import run_registered_tool, run_tool
 from tools.tools import main as tool_menu
 from tools.code.run_wizard import (
     ask_algorithm_param,
@@ -94,8 +94,16 @@ from tools.code.run_wizard import (
 
 
 class AlgorithmAuditTests(unittest.TestCase):
+    def test_geometric_execution_declares_shared_source(self):
+        from algorithms.shared_core.runtime import algorithm_source_paths
+
+        expected = Path(__file__).resolve().parents[1] / "algorithms" / "shared_core" / "geometric.py"
+        for name in ("das", "mv"):
+            with self.subTest(name=name):
+                self.assertIn(expected, algorithm_source_paths(name))
+
     def test_mv_family_declares_shared_source(self):
-        from algorithms.shared_core.common import algorithm_source_paths
+        from algorithms.shared_core.runtime import algorithm_source_paths
 
         expected = Path(__file__).resolve().parents[1] / "algorithms" / "mv.py"
         for name in ("ccmv", "esbmv", "gcfmv", "cmsaw"):
@@ -141,16 +149,16 @@ class AlgorithmAuditTests(unittest.TestCase):
             ),
         }
         with (
-            patch("tools.shared.tool_wizard.path_input", return_value=Path("input.h5")),
-            patch("tools.shared.tool_wizard.sample_input", return_value=2),
-            patch("tools.shared.tool_wizard.output_input", return_value=Path("output")),
-            patch("tools.shared.tool_wizard.choice", return_value=True),
+            patch("tools.shared.interactive.path_input", return_value=Path("input.h5")),
+            patch("tools.shared.interactive.sample_input", return_value=2),
+            patch("tools.shared.interactive.output_input", return_value=Path("output")),
+            patch("tools.shared.interactive.choice", return_value=True),
             patch(
-                "tools.shared.tool_wizard.ask_field",
+                "tools.shared.interactive.ask_field",
                 side_effect=[("settings_dir", "settings"), ("no_fbss", True), ("iq_gain", 2.0)],
             ),
-            patch("tools.shared.tool_wizard.run") as run,
-            patch("tools.shared.tool_wizard.emit"),
+            patch("tools.shared.interactive.run") as run,
+            patch("tools.shared.interactive.emit"),
         ):
             run_tool(spec)
 
@@ -171,7 +179,7 @@ class AlgorithmAuditTests(unittest.TestCase):
         with (
             patch("tools.code.comparison_workbench.choice", side_effect=["file", "rf", "cpu"]),
             patch("tools.code.comparison_workbench.path_input", return_value=data_path),
-            patch("tools.shared.workflow_common.inspect_h5", return_value={"n": 1}),
+            patch("shared_core.data.inspect_h5", return_value={"n": 1}),
             patch("tools.code.comparison_workbench.number", return_value=1),
             patch("tools.code.comparison_workbench.ask", return_value=""),
             patch("tools.code.rebeamform_invivo_grid.main") as scan_main,
@@ -230,7 +238,7 @@ class AlgorithmAuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "config.algorithms"):
             ask_multi_choice("algorithms", list(ALGORITHMS.items()), ["das", "unknown"])
         with (
-            patch("tools.shared.workflow_common.read_line", side_effect=["das,das", "das"]),
+            patch("tools.shared.interactive.read_line", side_effect=["das,das", "das"]),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(
@@ -346,7 +354,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             h5_path.write_bytes(b"input")
             before = result_cache_signature(h5_path, "das")
             path_open = Path.open
-            for name in ("geometry.py", "selection.py", "phase.py", "plot_style.py", "interpolation.py"):
+            for name in ("geometry.py", "selection.py", "signals.py", "plot_style.py", "interpolation.py"):
                 def changed(path, *args, **kwargs):
                     stream = path_open(path, *args, **kwargs)
                     mode = args[0] if args else kwargs.get("mode", "r")
@@ -356,6 +364,27 @@ class AlgorithmAuditTests(unittest.TestCase):
                     return stream
                 with self.subTest(name=name), patch.object(Path, "open", changed):
                     after = result_cache_signature(h5_path, "das")
+                    self.assertNotEqual(before["sources"], after["sources"])
+
+    def test_cache_signature_tracks_arat_and_its_das_implementation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            h5_path = Path(directory) / "input.h5"
+            h5_path.write_bytes(b"input")
+            path_open = Path.open
+            for method, source in (("das", "arat.py"), ("mv", "arat.py"),
+                                   ("arat_das", "arat.py"), ("arat_das", "das.py")):
+                before = result_cache_signature(h5_path, method, {"aperture_mode": "arat"})
+
+                def changed(path, *args, **kwargs):
+                    stream = path_open(path, *args, **kwargs)
+                    mode = args[0] if args else kwargs.get("mode", "r")
+                    if path.name == source and mode == "rb":
+                        with stream:
+                            return io.BytesIO(stream.read() + b" changed")
+                    return stream
+
+                with self.subTest(method=method, source=source), patch.object(Path, "open", changed):
+                    after = result_cache_signature(h5_path, method, {"aperture_mode": "arat"})
                     self.assertNotEqual(before["sources"], after["sources"])
 
     def test_ablation_refreshes_gt_after_reconstruction(self):
@@ -578,8 +607,8 @@ class AlgorithmAuditTests(unittest.TestCase):
             root = Path(temp_dir)
             h5_path = root / "input.h5"
             h5_path.write_bytes(b"input")
-            with patch("algorithms.shared_core.common.PROJECT_ROOT", root), patch(
-                "algorithms.shared_core.common.algorithm_source_paths", return_value=()
+            with patch("algorithms.shared_core.runtime.PROJECT_ROOT", root), patch(
+                "algorithms.shared_core.runtime.algorithm_source_paths", return_value=()
             ):
                 self.assertEqual(
                     result_cache_signature("input.h5", "das"),
@@ -699,18 +728,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 json.dumps(
                     {
                         "scene": scene,
-                        "params": {
-                            "signal_domain": "iq",
-                            "select_angles": "1",
-                            "f_number": 1.5,
-                            "dr": 60.0,
-                            "dynamic_aperture": True,
-                            "tgc": True,
-                            "tgc_alpha": 0.5,
-                            "window": "rect",
-                            "interp": "cubic",
-                            "depth_subdivisions_by_domain": {"rf": 2, "analytic_rf": 1, "iq": 1},
-                        },
+                        "params": merge_common_params(config),
                         "algorithm_params": {"das": {}},
                         "extra_algorithm_args": [],
                         "cache_signatures": {"das": signature},
@@ -741,7 +759,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 build_algorithm_cmd(SimpleNamespace(extra_algorithm_args=[]), config, scene, "das", Path("out"))
 
     def test_runner_cache_requires_requested_envelope_and_valid_manifest(self):
-        from algorithms.shared_core.common import merge_common_params
+        from algorithms.shared_core.runtime import merge_common_params
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -792,6 +810,47 @@ class AlgorithmAuditTests(unittest.TestCase):
             np.save(root / "das" / "das.npy", [[0, -5], [-10, -20]])
             manifest.write_text("[]", encoding="utf-8")
             self.assertFalse(can_reuse_existing(root, config, scene, "das", args)[0])
+
+    def test_runner_rejects_missing_or_invalid_cmsaw_cache_arrays(self):
+        from PIL import Image
+        from algorithms.shared_core.runtime import merge_common_params
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            h5_path = root / "input.h5"
+            with h5py.File(h5_path, "w") as hf:
+                hf["z_grid"] = [1.0, 2.0]
+                hf["x_grid"] = [0.0, 1.0]
+            scene = {"id": "scene", "h5_path": str(h5_path), "sample_idx": 0}
+            config = {"algorithm_params": {"cmsaw": {}}}
+            method_dir = root / "cmsaw"
+            method_dir.mkdir()
+            np.save(method_dir / "cmsaw.npy", [[0, -5], [-10, -20]])
+            Image.new("L", (2, 2)).save(method_dir / "cmsaw.png")
+            signature = result_cache_signature(h5_path, "cmsaw", {})
+            (method_dir / "params.json").write_text(json.dumps({
+                "method": "cmsaw", "depth_sampling": {}, "cache_signature": signature,
+            }), encoding="utf-8")
+            (root / "run_params.json").write_text(json.dumps({
+                "scene": scene, "params": merge_common_params(config),
+                "algorithm_params": {"cmsaw": {}}, "extra_algorithm_args": [],
+                "cache_signatures": {"cmsaw": signature},
+            }), encoding="utf-8")
+            args = argparse.Namespace(extra_algorithm_args=[])
+            def reusable():
+                return can_reuse_existing(root, config, scene, "cmsaw", args)[0]
+            self.assertFalse(reusable())
+            np.save(method_dir / "cmsaw_weight.npy", np.ones((2, 2), dtype=np.float32))
+            self.assertFalse(reusable())
+            np.save(method_dir / "cmsaw_subarray_length.npy", np.ones((2, 2), dtype=np.int16))
+            self.assertFalse(reusable())
+            np.save(method_dir / "cmsaw_subarray_length.npy", np.ones((1, 2, 2), dtype=np.int16))
+            self.assertTrue(reusable())
+            np.save(method_dir / "cmsaw_weight.npy", np.full((2, 2), np.nan, dtype=np.float32))
+            self.assertFalse(reusable())
+            np.save(method_dir / "cmsaw_weight.npy", np.ones((2, 2), dtype=np.float32))
+            np.save(method_dir / "cmsaw_subarray_length.npy", np.full((1, 2, 2), -1, dtype=np.int16))
+            self.assertFalse(reusable())
 
     def test_ablation_reuse_rejects_changed_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1185,9 +1244,9 @@ class AlgorithmAuditTests(unittest.TestCase):
             metric = dict(target_response_detected=True, FWHM_lateral_mm=0.5,
                           pslr_lateral_db=-20.0, islr_lateral_db=-12.0, localization_error_mm=0.1)
             with (
-                patch.object(evaluate_mv_dl_sweep.mv, "prepare_beamforming_input", return_value=sample),
-                patch.object(evaluate_mv_dl_sweep.mv, "build_beamformer", side_effect=lambda *_: SimpleNamespace()) as build,
-                patch.object(evaluate_mv_dl_sweep.mv, "run_beamformer", side_effect=run_beamformer),
+                patch.object(evaluate_mv_dl_sweep, "prepare_beamforming_input", return_value=sample),
+                patch.object(evaluate_mv_dl_sweep, "build_beamformer", side_effect=lambda *_: SimpleNamespace()) as build,
+                patch.object(evaluate_mv_dl_sweep, "run_beamformer", side_effect=run_beamformer),
                 patch.object(evaluate_mv_dl_sweep, "beamformed_image_db", return_value=None),
                 patch.object(evaluate_mv_dl_sweep, "target_resolution", return_value=metric),
                 patch.object(evaluate_mv_dl_sweep, "save_figure"),
@@ -1219,7 +1278,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 return result, result
             return beam
 
-        with patch("tools.code.evaluate_point_targets.mv.build_beamformer", side_effect=build) as build_beam:
+        with patch("tools.code.evaluate_point_targets.build_beamformer", side_effect=build) as build_beam:
             point_profiles("IQ MV", raw, iq, iq, np.array([-0.001, 0.0, 0.001]),
                            0.0, 0.002, geom, args, 0.01, device, iq_timing=(10e6, 1e-6))
         for call in build_beam.call_args_list:
@@ -1236,7 +1295,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             input_data = SimpleNamespace(
                 extent_mm=(0, 1, 1, 0), sample=SimpleNamespace(has_gt=False)
             )
-            with patch("algorithms.shared_core.common.save_figure"):
+            with patch("algorithms.shared_core.runtime.save_figure"):
                 output = save_algorithm_result(
                     np.zeros((2, 2)), input_data, args, "das", "DAS", 0.0,
                     extra_params={"cache_signature": "stale"},
@@ -1268,7 +1327,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                     )
                     with (
                         patch.object(das, "args", args, create=True),
-                        patch.object(das, "resolve_device", return_value=torch.device("cpu")),
+                        patch("algorithms.shared_core.runtime.resolve_device", return_value=torch.device("cpu")),
                     ):
                         beamformer = das.DASBeamformerIQ(
                             np.array([1.5, 2.0, 2.5]), np.array([0.0]),
@@ -1286,7 +1345,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 root = Path(temp_dir)
                 np.save(root / "ablation_comparison.npy", np.zeros((2, 2, 2)))
                 rows = [{"status": "ok", "parameter": parameter, "value": 40, "index": 1}]
-                with patch("tools.code.run_ablation.run_process") as run:
+                with patch("tools.shared.ablation.run_process") as run:
                     result = run_ablation_evaluation(
                         rows, root, root / "input.h5", 0, "das", True, 60, "iq"
                     )

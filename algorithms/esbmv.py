@@ -2,7 +2,8 @@
 
 # ruff: noqa: E402
 
-import numpy as np
+import sys
+
 import torch
 
 if __package__:
@@ -13,19 +14,13 @@ else:
 PROJECT_ROOT = initialize_project_path(__file__)
 
 from algorithms import mv
-from algorithms.shared_core.common import (
-    build_beamformer,
-    resolve_device,
+from algorithms.shared_core.runtime import (
+    format_common_title_parts,
+    run_algorithm_cli,
+)
+from shared_core.validation import (
     closed_unit_interval_float,
-    algorithm_depth_grid,
-    beamformed_image,
     nonnegative_int,
-    prepare_beamforming_input,
-    log_beamforming_start,
-    resolve_project_path,
-    run_beamformer,
-    save_algorithm_result,
-    validate_db_output,
 )
 
 MAX_GPU_EIGH_SUBARRAY_SIZE = 32
@@ -101,33 +96,12 @@ class RowDynamicMVBeamformerIQ(mv.RowDynamicMVBeamformerIQ):
 # ================= 主程序 =================
 def main(argv=None):
     """Run the command-line workflow."""
-    args = build_parser().parse_args(argv)
-    device = resolve_device()
-    h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-
-    input_data = prepare_beamforming_input(
-        h5_path,
-        args.h5_sample_idx,
-        args.select_angles,
-        signal_domain=args.signal_domain,
-    )
-    sample = input_data.sample
-    c, fc, fs, pitch, n_elem = (
-        sample.c if args.c is None else args.c,
-        sample.fc,
-        sample.fs,
-        sample.pitch,
-        sample.n_elem,
-    )
-    angles_all, z_grid, x_grid = sample.angles, sample.z_grid, sample.x_grid
-    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
-    selected_angles = input_data.selected_angles
-    i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    height, width = len(z_grid), len(x_grid)
-
-    log_beamforming_start(
-        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
-        parameters=[
+    return run_algorithm_cli(
+        argv,
+        module=sys.modules[__name__],
+        method_name=METHOD_NAME,
+        beamformer_class=RowDynamicMVBeamformerIQ,
+        parameters_fn=lambda args, _sample, _compute_z: [
             ("mv_axis", args.mv_axis),
             ("f_number", args.f_number),
             ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
@@ -143,69 +117,16 @@ def main(argv=None):
             *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
             ("dynamic_range", f"{args.dr} dB"),
         ],
-    )
-
-    # 初始化 ESBMV + FBSS 波束合成器
-    bf = build_beamformer(
-        RowDynamicMVBeamformerIQ, compute_z, x_grid, n_elem, pitch, c, fc, fs,
-        t0_sub, angles_all, args, device,
-    )
-
-    i_out, q_out, dt = run_beamformer(
-        bf,
-        i_sub,
-        q_sub,
-        selected_angles,
-        t0_sub,
-        fs,
-        device,
-    )
-    envelope, mv_db = beamformed_image(
-        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
-    )
-    mv_db = validate_db_output(mv_db, (height, width), METHOD_NAME)
-
-    # ========== 生成图标题(所有参数简写) ==========
-    title_parts = [
-        f"F{args.f_number}",
-        f"DL{args.mv_dl}",
-        f"sub{args.subarray_ratio}",
-        f"ne{args.num_eig}" if args.num_eig > 0 else f"thr{args.eig_threshold}",
-        f"Tw{args.temporal_win}",
-        f"{args.window.upper()}",
-        f"{args.interp[:3]}",
-    ]
-    # 角度信息
-    if len(selected_angles) == 1:
-        title_parts.append(f"{np.degrees(selected_angles[0]):.1f}°")
-    else:
-        title_parts.append(f"{len(selected_angles)}A")
-    # TGC
-    if args.tgc:
-        title_parts.append(f"TGC{args.tgc_alpha}")
-    else:
-        title_parts.append("noTGC")
-    # 孔径
-    if args.dynamic_aperture:
-        title_parts.append("Dyn")
-    else:
-        title_parts.append("Full")
-    # FBSS
-    if args.fbss:
-        title_parts.append("FBSS")
-    else:
-        title_parts.append("noFBSS")
-    title_params = " | ".join(title_parts)
-
-    save_algorithm_result(
-        mv_db,
-        input_data,
-        args,
-        METHOD_NAME,
-        title_params,
-        dt,
-        linear_envelope=envelope,
-        compute_z=compute_z,
+        title_fn=lambda args, selected_angles: " | ".join([
+            f"F{args.f_number}",
+            f"DL{args.mv_dl}",
+            f"sub{args.subarray_ratio}",
+            f"ne{args.num_eig}" if args.num_eig > 0 else f"thr{args.eig_threshold}",
+            f"Tw{args.temporal_win}",
+            f"{args.window.upper()}",
+            f"{args.interp[:3]}",
+            *format_common_title_parts(args, selected_angles, include_fbss=True),
+        ]),
     )
 
 

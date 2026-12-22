@@ -45,19 +45,19 @@ class ReviewRegressionTests(unittest.TestCase):
 
         with (
             patch.object(cmsaw, "build_parser", return_value=SimpleNamespace(parse_args=lambda _argv: args)),
-            patch.object(cmsaw, "resolve_device", return_value="cpu"),
-            patch.object(cmsaw, "resolve_project_path", side_effect=lambda path, _root: Path(path)),
+            patch("algorithms.shared_core.runtime.resolve_device", return_value="cpu"),
+            patch("algorithms.shared_core.runtime.resolve_project_path", side_effect=lambda path, _root: Path(path)),
             patch.object(cmsaw, "validate_cmsaw_params"),
-            patch.object(cmsaw, "prepare_beamforming_input", return_value=input_data),
-            patch.object(cmsaw, "algorithm_depth_grid", return_value=compute_z),
-            patch.object(cmsaw, "log_beamforming_start"),
-            patch.object(cmsaw, "build_beamformer", return_value=beamformer),
-            patch.object(cmsaw, "run_beamformer", return_value=(None, None, 0.0)),
-            patch.object(cmsaw, "beamformed_image", return_value=(
+            patch("algorithms.shared_core.runtime.prepare_beamforming_input", return_value=input_data),
+            patch("algorithms.shared_core.runtime.algorithm_depth_grid", return_value=compute_z),
+            patch("algorithms.shared_core.runtime.log_beamforming_start"),
+            patch("algorithms.shared_core.runtime.build_beamformer", return_value=beamformer),
+            patch("algorithms.shared_core.runtime.run_beamformer", return_value=(None, None, 0.0)),
+            patch("algorithms.shared_core.runtime.beamformed_image", return_value=(
                 np.ones((3, 3)), np.array([[0.0, -1.0, -2.0]] * 3),
             )),
-            patch.object(cmsaw, "save_algorithm_result", side_effect=save_algorithm_result),
-            patch.object(cmsaw, "log"),
+            patch("algorithms.shared_core.runtime.save_algorithm_result", side_effect=save_algorithm_result),
+            patch("algorithms.shared_core.runtime.log"),
         ):
             cmsaw.main([])
 

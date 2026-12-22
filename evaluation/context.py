@@ -1,5 +1,7 @@
 """HDF5 and PICMUS input context for evaluation workflows."""
 
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -7,7 +9,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from shared_core.h5_schema import require_h5_schema
+from shared_core.h5_metadata import require_h5_schema
 from shared_core.paths import resolve_picmus_path
 from evaluation.metrics import (
     EPSILON,
@@ -15,6 +17,8 @@ from evaluation.metrics import (
     PICMUS_DISTORTION_TARGETS,
     build_square_label_map,
 )
+
+from shared_core.h5_metadata import display_target_paths
 
 PROJECT_ROOT = os.fspath(Path(__file__).resolve().parents[1])
 PICMUS_ROOT = os.path.join(PROJECT_ROOT, "data", "PICMUS")
@@ -41,27 +45,14 @@ def resolve(path):
     return os.path.abspath(os.path.join(PROJECT_ROOT, path))
 
 
-def display_target_paths(domain, entry, *, strict=False):
-    image = entry.get("db") or entry.get("envelope")
-    if image:
-        return (image,)
-    if domain != "rf":
-        signal = entry.get("signal")
-        if isinstance(signal, dict):
-            components = (signal.get("real"), signal.get("imag"))
-            if all(components):
-                return components
-            if strict and any(components):
-                raise ValueError(f"{domain} 复数 GT 必须同时声明实部和虚部")
-        elif strict and signal is not None:
-            raise ValueError(f"{domain} 复数 GT 的 signal 必须是映射")
-    return ()
+
 
 
 def read_sample_meta(h5_path, sample_idx, *, signal_domain=None, infer_signal_domain=False):
     """Read sample meta."""
-    from shared_core.data import embedded_config, source_sample_details
-    from shared_core.reconstruction_metadata import require_reconstruction_config
+    from shared_core.h5_metadata import embedded_config
+    from shared_core.h5_metadata import source_sample_details
+    from shared_core.h5_metadata import require_reconstruction_config
 
     with h5py.File(h5_path, "r") as hf:
         require_h5_schema(hf)
@@ -148,7 +139,7 @@ def picmus_distortion_z_offset_mm(h5_path, source):
     """Return the distortion-mask depth correction for the packed dataset."""
     if source != "simulation":
         return 0.0
-    from shared_core.data import embedded_config
+    from shared_core.h5_metadata import embedded_config
 
     with h5py.File(h5_path, "r") as hf:
         require_h5_schema(hf)
@@ -270,21 +261,7 @@ def picmus_reference_path(mode, source):
     return resolve_picmus_path(Path(PICMUS_ROOT) / rel)
 
 
-def load_picmus_context(
-    h5_path,
-    sample_idx,
-    *,
-    phantom_path="auto",
-    phantom_mode="auto",
-    phantom_source="auto",
-    fwhm_window_mm=1.8,
-    signal_domain=None,
-    infer_signal_domain=False,
-):
-    h5_path = resolve(h5_path)
-    meta = read_sample_meta(
-        h5_path, sample_idx, signal_domain=signal_domain, infer_signal_domain=infer_signal_domain
-    )
+def phantom_protocol(meta, phantom_mode="auto", phantom_source="auto"):
     values = []
     for name, selected in (
         ("phantom_mode", phantom_mode),
@@ -300,10 +277,41 @@ def load_picmus_context(
     mode, source = values
     if (mode, source) in NON_PICMUS_PROTOCOLS:
         return None
-    supported_mode = mode in {"contrast_speckle", "resolution_distortion"}
-    supported_source = source in {"simulation", "experiments"}
-    if not supported_mode or not supported_source:
+    if mode not in {"contrast_speckle", "resolution_distortion"} or source not in {
+        "simulation", "experiments"
+    }:
         raise ValueError(f"不支持的 PICMUS 模体组合: mode={mode}, source={source}")
+    return mode, source
+
+
+def sample_phantom_protocol(h5_path, sample_idx):
+    meta = read_sample_meta(resolve(h5_path), sample_idx)
+    return phantom_protocol(meta)
+
+
+def is_reference_only(h5_path, sample_idx):
+    return sample_phantom_protocol(h5_path, sample_idx) is None
+
+
+def load_picmus_context(
+    h5_path,
+    sample_idx,
+    *,
+    phantom_path="auto",
+    phantom_mode="auto",
+    phantom_source="auto",
+    fwhm_window_mm=1.8,
+    signal_domain=None,
+    infer_signal_domain=False,
+):
+    h5_path = resolve(h5_path)
+    meta = read_sample_meta(
+        h5_path, sample_idx, signal_domain=signal_domain, infer_signal_domain=infer_signal_domain
+    )
+    protocol = phantom_protocol(meta, phantom_mode, phantom_source)
+    if protocol is None:
+        return None
+    mode, source = protocol
     if phantom_path == "auto":
         if not meta["phantom_path"]:
             raise ValueError("PICMUS 样本缺少 phantom_path，请显式指定 --phantom_path")
@@ -418,3 +426,32 @@ def validate_picmus_geometry(phantom, mode, source, x_mm, z_mm, window_mm, z_off
             raise ValueError(
                 "H5 坐标网格缺少 PICMUS 分辨率目标采样点: " + ", ".join(missing)
             )
+
+
+def comparison_meta(directory: Path) -> dict | None:
+    candidate = directory / "metrics" / "evaluation_meta.json"
+    if not candidate.is_file():
+        return None
+    meta = json.loads(candidate.read_text(encoding="utf-8"))
+    mean = directory / "metrics_mean_image" / "evaluation_meta.json"
+    if meta.get("profile_realization_seed") is not None and mean.is_file():
+        return json.loads(mean.read_text(encoding="utf-8"))
+    return meta
+
+
+def load_comparison(path, expected_sha256=None, *, record_sha256=False):
+    digest = None
+    with Path(path).open("rb") as stream:
+        if expected_sha256 is not None or record_sha256:
+            checksum = hashlib.sha256()
+            for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                checksum.update(block)
+            digest = checksum.hexdigest()
+            if expected_sha256 is not None and expected_sha256 != digest:
+                raise ValueError(f"comparison.npy SHA-256 与记录不一致: {path}")
+            stream.seek(0)
+        images = np.load(stream, allow_pickle=False)
+        if not isinstance(images, np.ndarray):
+            images.close()
+            raise ValueError(f"comparison 必须是 NPY 数组: {path}")
+    return images, digest

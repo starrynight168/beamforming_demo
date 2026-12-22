@@ -11,14 +11,18 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from algorithms import das, mv
-from algorithms.shared_core import common
+from algorithms.shared_core.runtime import build_beamformer as common_build_beamformer
+from shared_core.images import envelope_to_db as common_envelope_to_db
+from algorithms.shared_core.runtime import load_common_params as common_load_common_params
+from algorithms.shared_core.inputs import prepare_beamforming_input as common_prepare_beamforming_input
+from algorithms.shared_core.runtime import run_beamformer as common_run_beamformer
 from evaluation.context import load_picmus_context, read_sample_meta
 from evaluation.metrics import build_square_label_map, target_resolution
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode, style_axes
-from tools.shared.run_output import ToolOutput
+from tools.shared.run_output import RunOutput
 
 
-from tools.shared.scenes import RESOLUTION_SCENE_SOURCES as SCENE_SOURCES, load_scenes as load_standard_scenes
+from tools.shared.workflow_common import RESOLUTION_SCENE_SOURCES as SCENE_SOURCES, load_scenes as load_standard_scenes
 
 
 def load_scenes(config_path):
@@ -27,7 +31,7 @@ def load_scenes(config_path):
 
 def beamform(sample_input, method, args, device):
     sample = sample_input.sample
-    params = common.load_common_params(args.config)
+    params = common_load_common_params(args.config)
     x_grid = np.linspace(
         float(sample.x_grid[0]),
         float(sample.x_grid[-1]),
@@ -42,7 +46,7 @@ def beamform(sample_input, method, args, device):
         options.f_number = args.f_number
         options.tgc = True
         options.tgc_alpha = 0.5
-        beamformer = common.build_beamformer(
+        beamformer = common_build_beamformer(
             das.DASBeamformerIQ, sample.z_grid, sample.x_grid, sample.n_elem,
             sample.pitch, sample.c, sample.fc, sample.fs, sample_input.t0,
             sample.angles, options, device,
@@ -55,16 +59,16 @@ def beamform(sample_input, method, args, device):
         options.subarray_ratio = args.subarray_ratio
         options.temporal_win = args.temporal_win
         options.fbss = True
-        beamformer = common.build_beamformer(
+        beamformer = common_build_beamformer(
             mv.RowDynamicMVBeamformerIQ, sample.z_grid, sample.x_grid,
             sample.n_elem, sample.pitch, sample.c, sample.fc, sample.fs,
             sample_input.t0, sample.angles, options, device,
         )
-    i_out, q_out, _ = common.run_beamformer(
+    i_out, q_out, _ = common_run_beamformer(
         beamformer, sample_input.i_data, sample_input.q_data,
         sample_input.selected_angles, sample_input.t0, sample.fs, device,
     )
-    image = common.envelope_to_db(
+    image = common_envelope_to_db(
         i_out, q_out, sample.z_grid, sample.fc, True, 0.5,
     )
     return x_grid, image
@@ -83,7 +87,7 @@ def evaluate_scene(scene, args, device, output):
     targets = context["phantom"]["resolution_targets"]
     if not targets:
         raise ValueError(f"{scene['id']} has no annotated resolution targets")
-    sample_input = common.prepare_beamforming_input(
+    sample_input = common_prepare_beamforming_input(
         scene["h5_path"], scene["sample_idx"], "all", signal_domain="iq",
     )
     sample = sample_input.sample
@@ -176,7 +180,7 @@ def main(argv=None):
     config_path = args.config.expanduser()
     args.config = (config_path if config_path.is_absolute() else ROOT / config_path).resolve()
     scenes = load_scenes(args.config)
-    output = ToolOutput("generate_point_target_images", args.output_dir)
+    output = RunOutput("generate_point_target_images", args.output_dir)
     output.config({
         "tool": "generate_point_target_images",
         "scenes": [{key: str(value) if isinstance(value, Path) else value for key, value in scene.items()} for scene in scenes],

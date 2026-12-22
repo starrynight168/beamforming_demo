@@ -2,7 +2,8 @@
 
 # ruff: noqa: E402
 
-import numpy as np
+import sys
+
 
 if __package__:
     from algorithms.bootstrap import initialize_project_path
@@ -11,22 +12,18 @@ else:
 
 PROJECT_ROOT = initialize_project_path(__file__)
 
+from algorithms.shared_core.beamforming import generalized_coherence_factor_2d
 from algorithms import mv
-from algorithms.shared_core.beamforming import generalized_coherence_factor, generalized_coherence_factor_nd
-from algorithms.shared_core.common import (
-    build_beamformer,
-    resolve_device,
-    algorithm_depth_grid,
-    beamformed_image,
+from algorithms.shared_core.beamforming import generalized_coherence_factor
+from algorithms.shared_core.runtime import (
+    format_common_title_parts,
+    run_algorithm_cli,
+)
+from shared_core.validation import (
     nonnegative_float,
     nonnegative_int,
-    prepare_beamforming_input,
-    log_beamforming_start,
-    resolve_project_path,
-    run_beamformer,
-    save_algorithm_result,
-    validate_db_output,
 )
+
 
 # ================= 命令行参数配置 =================
 def build_parser(params=None):
@@ -92,54 +89,45 @@ class RowDynamicMVBeamformerIQ(mv.RowDynamicMVBeamformerIQ):
         ).pow(self.options.gcf_power)
 
 
-def generalized_coherence_factor_2d(data, tx_low_bins, rx_low_bins):
-    return generalized_coherence_factor_nd(data, (tx_low_bins, rx_low_bins))
+
 
 
 # ================= 主程序 =================
 def main(argv=None):
     """Run the command-line workflow."""
-    args = build_parser().parse_args(argv)
-    device = resolve_device()
-    h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
+    def _prepare_args(args):
+        args.beamforming_mode = {"rx": "1D_RX", "tx": "1D_TX", "joint": "2D_JTR"}[args.mv_axis]
+        args.tx_subarray_ratio_effective = (
+            args.tx_subarray_ratio if args.tx_subarray_ratio is not None else args.subarray_ratio
+        )
+        args.gcf_tx_low_bins_effective = (
+            args.gcf_tx_low_bins if args.gcf_tx_low_bins is not None else args.gcf_low_bins
+        )
 
-    input_data = prepare_beamforming_input(
-        h5_path,
-        args.h5_sample_idx,
-        args.select_angles,
-        signal_domain=args.signal_domain,
-    )
-    sample = input_data.sample
-    c, fc, fs, pitch, n_elem = (
-        sample.c if args.c is None else args.c,
-        sample.fc,
-        sample.fs,
-        sample.pitch,
-        sample.n_elem,
-    )
-    angles_all, z_grid, x_grid = sample.angles, sample.z_grid, sample.x_grid
-    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
-    selected_angles = input_data.selected_angles
-    beamforming_mode = {"rx": "1D_RX", "tx": "1D_TX", "joint": "2D_JTR"}[args.mv_axis]
-    tx_subarray_ratio = (
-        args.tx_subarray_ratio
-        if args.tx_subarray_ratio is not None
-        else args.subarray_ratio
-    )
-    gcf_tx_low_bins = (
-        args.gcf_tx_low_bins
-        if args.gcf_tx_low_bins is not None
-        else args.gcf_low_bins
-    )
-    args.beamforming_mode = beamforming_mode
-    args.tx_subarray_ratio_effective = tx_subarray_ratio
-    args.gcf_tx_low_bins_effective = gcf_tx_low_bins
-    i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    height, width = len(z_grid), len(x_grid)
+    def _title(args, selected_angles):
+        parts = [
+            args.beamforming_mode,
+            f"F{args.f_number}",
+            f"DL{args.mv_dl}",
+            f"sub{args.subarray_ratio}",
+            f"Tw{args.temporal_win}",
+            f"{args.window.upper()}",
+            f"{args.interp[:3]}",
+            f"GCFb{args.gcf_low_bins}",
+            f"GCFp{args.gcf_power:g}",
+        ]
+        if len(selected_angles) > 1:
+            parts.extend([f"txsub{args.tx_subarray_ratio_effective:g}", f"GCFtx{args.gcf_tx_low_bins_effective}"])
+        parts.extend(format_common_title_parts(args, selected_angles, include_fbss=True))
+        return " | ".join(parts)
 
-    log_beamforming_start(
-        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
-        parameters=[
+    return run_algorithm_cli(
+        argv,
+        module=sys.modules[__name__],
+        method_name=METHOD_NAME,
+        beamformer_class=RowDynamicMVBeamformerIQ,
+        prepare_args=_prepare_args,
+        parameters_fn=lambda args, _sample, _compute_z: [
             ("f_number", args.f_number),
             ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
             ("FBSS", "true" if args.fbss else "false"),
@@ -148,84 +136,16 @@ def main(argv=None):
             ("temporal_window", args.temporal_win),
             ("GCF bins", args.gcf_low_bins),
             ("GCF power", args.gcf_power),
-            ("Beamforming mode", beamforming_mode),
-            ("Tx subarray ratio", tx_subarray_ratio),
-            ("Tx GCF bins", gcf_tx_low_bins),
+            ("Beamforming mode", args.beamforming_mode),
+            ("Tx subarray ratio", args.tx_subarray_ratio_effective),
+            ("Tx GCF bins", args.gcf_tx_low_bins_effective),
             ("window", args.window.upper()),
             ("interpolation", args.interp),
             ("tgc", "true" if args.tgc else "false"),
             *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
             ("dynamic_range", f"{args.dr} dB"),
         ],
-    )
-
-    # 初始化 GCF-MV + FBSS 波束合成器
-    bf = build_beamformer(
-        RowDynamicMVBeamformerIQ, compute_z, x_grid, n_elem, pitch, c, fc, fs,
-        t0_sub, angles_all, args, device,
-    )
-
-    i_out, q_out, dt = run_beamformer(
-        bf,
-        i_sub,
-        q_sub,
-        selected_angles,
-        t0_sub,
-        fs,
-        device,
-    )
-    envelope, mv_db = beamformed_image(
-        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
-    )
-    mv_db = validate_db_output(mv_db, (height, width), METHOD_NAME)
-
-    # ========== 生成图标题(所有参数简写) ==========
-    title_parts = [
-        beamforming_mode,
-        f"F{args.f_number}",
-        f"DL{args.mv_dl}",
-        f"sub{args.subarray_ratio}",
-        f"Tw{args.temporal_win}",
-        f"{args.window.upper()}",
-        f"{args.interp[:3]}",
-        f"GCFb{args.gcf_low_bins}",
-        f"GCFp{args.gcf_power:g}",
-    ]
-    if len(selected_angles) > 1:
-        title_parts.extend(
-            [f"txsub{tx_subarray_ratio:g}", f"GCFtx{gcf_tx_low_bins}"],
-        )
-    # 角度信息
-    if len(selected_angles) == 1:
-        title_parts.append(f"{np.degrees(selected_angles[0]):.1f}°")
-    else:
-        title_parts.append(f"{len(selected_angles)}A")
-    # TGC
-    if args.tgc:
-        title_parts.append(f"TGC{args.tgc_alpha}")
-    else:
-        title_parts.append("noTGC")
-    # 孔径
-    if args.dynamic_aperture:
-        title_parts.append("Dyn")
-    else:
-        title_parts.append("Full")
-    # FBSS
-    if args.fbss:
-        title_parts.append("FBSS")
-    else:
-        title_parts.append("noFBSS")
-    title_params = " | ".join(title_parts)
-
-    save_algorithm_result(
-        mv_db,
-        input_data,
-        args,
-        METHOD_NAME,
-        title_params,
-        dt,
-        linear_envelope=envelope,
-        compute_z=compute_z,
+        title_fn=_title,
     )
 
 

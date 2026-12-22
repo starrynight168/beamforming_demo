@@ -3,13 +3,11 @@
 import math
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, gaussian_filter1d
+from scipy.signal import find_peaks
 from scipy.stats import kstest
 
-from shared_core.images import (
-    db_to_display as db_to_display,
-    envelope_from_db as db_to_envelope,
-)
+from shared_core.images import envelope_from_db
 
 EPSILON = 1e-9
 MIN_PROFILE_POINTS = 2
@@ -98,8 +96,8 @@ def contrast_roi_metrics(db_img, x_mm, z_mm, roi, lateral_resolution_mm, padding
     if inside_db.size < MIN_ROI_SAMPLES or outside_db.size < MIN_ROI_SAMPLES:
         return None
 
-    inside_env = db_to_envelope(inside_db)
-    outside_env = db_to_envelope(outside_db)
+    inside_env = envelope_from_db(inside_db)
+    outside_env = envelope_from_db(outside_db)
     mu_in = float(np.mean(inside_env))
     mu_out = float(np.mean(outside_env))
     var_in = float(np.var(inside_env))
@@ -108,19 +106,24 @@ def contrast_roi_metrics(db_img, x_mm, z_mm, roi, lateral_resolution_mm, padding
     cr_db = 20.0 * math.log10((mu_out + 1e-12) / (mu_in + 1e-12))
     residual_db = -cr_db
 
-    if not np.isfinite(inside_env).all() or not np.isfinite(outside_env).all():
+    if not np.isfinite(inside_db).all() or not np.isfinite(outside_db).all():
         gcnr = np.nan
     else:
-        hist_in, bins = np.histogram(
-            inside_env,
-            bins=256,
-            range=(0.0, 1.0),
-            density=False,
-        )
-        hist_out, _ = np.histogram(outside_env, bins=bins, density=False)
-        p_in = hist_in.astype(np.float64) / max(float(hist_in.sum()), 1.0)
-        p_out = hist_out.astype(np.float64) / max(float(hist_out.sum()), 1.0)
-        gcnr = 1.0 - float(np.sum(np.minimum(p_in, p_out)))
+        low = min(float(inside_db.min()), float(outside_db.min()))
+        high = max(float(inside_db.max()), float(outside_db.max()))
+        if low == high:
+            gcnr = 0.0
+        else:
+            hist_in, bins = np.histogram(
+                inside_db,
+                bins=256,
+                range=(low, high),
+                density=False,
+            )
+            hist_out, _ = np.histogram(outside_db, bins=bins, density=False)
+            p_in = hist_in.astype(np.float64) / max(float(hist_in.sum()), 1.0)
+            p_out = hist_out.astype(np.float64) / max(float(hist_out.sum()), 1.0)
+            gcnr = 1.0 - float(np.sum(np.minimum(p_in, p_out)))
 
     return {
         "CR_dB": float(cr_db),
@@ -222,30 +225,27 @@ def compute_6db_resolution(coord, profile_db):
 
 
 def profile_sidelobe_metrics(profile_db):
-    """Execute profile sidelobe metrics."""
+    """Measure sidelobes outside the first minima around the main peak."""
     profile = np.asarray(profile_db, dtype=np.float64)
     profile = profile[np.isfinite(profile)]
     if profile.size < MIN_SIDE_LOBE_POINTS:
         return np.nan, np.nan
 
     peak_idx = int(np.argmax(profile))
-    peak_db = float(profile[peak_idx])
-    main_threshold = peak_db - 6.0
-
-    left = peak_idx
-    while left > 0 and profile[left - 1] >= main_threshold:
-        left -= 1
-    right = peak_idx
-    while right < profile.size - 1 and profile[right + 1] >= main_threshold:
-        right += 1
+    minima, _ = find_peaks(-profile)
+    left_minima = minima[minima < peak_idx]
+    right_minima = minima[minima > peak_idx]
+    if not left_minima.size or not right_minima.size:
+        return np.nan, np.nan
+    left, right = int(left_minima[-1]), int(right_minima[0])
 
     main = profile[left : right + 1]
     side = np.concatenate([profile[:left], profile[right + 1 :]])
     if main.size == 0 or side.size == 0:
         return np.nan, np.nan
 
-    main_env = db_to_envelope(main)
-    side_env = db_to_envelope(side)
+    main_env = envelope_from_db(main)
+    side_env = envelope_from_db(side)
     peak_env = float(np.max(main_env))
     if peak_env <= 0:
         return np.nan, np.nan
@@ -394,7 +394,7 @@ def mean_or_nan(values):
 
 
 def cyst_lateral_profile(db_image, x_mm, z_mm, cyst):
-    """Peak-normalized lateral profile through the central band of a cyst ROI.
+    """Lateral envelope profile through the central band of a cyst ROI.
 
     Returns ``(offsets_mm, profile_db)``. The profile is NaN when the band has
     no positive envelope peak; callers can skip such a method.
@@ -420,3 +420,65 @@ def cyst_lateral_profile(db_image, x_mm, z_mm, cyst):
         return offsets, np.full(offsets.shape, np.nan)
     profile = 20.0 * np.log10(np.maximum(profile_env, 1.0e-12))
     return offsets, np.minimum(profile, 0.0)
+
+
+
+
+
+def point_target_profile_metrics(
+    profile, coordinates, expected, roi_half, peak_half, smooth_sigma=1.0
+):
+    """Measure FWHM (mm), PSLR (dB), ISLR (dB), and peak error (mm) on a linear envelope profile."""
+    profile = np.asarray(profile, dtype=np.float64)
+    coordinates = np.asarray(coordinates, dtype=np.float64)
+    ids = np.flatnonzero(np.abs(coordinates - expected) <= roi_half)
+    if len(ids) < 5 or not np.isfinite(profile[ids]).all():
+        return (float("nan"),) * 4
+    values, positions = profile[ids], coordinates[ids]
+    near = np.abs(positions - expected) <= peak_half
+    if not near.any():
+        return (float("nan"),) * 4
+    peak_idx = int(np.flatnonzero(near)[np.argmax(values[near])])
+    peak = float(values[peak_idx])
+    if not np.isfinite(peak) or peak <= 0:
+        return (float("nan"),) * 4
+    half = peak * 0.5
+    left = peak_idx
+    while left > 0 and values[left] > half:
+        left -= 1
+    right = peak_idx
+    while right < len(values) - 1 and values[right] > half:
+        right += 1
+
+    def crossing(a, b):
+        if values[b] == values[a]:
+            return float((positions[a] + positions[b]) * 0.5)
+        return float(
+            positions[a]
+            + (half - values[a])
+            * (positions[b] - positions[a])
+            / (values[b] - values[a])
+        )
+
+    fwhm = float("nan")
+    if (
+        left < peak_idx
+        and right > peak_idx
+        and values[left] <= half
+        and values[right] <= half
+    ):
+        fwhm = crossing(right, right - 1) - crossing(left, left + 1)
+    minima, _ = find_peaks(-gaussian_filter1d(values, smooth_sigma))
+    left_minima = minima[minima < peak_idx]
+    right_minima = minima[minima > peak_idx]
+    if not left_minima.size or not right_minima.size:
+        return fwhm * 1e3, float("nan"), float("nan"), float(positions[peak_idx] - expected) * 1e3
+    left_min, right_min = int(left_minima[-1]), int(right_minima[0])
+    main_lobe = np.zeros(len(values), dtype=bool)
+    main_lobe[left_min : right_min + 1] = True
+    side_peak = float(values[~main_lobe].max()) if np.any(~main_lobe) else 0.0
+    pslr = 20 * np.log10(max(side_peak, 1e-15) / peak)
+    main_energy = float(np.sum(values[main_lobe] ** 2))
+    side_energy = float(np.sum(values[~main_lobe] ** 2))
+    islr = 10 * np.log10(max(side_energy, 1e-30) / max(main_energy, 1e-30))
+    return fwhm * 1e3, pslr, islr, float(positions[peak_idx] - expected) * 1e3

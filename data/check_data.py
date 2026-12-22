@@ -21,11 +21,10 @@ DATA_DIR = Path(__file__).resolve().parent
 ROOT = DATA_DIR.parent
 sys.path.insert(0, str(ROOT))
 
-from algorithms.shared_core.envelope import require_rf_envelope_method
+from algorithms.shared_core.registry import require_rf_envelope_method
 from shared_core.cli_logging import log
-from shared_core.data import decode_compact_sequence as decode_shared_sequence, embedded_config, load_input_from_h5
-from shared_core.h5_schema import require_h5_schema
-from shared_core.reconstruction_metadata import require_reconstruction_config
+from shared_core.data import embedded_config, load_input_from_h5
+from shared_core.h5_metadata import decode_compact_sequence as decode_shared_sequence, require_h5_schema, require_reconstruction_config
 from shared_core.normalization import storage_normalization_mode
 LOG_DIR = DATA_DIR / "logs"
 

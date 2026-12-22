@@ -16,22 +16,19 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from algorithms.mv import RowDynamicMVBeamformerIQ
-from algorithms.shared_core.common import (
-    INTERP_CHOICES,
-    beamforming_depth_grid,
-    beamformed_envelope,
-    build_beamformer,
-    depth_sampling_metadata,
-    resolve_beamformer_parameters,
-    run_beamformer,
-    subdivide_depth_grid,
-)
-from shared_core.data import embedded_config, load_input_from_h5
-from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
-from shared_core.h5_schema import require_h5_schema
+from shared_core.interpolation import INTERP_CHOICES
+from shared_core.depth_grid import beamforming_depth_grid, depth_sampling_metadata, subdivide_depth_grid
+from shared_core.images import beamformed_envelope
+from algorithms.shared_core.runtime import build_beamformer, resolve_beamformer_parameters, run_beamformer
+from shared_core.h5_metadata import embedded_config
+from shared_core.data import load_input_from_h5
+from shared_core.depth_grid import format_depth_sampling, format_grid, grid_metadata
+from shared_core.h5_metadata import require_h5_schema
 from shared_core.images import apply_tgc, to_db
-from tools.shared.interactive import PromptCancelled, ask, choice, number, output_input, path_input, sample_input
-from tools.shared.run_output import ToolOutput, emit
+from shared_core.cli_logging import PromptCancelled, ask, choice, number
+from tools.shared.interactive import output_input, path_input, sample_input
+from tools.shared.run_output import RunOutput
+from shared_core.cli_logging import emit
 
 
 DEFAULT_FACTORS = (1.0, 1.5, 2.0, 3.0, 4.0)
@@ -262,7 +259,7 @@ def run_comparison(args):
         "cuda" if args.device == "auto" and torch.cuda.is_available()
         else "cpu" if args.device == "auto" else args.device
     )
-    output = ToolOutput(TOOL_NAME, args.output_dir)
+    output = RunOutput(TOOL_NAME, args.output_dir)
     with h5py.File(args.h5_path, "r") as hf:
         require_h5_schema(hf)
         required = ("x_grid", "z_grid", "c", "fc", "pitch", "num_channels", "acquisition_id")

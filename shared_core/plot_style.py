@@ -537,6 +537,9 @@ __all__ = [
     "LINE_WIDTH",
     "MARKER_SIZE",
     "METHOD_COLORS",
+    "METHOD_PALETTE",
+    "PROFILE_LINESTYLES",
+    "PROFILE_MARKERS",
     "OUTPUT_KINDS",
     "PAPER",
     "RASTER_DPI",
@@ -554,3 +557,23 @@ __all__ = [
     "save_figure",
     "style_axes",
 ]
+
+
+METHOD_PALETTE = [
+    "#4C72B0",
+    "#55A868",
+    "#C44E52",
+    "#8172B3",
+    "#CCB974",
+    "#64B5CD",
+    "#E17C05",
+    "#937860",
+    "#DA8BC3",
+    "#8C8C8C",
+    "#2A9D8F",
+    "#E76F51",
+]
+
+PROFILE_LINESTYLES = ["-", "--", "-.", ":", (0, (5, 1)), (0, (3, 1, 1, 1)), (0, (1, 1))]
+
+PROFILE_MARKERS = ["o", "s", "^", "D", "v", "P", "X"]

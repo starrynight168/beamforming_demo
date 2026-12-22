@@ -16,29 +16,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.shared.workflow_common import (
-    ALGORITHMS,
-    SAMPLE_HELP,
-    TOOLS_OUTPUT_ROOT,
-    ExitCommandError,
-    append_run_log,
-    ask_choice,
-    ask_multi_choice,
-    ask_text,
-    ask_yes_no,
-    choose_h5,
-    choose_sample,
-    configured_choice_index,
-    inspect_h5,
-    load_base_config,
-    print_title,
-    relative_to_root,
-    run_steps,
-    sample_can_be_evaluated,
-    supported_signal_domain,
-)
-from shared_core.hashing import sha256_bytes
-from tools.shared.run_output import emit, prepare_output_tree, run_process, write_json
+from tools.shared.run_output import DEFAULT_OUTPUT_ROOT
+from tools.shared.workflow_common import ALGORITHMS, SAMPLE_HELP, choose_h5, choose_sample, load_base_config, print_title, relative_to_root, run_steps, sample_can_be_evaluated
+from tools.shared.interactive import ExitCommandError, ask_choice, ask_multi_choice, ask_text, ask_yes_no, configured_choice_index
+from tools.shared.run_output import append_run_log
+from shared_core.data import inspect_h5, supported_signal_domain
+from shared_core.io_utils import sha256_bytes
+from shared_core.cli_logging import emit
+from tools.shared.run_output import prepare_output_tree, run_process, write_json
 
 
 def parse_args():
@@ -613,7 +598,7 @@ def main():
         if default_output is None:
             h5_tag = Path(state["h5_path"]).stem
             default_output = (
-                TOOLS_OUTPUT_ROOT
+                DEFAULT_OUTPUT_ROOT
                 / "run_wizard"
                 / f"{h5_tag}_sample{state['sample_idx']}"
             )

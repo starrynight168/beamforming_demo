@@ -1,9 +1,10 @@
+# ruff: noqa: E402
+
 """Run a signal_domain x interpolation combination matrix ablation across scenes."""
 
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import sys
@@ -14,12 +15,23 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
+from collections import defaultdict
+from itertools import combinations
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.code import ablate_sound_speed as sound_speed_tool, run_ablation as workflow  # noqa: E402
-from evaluation.plot_metrics import (  # noqa: E402
+from evaluation.metrics import local_ssim
+from shared_core.data import inspect_h5
+from shared_core.images import db_to_display, to_db
+from tools.shared.interactive import ask_text, ask_yes_no
+from tools.shared.run_output import append_run_log
+
+from tools.shared import ablation as workflow
+from tools.shared import workflow_common as common  # noqa: E402
+from shared_core.io_utils import read_dict_csv
+from shared_core.plot_style import (  # noqa: E402
     METHOD_PALETTE,
     PROFILE_LINESTYLES,
     PROFILE_MARKERS,
@@ -31,21 +43,14 @@ from shared_core.plot_style import (  # noqa: E402
     save_figure,
     style_axes,
 )
-from tools.shared.interactive import PromptCancelled  # noqa: E402
-from tools.shared.workflow_common import BackCommandError, ExitCommandError  # noqa: E402
-from tools.shared.interpolation_comparison import write_pairwise_metrics  # noqa: E402
-from tools.shared.run_output import (  # noqa: E402
-    emit,
-    prepare_output_tree,
-    write_csv,
-    write_json,
-)
-from tools.shared.scenes import (  # noqa: E402
-    SCENE_LABELS,
-    resolve_project_path as resolve,
-    scene_sample_index,
-    validate_scene_ids,
-)
+  # noqa: E402
+from shared_core.cli_logging import PromptCancelled, emit
+from shared_core.io_utils import write_csv
+from shared_core.paths import resolved_project_path as resolve
+from tools.shared.run_output import DEFAULT_OUTPUT_ROOT, prepare_output_tree, write_json
+from tools.shared.interactive import BackCommandError, ExitCommandError
+from shared_core.scene_config import scene_sample_index, validate_scene_ids
+from tools.shared.workflow_common import SCENE_LABELS, load_config
 
 DEFAULT_DOMAINS = ("rf", "analytic_rf", "iq")
 DEFAULT_INTERPS = (
@@ -91,7 +96,7 @@ def parse_domains(raw: str) -> list[str]:
 
 def parse_interps(raw: str) -> list[str]:
     """Parse and validate comma-separated interpolation methods."""
-    allowed = workflow.CATEGORICAL_PARAM_CHOICES["interp"]
+    allowed = common.CATEGORICAL_PARAM_CHOICES["interp"]
     values = [item.strip().lower() for item in str(raw).split(",") if item.strip()]
     if len(values) < 2:
         raise ValueError("插值消融至少需要两个取值。")
@@ -104,11 +109,6 @@ def parse_interps(raw: str) -> list[str]:
     if len(set(values)) != len(values):
         raise ValueError("插值取值不能重复。")
     return values
-
-
-def load_config(path):
-    """Load and validate the base YAML config."""
-    return sound_speed_tool.load_config(path)
 
 
 def select_scenes(config, domains=None):
@@ -126,7 +126,7 @@ def select_scenes(config, domains=None):
         h5_key = str(h5_path)
         info = info_by_path.get(h5_key)
         if info is None:
-            info = workflow.inspect_h5(h5_path)
+            info = inspect_h5(h5_path)
             info_by_path[h5_key] = info
         if not 0 <= sample_idx < info["n"]:
             raise IndexError(f"{scene_id} 的 sample_idx 超出 H5 范围。")
@@ -136,7 +136,7 @@ def select_scenes(config, domains=None):
         if requested_role == "generic":
             role = "generic"
         else:
-            role = "picmus" if workflow.load_picmus_context(h5_path, sample_idx) is not None else "generic"
+            role = "picmus" if common.load_picmus_context(h5_path, sample_idx) is not None else "generic"
             if requested_role == "picmus" and role != "picmus":
                 raise ValueError(f"{scene_id} 不是有效的 PICMUS 场景。")
         if domains:
@@ -195,43 +195,39 @@ def collect_metrics(scenes, domains, run_root, evaluated_scenes):
                 continue
             roi2_by_method = {}
             contrast_path = scene_root / "metrics" / "contrast_roi_metrics.csv"
-            if contrast_path.is_file():
-                with contrast_path.open(encoding="utf-8-sig", newline="") as stream:
-                    for roi_row in csv.DictReader(stream):
-                        cr_value = str(roi_row.get("CR_dB", "")).strip()
-                        if str(roi_row.get("roi_idx", "")).strip() == "1" and cr_value:
-                            roi2_by_method[roi_row.get("method", "")] = cr_value
-            with metrics_path.open(encoding="utf-8-sig", newline="") as stream:
-                reader = csv.DictReader(stream)
-                metric_fields = list(reader.fieldnames or ())
-                for row in reader:
-                    method_label = row.get("method", "")
-                    interp = method_interp(method_label)
-                    runtime_sec = ""
-                    if interp is not None:
-                        params_path = (
-                            scene_root
-                            / workflow.value_scene_id("interp", interp)
-                            / "params.json"
-                        )
-                        if params_path.is_file():
-                            params_data = json.loads(
-                                params_path.read_text(encoding="utf-8")
-                            )
-                            if "runtime_sec" in params_data:
-                                runtime_sec = params_data["runtime_sec"]
-                    records.append(
-                        {
-                            "signal_domain": domain,
-                            "scenario": scene["id"],
-                            "h5_path": str(scene["h5_path"]),
-                            "sample_idx": scene["sample_idx"],
-                            **row,
-                            "ssim_reference_scope": "within_signal_domain",
-                            "ROI2_CR_dB": roi2_by_method.get(method_label, ""),
-                            "runtime_sec": runtime_sec,
-                        }
+            for roi_row in read_dict_csv(contrast_path, missing_ok=True):
+                cr_value = str(roi_row.get("CR_dB", "")).strip()
+                if str(roi_row.get("roi_idx", "")).strip() == "1" and cr_value:
+                    roi2_by_method[roi_row.get("method", "")] = cr_value
+            metric_rows, metric_fields = read_dict_csv(metrics_path, with_fieldnames=True)
+            for row in metric_rows:
+                method_label = row.get("method", "")
+                interp = method_interp(method_label)
+                runtime_sec = ""
+                if interp is not None:
+                    params_path = (
+                        scene_root
+                        / workflow.value_scene_id("interp", interp)
+                        / "params.json"
                     )
+                    if params_path.is_file():
+                        params_data = json.loads(
+                            params_path.read_text(encoding="utf-8")
+                        )
+                        if "runtime_sec" in params_data:
+                            runtime_sec = params_data["runtime_sec"]
+                records.append(
+                    {
+                        "signal_domain": domain,
+                        "scenario": scene["id"],
+                        "h5_path": str(scene["h5_path"]),
+                        "sample_idx": scene["sample_idx"],
+                        **row,
+                        "ssim_reference_scope": "within_signal_domain",
+                        "ROI2_CR_dB": roi2_by_method.get(method_label, ""),
+                        "runtime_sec": runtime_sec,
+                    }
+                )
     output_path = run_root / "metrics" / "four_scene_metrics.csv"
     if not records or not metric_fields:
         output_path.unlink(missing_ok=True)
@@ -344,10 +340,12 @@ def save_interp_sweep_curve(records, scenes, domains, interps, output_dir):
     )[0]
 
 
-def save_scene_matrix_overviews(scenes, domains, interps, run_root, algorithm, dr):
+def save_scene_matrix_overviews(scenes, domains, interps, run_root, algorithm, dr, rows):
     """Render (signal_domain x interp) B-mode image matrix per scene using shared style."""
     apply_style(DIAGNOSTIC)
     saved = []
+    successful = {(row["scenario"], row["signal_domain"], row["value"])
+                  for row in rows if row["status"] == "ok"}
     figures_dir = Path(run_root) / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
     for scene in scenes:
@@ -363,13 +361,14 @@ def save_scene_matrix_overviews(scenes, domains, interps, run_root, algorithm, d
                     / workflow.value_scene_id("interp", interp)
                     / f"{algorithm}.npy"
                 )
-                if path.is_file():
+                if (scene["id"], domain, interp) in successful and path.is_file():
                     row_images.append(np.load(path).astype(np.float32))
                     has_any = True
                 else:
                     row_images.append(None)
             grid.append(row_images)
         if not has_any:
+            (figures_dir / f"{scene['id']}_domain_interp_matrix.png").unlink(missing_ok=True)
             continue
 
         nrows, ncols = len(domains), len(interps)
@@ -413,7 +412,7 @@ def parse_args(argv=None):
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument(
         "--algorithm",
-        choices=tuple(workflow.ALGORITHMS),
+        choices=tuple(common.ALGORITHMS),
         help="固定使用的波束合成算法（默认 MV）",
     )
     parser.add_argument(
@@ -450,7 +449,7 @@ def main(argv=None):
     default_domains = ",".join(DEFAULT_DOMAINS)
     raw_domains = args.domains
     if raw_domains is None and interactive:
-        raw_domains = workflow.ask_text(
+        raw_domains = ask_text(
             "请输入信号域列表（逗号分隔）", default=default_domains
         )
     domains = parse_domains(raw_domains or default_domains)
@@ -458,7 +457,7 @@ def main(argv=None):
     default_interps = ",".join(DEFAULT_INTERPS)
     raw_interps = args.interps
     if raw_interps is None and interactive:
-        raw_interps = workflow.ask_text(
+        raw_interps = ask_text(
             "请输入插值方法列表（逗号分隔）", default=default_interps
         )
     interps = parse_interps(raw_interps or default_interps)
@@ -468,7 +467,7 @@ def main(argv=None):
     metrics_enabled = args.metrics
     if metrics_enabled is None:
         metrics_enabled = (
-            workflow.ask_yes_no(
+            ask_yes_no(
                 "是否计算 PICMUS 标准指标及同尺度包络对比？",
                 default=True,
             )
@@ -476,10 +475,10 @@ def main(argv=None):
             else True
         )
 
-    default_output = workflow.TOOLS_OUTPUT_ROOT / "compare_interpolation"
+    default_output = DEFAULT_OUTPUT_ROOT / "compare_interpolation"
     output_root = args.output_dir
     if output_root is None and interactive and not args.run_dir:
-        output_root = workflow.ask_text("请输入结果根目录", default=str(default_output))
+        output_root = ask_text("请输入结果根目录", default=str(default_output))
     output_root = resolve(output_root or default_output)
     run_root = (
         resolve(args.run_dir)
@@ -599,7 +598,7 @@ def main(argv=None):
     write_all_rows(all_rows, all_rows_path)
 
     matrix_images = save_scene_matrix_overviews(
-        scenes, domains, interps, run_root, algorithm, dr
+        scenes, domains, interps, run_root, algorithm, dr, all_rows
     )
     curve_path = None
     metrics_path = None
@@ -609,10 +608,10 @@ def main(argv=None):
         metrics_path, records = collect_metrics(scenes, domains, run_root, evaluated_scenes) or (None, ())
         curve_path = save_interp_sweep_curve(records, scenes, domains, interps, run_root / "figures")
 
-    workflow.append_run_log(
+    append_run_log(
         {
             "type": "interpolation_matrix_ablation",
-            "dir": str(workflow.relative_to_root(run_root)).replace("\\", "/"),
+            "dir": str(common.relative_to_root(run_root)).replace("\\", "/"),
             "algorithm": algorithm,
             "signal_domains": domains,
             "interps": interps,
@@ -620,6 +619,11 @@ def main(argv=None):
             "scenes": [scene["id"] for scene in scenes],
         },
     )
+    failed = [row for row in all_rows if row["status"] != "ok"]
+    if failed:
+        message = f"{len(failed)} 个插值对比任务失败，详情见 {all_rows_path}"
+        emit(run_root, "error", message)
+        raise RuntimeError(message)
     emit(run_root, "done", f"[OUTPUT] summary={all_rows_path}")
     if pairwise_path:
         emit(run_root, "info", f"[OUTPUT] shared_scale_envelope_metrics={pairwise_path}")
@@ -629,6 +633,48 @@ def main(argv=None):
         emit(run_root, "info", f"[OUTPUT] interpolation_plot={curve_path}")
     if matrix_images:
         emit(run_root, "info", f"[OUTPUT] matrix_images={len(matrix_images)} | directory={run_root / 'figures'}")
+
+
+
+
+def write_pairwise_metrics(rows, run_root, algorithm, dr):
+    by_scene = defaultdict(dict)
+    for row in rows:
+        if row["status"] != "ok":
+            continue
+        result = Path(row["result_dir"]) / f"{algorithm}_envelope.npy"
+        if result.is_file():
+            by_scene[row["scenario"]][row["signal_domain"], row["value"]] = result
+
+    records = []
+    for scene, paths in by_scene.items():
+        env = {key: np.load(path).astype(np.float64) for key, path in paths.items()}
+        reference = max(float(image.max()) for image in env.values())
+        db = {key: to_db(image, reference=reference, dr=dr) for key, image in env.items()}
+        for a, b in combinations(env, 2):
+            same_domain, same_interp = a[0] == b[0], a[1] == b[1]
+            if not (same_domain or same_interp):
+                continue
+            if env[a].shape != env[b].shape:
+                raise ValueError(f"{scene} 的包络成像网格不同，无法比较 {a} 与 {b}")
+            rms_a = np.sqrt(np.mean(env[a] ** 2))
+            rms_b = np.sqrt(np.mean(env[b] ** 2))
+            records.append({
+                "scenario": scene,
+                "comparison": "interpolation" if same_domain else "signal_domain",
+                "domain_a": a[0], "interp_a": a[1], "domain_b": b[0], "interp_b": b[1],
+                "reference_peak": reference, "dynamic_range_db": dr,
+                "amplitude_basis": "native_input_scale_no_tgc",
+                "ssim_db_shared": local_ssim(db_to_display(db[a], dr), db_to_display(db[b], dr)),
+                "mae_db_shared": float(np.mean(np.abs(db[a] - db[b]))),
+                "envelope_nrmse_relative_to_a_pct": 100 * np.sqrt(np.mean((env[a] - env[b]) ** 2)) / rms_a,
+                "envelope_rms_b_minus_a_db": 20 * np.log10(rms_b / rms_a),
+            })
+    output_path = run_root / "metrics" / "pairwise_metrics.csv"
+    if not records:
+        output_path.unlink(missing_ok=True)
+        return None
+    return write_csv(output_path, records)
 
 
 if __name__ == "__main__":

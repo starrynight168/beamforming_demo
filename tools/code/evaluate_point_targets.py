@@ -6,16 +6,17 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 import torch
-from scipy.ndimage import gaussian_filter1d
-from scipy.signal import find_peaks
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import algorithms.mv as mv
-from shared_core.data import embedded_config, load_input_from_h5
-from shared_core.h5_schema import require_h5_schema
+from algorithms.shared_core.runtime import build_beamformer
+from evaluation.metrics import point_target_profile_metrics
+from shared_core.h5_metadata import embedded_config
+from shared_core.data import load_input_from_h5
+from shared_core.h5_metadata import require_h5_schema
 from tools.shared.rf_beamforming import (
     prepare_analytic_rf,
     rf_mv,
@@ -23,7 +24,7 @@ from tools.shared.rf_beamforming import (
     stft_frequency_mv,
 )
 from shared_core.plot_style import DIAGNOSTIC, apply_style, style_axes
-from tools.shared.run_output import ToolOutput
+from tools.shared.run_output import RunOutput
 import matplotlib.pyplot as plt
 
 METHODS = ("RF MV", "Analytic RF MV", "IQ MV", "STFT-FD MV")
@@ -47,65 +48,6 @@ def scaled_grid(grid, scale):
     )
     result[::scale] = grid
     return result
-
-
-def measure_profile(
-    profile, coordinates, expected, roi_half, peak_half, smooth_sigma=1.0
-):
-    profile = np.asarray(profile, dtype=np.float64)
-    coordinates = np.asarray(coordinates, dtype=np.float64)
-    ids = np.flatnonzero(np.abs(coordinates - expected) <= roi_half)
-    if len(ids) < 5 or not np.isfinite(profile[ids]).all():
-        return (float("nan"),) * 4
-    values, positions = profile[ids], coordinates[ids]
-    near = np.abs(positions - expected) <= peak_half
-    if not near.any():
-        return (float("nan"),) * 4
-    peak_idx = int(np.flatnonzero(near)[np.argmax(values[near])])
-    peak = float(values[peak_idx])
-    if not np.isfinite(peak) or peak <= 0:
-        return (float("nan"),) * 4
-    half = peak * 0.5
-    left = peak_idx
-    while left > 0 and values[left] > half:
-        left -= 1
-    right = peak_idx
-    while right < len(values) - 1 and values[right] > half:
-        right += 1
-
-    def crossing(a, b):
-        if values[b] == values[a]:
-            return float((positions[a] + positions[b]) * 0.5)
-        return float(
-            positions[a]
-            + (half - values[a])
-            * (positions[b] - positions[a])
-            / (values[b] - values[a])
-        )
-
-    fwhm = float("nan")
-    if (
-        left < peak_idx
-        and right > peak_idx
-        and values[left] <= half
-        and values[right] <= half
-    ):
-        fwhm = crossing(right, right - 1) - crossing(left, left + 1)
-    minima, _ = find_peaks(-gaussian_filter1d(values, smooth_sigma))
-    left_min = int(minima[minima < peak_idx][-1]) if np.any(minima < peak_idx) else 0
-    right_min = (
-        int(minima[minima > peak_idx][0])
-        if np.any(minima > peak_idx)
-        else len(values) - 1
-    )
-    main_lobe = np.zeros(len(values), dtype=bool)
-    main_lobe[left_min : right_min + 1] = True
-    side_peak = float(values[~main_lobe].max()) if np.any(~main_lobe) else 0.0
-    pslr = 20 * np.log10(max(side_peak, 1e-15) / peak)
-    main_energy = float(np.sum(values[main_lobe] ** 2))
-    side_energy = float(np.sum(values[~main_lobe] ** 2))
-    islr = 10 * np.log10(max(side_energy, 1e-30) / max(main_energy, 1e-30))
-    return fwhm * 1e3, pslr, islr, float(positions[peak_idx] - expected) * 1e3
 
 
 def point_profiles(
@@ -179,7 +121,7 @@ def point_profiles(
         )
 
         def beam(x_grid, z_values):
-            beamformer = mv.build_beamformer(
+            beamformer = build_beamformer(
                 mv.RowDynamicMVBeamformerIQ,
                 z_values,
                 x_grid,
@@ -412,7 +354,7 @@ def main():
                 raise ValueError(f"H5 {key} must contain at least two finite increasing coordinates")
             geom[key] = grid
 
-        output = ToolOutput("evaluate_point_targets", output_dir)
+        output = RunOutput("evaluate_point_targets", output_dir)
         output_dir = output.root
         output.config(
             {
@@ -476,7 +418,7 @@ def main():
                             prepared_analytic=analytic,
                             iq_timing=iq_timing,
                         )
-                        lateral_metrics = measure_profile(
+                        lateral_metrics = point_target_profile_metrics(
                             lateral,
                             lateral_x,
                             target_x,
@@ -484,7 +426,7 @@ def main():
                             args.peak_search_mm / 1000,
                             smooth_sigma=float(scale),
                         )
-                        axial_metrics = measure_profile(
+                        axial_metrics = point_target_profile_metrics(
                             axial,
                             axial_z,
                             target_z,

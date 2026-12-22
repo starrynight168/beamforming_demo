@@ -5,30 +5,32 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.shared.interactive import PromptBack, PromptCancelled, ask, choice, number, path_input
-from tools.shared.run_output import emit
-from tools.shared.workflow_common import BackCommandError, ExitCommandError
+from shared_core.cli_logging import PromptBack, PromptCancelled, ask, choice, number
+from tools.shared.interactive import path_input
+from shared_core.cli_logging import emit
+from tools.shared.interactive import BackCommandError, ExitCommandError
 
 
 def _run_grid_scan():
     from tools.code import rebeamform_invivo_grid as scan
     from tools.shared.interactive import ROOT
-    from tools.shared.workflow_common import inspect_h5
+    from tools.shared.workflow_common import DEFAULT_SCENE, STANDARD_SCENE_IDS, configured_scene, parse_float_list, parse_int_list
+    from shared_core.data import inspect_h5
 
-    default_scene = scan.DEFAULT_SCENE
+    default_scene = DEFAULT_SCENE
     source = choice(
         "DAS 网格扫描数据源",
         [("config", "从 config.yaml 选择标准场景"), ("file", "指定 H5 文件")],
     )
     argv = []
     if source == "config":
-        scenes = [(scene, scene.replace("_", " ")) for scene in scan.SCENE_IDS]
+        scenes = [(scene, scene.replace("_", " ")) for scene in STANDARD_SCENE_IDS]
         scene = choice(
             "选择场景",
             scenes,
-            next((i for i, item in enumerate(scan.SCENE_IDS) if item == default_scene), 0),
+            next((i for i, item in enumerate(STANDARD_SCENE_IDS) if item == default_scene), 0),
         )
-        data_path, default_frame = scan.configured_scene(ROOT / "config.yaml", scene)
+        data_path, default_frame = configured_scene(ROOT / "config.yaml", scene)
         argv += ["--scene", scene]
     else:
         data_path = path_input("拖入 H5 文件", kind="file")
@@ -52,10 +54,10 @@ def _run_grid_scan():
     argv += ["--frame", str(frame), "--signal-domain", domain, "--device", device]
 
     optional_lists = (
-        ("--widths-mm", "横向视野宽度（mm，逗号分隔；留空保持原范围）", scan.parse_float_list),
-        ("--depth-lengths-mm", "深度长度（mm，逗号分隔；留空保持原范围）", scan.parse_float_list),
-        ("--width-pixels", "横向像素数（逗号分隔；留空保持原采样间距）", scan.parse_int_list),
-        ("--depth-pixels", "深度像素数（逗号分隔；留空保持原采样间距）", scan.parse_int_list),
+        ("--widths-mm", "横向视野宽度（mm，逗号分隔；留空保持原范围）", parse_float_list),
+        ("--depth-lengths-mm", "深度长度（mm，逗号分隔；留空保持原范围）", parse_float_list),
+        ("--width-pixels", "横向像素数（逗号分隔；留空保持原采样间距）", parse_int_list),
+        ("--depth-pixels", "深度像素数（逗号分隔；留空保持原采样间距）", parse_int_list),
     )
     for option, prompt, parser in optional_lists:
         while True:
@@ -85,9 +87,9 @@ def _run_multi_scene_comparison():
 
 
 def _run_rf_iq_diagnostic():
-    from tools.cn_core.compare_rf_iq_cn import main
+    from tools.shared.interactive import run_registered_tool
 
-    main()
+    run_registered_tool("compare_rf_iq.py")
 
 
 def main():

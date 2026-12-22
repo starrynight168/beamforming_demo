@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 
 import argparse
+import sys
 
 import numpy as np
 import torch
@@ -14,41 +15,25 @@ else:
 
 PROJECT_ROOT = initialize_project_path(__file__)
 
-from shared_core.geometry import plane_wave_distance
-from shared_core.phase import carrier_phase, phase_factors, rotate_components
-from algorithms.shared_core.beamforming import (
-    build_row_dynamic_geometry,
-    channel_tensor,
-    defer_mv_solve_checks,
-    forward_backward_covariance,
-    interpolate_channel_samples,
-    interpolate_multi_angle_channel_samples,
-    optional_aperture_window_1d,
-    normalized_mv_weights,
-    mv_row_output,
-    select_receive_channels,
-    spatial_temporal_covariance,
-)
-from algorithms.shared_core.common import (
-    build_beamformer,
-    resolve_device,
+from algorithms.shared_core.beamforming import joint_spatial_covariance
+from algorithms.shared_core.beamforming import build_row_dynamic_geometry, channel_tensor, defer_mv_solve_checks, interpolate_channel_samples, interpolate_multi_angle_channel_samples, load_joint_covariance, mv_row_output, normalized_mv_weights, optional_aperture_window_1d, select_receive_channels, spatial_temporal_covariance
+from algorithms.shared_core.beamforming import time_start_tensor, validate_beamformer_input
+from algorithms.shared_core.runtime import (
     add_common_arguments,
     add_io_arguments,
-    algorithm_depth_grid,
-    beamformed_image,
+    format_common_title_parts,
+    run_algorithm_cli,
+)
+from shared_core.geometry import plane_wave_distance
+from shared_core.signals import carrier_phase, phase_factors, rotate_components
+from shared_core.validation import (
     nonnegative_float,
     positive_float,
     positive_odd_int,
-    prepare_beamforming_input,
-    log_beamforming_start,
-    resolve_project_path,
-    run_beamformer,
-    save_algorithm_result,
-    time_start_tensor,
+    resolve_device,
     unit_interval_float,
-    validate_db_output,
-    validate_beamformer_input,
 )
+
 
 # ================= 命令行参数配置 =================
 def build_parser(params=None):
@@ -103,6 +88,8 @@ _JOINT_SNAPSHOT_TARGET_BYTES = 64 * 1024**2
 
 
 class RowDynamicMVBeamformerIQ:
+    arat_supported = True
+    geometric_column_fallback = True
     """标准 MV + FBSS 自适应波束形成器.
 
     IQ 使用 positive 相位补偿；实数 RF 和解析 RF 直接按传播时间取样。
@@ -128,9 +115,14 @@ class RowDynamicMVBeamformerIQ:
         options=None,
         device=None,
         signal_domain=None,
+        *,
+        aperture_counts=None,
     ):
         """Initialize the instance."""
         self.options = options if options is not None else self.get_options()
+        if (getattr(self.options, "dynamic_aperture", False)
+                and getattr(self.options, "aperture_mode", "discrete") == "geometry"):
+            raise ValueError("Use build_beamformer for geometric MV apertures")
         signal_domain = self.options.signal_domain if signal_domain is None else signal_domain
         self.mv_axis = getattr(self.options, "mv_axis", "rx")
         if signal_domain not in ("iq", "rf", "analytic_rf"):
@@ -152,6 +144,8 @@ class RowDynamicMVBeamformerIQ:
             subarray_ratio,
             temporal_win,
             self.device,
+            aperture_counts=aperture_counts if aperture_counts is not None else getattr(self.options, "_receive_counts", None),
+            aperture_starts=getattr(self.options, "_receive_starts", None),
         )
         self.__dict__.update(geometry)
         self.dl_factor = mv_dl
@@ -300,7 +294,7 @@ class RowDynamicMVBeamformerIQ:
                 )
 
                 # ========== 对角加载 ==========
-                covariance_loaded = _load_joint_covariance(covariance, self.dl_factor, row["eye"])
+                covariance_loaded = load_joint_covariance(covariance, self.dl_factor, row["eye"])
 
                 # ========== 标准 MVDR 求解 ==========
                 ones_subarray = row["ones"][:1].expand(covariance_loaded.shape[0], -1, -1)
@@ -430,12 +424,12 @@ class RowDynamicMVBeamformerIQ:
                     rx_cov = self.estimate_joint_covariance(
                         data, valid, 2, rx_size, row["window"],
                     )
-                    rx_cov = _load_joint_covariance(rx_cov, self.dl_factor, row["eye"])
+                    rx_cov = load_joint_covariance(rx_cov, self.dl_factor, row["eye"])
                     rx_mv = self.solve_weights(rx_cov, row["ones"][x_slice])
                 tx_cov = self.estimate_joint_covariance(
                     data, valid, 1, tx_size, tx_weights,
                 )
-                tx_cov = _load_joint_covariance(tx_cov, self.dl_factor, tx_eye)
+                tx_cov = load_joint_covariance(tx_cov, self.dl_factor, tx_eye)
                 tx_steering = torch.ones(
                     (block_width, tx_size, 1), dtype=torch.complex64, device=self.device,
                 )
@@ -501,69 +495,9 @@ class RowDynamicMVBeamformerIQ:
         )
 
 
-def joint_spatial_covariance(data, valid, axis, subarray_size, use_fbss, weights, cross=False):
-    width = data.shape[0]
-    scale = data.abs().amax(dim=(1, 2, 3), keepdim=True).clamp_min(
-        torch.finfo(data.real.dtype).tiny,
-    )
-    unfolded = (data / scale).unfold(axis, subarray_size, 1)
-    valid_windows = valid.unfold(axis, subarray_size, 1).all(dim=-1)
-    if axis == 2:
-        window_count = unfolded.shape[2]
-        n_outer, n_inner = data.shape[1], data.shape[3]
-    else:
-        window_count = unfolded.shape[1]
-        n_outer, n_inner = data.shape[2], data.shape[3]
-    if cross:
-        mean = data.new_zeros((width, subarray_size, n_outer, n_inner))
-        weight_sum = data.real.new_zeros((width, n_outer, n_inner))
-    else:
-        covariance = data.new_zeros((width, subarray_size, subarray_size))
-        denominator = data.real.new_zeros(width)
-    for start in range(0, window_count, 16):
-        stop = min(start + 16, window_count)
-        count = stop - start
-        if axis == 2:
-            block = unfolded[:, :, start:stop]
-            mask = valid_windows[:, :, start:stop]
-            weights_shape = (1, 1, count, 1)
-            repeats = (width, n_outer, count, n_inner)
-        else:
-            block = unfolded[:, start:stop]
-            mask = valid_windows[:, start:stop]
-            weights_shape = (1, count, 1, 1)
-            repeats = (width, count, n_outer, n_inner)
-        if weights is None:
-            sample_weights = torch.ones(
-                weights_shape, dtype=data.real.dtype, device=data.device,
-            )
-        else:
-            sample_weights = weights[start:stop].view(weights_shape)
-        sample_weights = sample_weights.expand(repeats).reshape(width, -1)
-        sample_weights = sample_weights * mask.reshape(width, -1).to(data.real.dtype)
-        if cross:
-            block_weights = sample_weights.view(repeats)
-            mean += (block * block_weights.unsqueeze(-1)).sum(dim=axis).permute(0, 3, 1, 2)
-            weight_sum += block_weights.sum(dim=axis)
-        else:
-            snapshots = block.permute(0, 4, 1, 2, 3).reshape(width, subarray_size, -1)
-            snapshots = snapshots * sample_weights.sqrt().unsqueeze(1)
-            covariance += snapshots @ snapshots.mH
-            denominator += sample_weights.sum(dim=-1)
-    if cross:
-        mean = mean / weight_sum.clamp_min(torch.finfo(data.real.dtype).tiny).unsqueeze(1)
-        mean = mean.flatten(2)
-        covariance = mean @ mean.mH
-        denominator = (weight_sum > 0).sum(dim=(1, 2)).to(data.real.dtype)
-    covariance = covariance / denominator.clamp_min(
-        torch.finfo(data.real.dtype).tiny,
-    ).view(-1, 1, 1)
-    return forward_backward_covariance(covariance, use_fbss)
 
 
-def _load_joint_covariance(covariance, dl_factor, eye):
-    trace = covariance.diagonal(dim1=-2, dim2=-1).real.sum(-1)
-    return covariance + (dl_factor / covariance.shape[-1]) * trace.view(-1, 1, 1) * eye
+
 
 
 # ================= 主程序 =================
@@ -576,33 +510,13 @@ def main(
     argument_parser=None,
 ):
     """Run the command-line workflow."""
-    args = (build_parser() if argument_parser is None else argument_parser).parse_args(argv)
-    device = resolve_device()
-    h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-
-    input_data = prepare_beamforming_input(
-        h5_path,
-        args.h5_sample_idx,
-        args.select_angles,
-        signal_domain=args.signal_domain,
-    )
-    sample = input_data.sample
-    c, fc, fs, pitch, n_elem = (
-        sample.c if args.c is None else args.c,
-        sample.fc,
-        sample.fs,
-        sample.pitch,
-        sample.n_elem,
-    )
-    angles_all, z_grid, x_grid = sample.angles, sample.z_grid, sample.x_grid
-    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
-    selected_angles = input_data.selected_angles
-    i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    height, width = len(z_grid), len(x_grid)
-
-    log_beamforming_start(
-        method_name, args, device, sample, selected_angles, t0_sub, compute_z,
-        parameters=[
+    return run_algorithm_cli(
+        argv,
+        module=sys.modules[__name__],
+        method_name=method_name,
+        beamformer_class=beamformer_class,
+        argument_parser=argument_parser,
+        parameters_fn=lambda args, _sample, _compute_z: [
             ("mv_axis", args.mv_axis),
             ("covariance", covariance_label),
             ("f_number", args.f_number),
@@ -617,68 +531,15 @@ def main(
             *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
             ("dynamic_range", f"{args.dr} dB"),
         ],
-    )
-
-    # 初始化标准 MV + FBSS 波束合成器
-    bf = build_beamformer(
-        beamformer_class, compute_z, x_grid, n_elem, pitch, c, fc, fs,
-        t0_sub, angles_all, args, device,
-    )
-
-    i_out, q_out, dt = run_beamformer(
-        bf,
-        i_sub,
-        q_sub,
-        selected_angles,
-        t0_sub,
-        fs,
-        device,
-    )
-    envelope, mv_db = beamformed_image(
-        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
-    )
-    mv_db = validate_db_output(mv_db, (height, width), method_name)
-
-    # ========== 生成图标题(所有参数简写) ==========
-    title_parts = [
-        f"F{args.f_number}",
-        f"DL{args.mv_dl}",
-        f"sub{args.subarray_ratio}",
-        f"Tw{args.temporal_win}",
-        f"{args.window.upper()}",
-        f"{args.interp[:3]}",
-    ]
-    # 角度信息
-    if len(selected_angles) == 1:
-        title_parts.append(f"{np.degrees(selected_angles[0]):.1f}°")
-    else:
-        title_parts.append(f"{len(selected_angles)}A")
-    # TGC
-    if args.tgc:
-        title_parts.append(f"TGC{args.tgc_alpha}")
-    else:
-        title_parts.append("noTGC")
-    # 孔径
-    if args.dynamic_aperture:
-        title_parts.append("Dyn")
-    else:
-        title_parts.append("Full")
-    # FBSS
-    if args.fbss:
-        title_parts.append("FBSS")
-    else:
-        title_parts.append("noFBSS")
-    title_params = " | ".join(title_parts)
-
-    save_algorithm_result(
-        mv_db,
-        input_data,
-        args,
-        method_name,
-        title_params,
-        dt,
-        linear_envelope=envelope,
-        compute_z=compute_z,
+        title_fn=lambda args, selected_angles: " | ".join([
+            f"F{args.f_number}",
+            f"DL{args.mv_dl}",
+            f"sub{args.subarray_ratio}",
+            f"Tw{args.temporal_win}",
+            f"{args.window.upper()}",
+            f"{args.interp[:3]}",
+            *format_common_title_parts(args, selected_angles, include_fbss=True),
+        ]),
     )
 
 

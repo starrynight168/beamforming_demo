@@ -7,9 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
 
-from run_one import load_config as load_comparison_config
-from run_one import resolve_path, run_scene, scene_ids, select_algorithms
+from run_one import run_scene, select_algorithms
 from shared_core.cli_logging import log
+from shared_core.paths import portable_path as resolve_path
+from shared_core.scene_config import load_config as load_comparison_config, scene_ids
 
 
 ROOT = Path(__file__).resolve().parent

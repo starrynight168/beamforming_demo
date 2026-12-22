@@ -11,6 +11,7 @@ else:
 
 initialize_project_path(__file__)
 
+from algorithms.shared_core.beamforming import joint_spatial_covariance
 from algorithms import mv
 from algorithms.shared_core.beamforming import forward_backward_covariance
 
@@ -86,7 +87,7 @@ class RowDynamicCCMVBeamformerIQ(mv.RowDynamicMVBeamformerIQ):
         )
 
     def estimate_joint_covariance(self, data, valid, axis, subarray_size, weights):
-        return mv.joint_spatial_covariance(
+        return joint_spatial_covariance(
             data, valid, axis, subarray_size, self.use_fbss, weights, cross=True,
         )
 

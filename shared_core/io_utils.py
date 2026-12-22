@@ -1,10 +1,63 @@
+"""Standard-library file hashing, CSV I/O, and atomic file-set replacement."""
+
 from __future__ import annotations
 
+import csv
+import hashlib
 import os
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
+
+
+def sha256_bytes(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def sha256_file(path, chunk_size=8 * 1024 * 1024):
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer")
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_dict_csv(
+    path,
+    required_fields=(),
+    *,
+    encoding="utf-8-sig",
+    missing_ok=False,
+    field_error_label="CSV",
+    with_fieldnames=False,
+):
+    path = Path(path)
+    if missing_ok and not path.exists():
+        return ([], None) if with_fieldnames else []
+    with path.open(encoding=encoding, newline="") as stream:
+        reader = csv.DictReader(stream)
+        missing = set(required_fields) - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"{field_error_label} 缺少列 {sorted(missing)}: {path}")
+        rows = list(reader)
+        return (rows, reader.fieldnames) if with_fieldnames else rows
+
+
+def write_csv(path, rows, fieldnames=None, *, extrasaction="ignore"):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = list(rows)
+    columns = list(fieldnames if fieldnames is not None else (rows[0].keys() if rows else ()))
+    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction=extrasaction)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
 
 
 def _normalized_path(path: Path | str) -> Path:
@@ -95,3 +148,50 @@ def replace_files(
     finally:
         if not preserve_backup:
             shutil.rmtree(backup_directory, ignore_errors=True)
+
+
+def publish_new_file(temporary, destination):
+    if os.name == "nt":
+        Path(temporary).rename(destination)
+    else:
+        os.link(temporary, destination)
+        Path(temporary).unlink()
+
+
+def replace_pages(pending: list[tuple[Path, Path]]) -> None:
+    """Install rendered pages through the shared rollback-safe file helper."""
+    if not pending:
+        return
+    targets = [target for _, target in pending]
+    parents = {Path(os.path.abspath(target.parent)) for target in targets}
+    if len(parents) != 1:
+        raise ValueError("all replacement pages must share one target directory")
+    backup_root = parents.pop()
+    replace_files(pending, targets, backup_root)
+
+
+@contextmanager
+def atomic_output(path: str | os.PathLike[str]) -> Iterator[BinaryIO]:
+    """Write to a temporary file in the target directory and replace atomically."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def atomic_write_text(
+    path: str | os.PathLike[str], text: str, encoding: str = "utf-8"
+) -> None:
+    """Atomically write UTF-8 (or specified encoding) text to ``path``."""
+    with atomic_output(path) as stream:
+        stream.write(text.encode(encoding))

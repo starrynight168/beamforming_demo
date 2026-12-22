@@ -9,15 +9,36 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from algorithms.shared_core.beamforming import joint_spatial_covariance
 
 import h5py
 import numpy as np
 import torch
 
-from shared_core.h5_schema import write_h5_schema
+from shared_core.h5_metadata import write_h5_schema
 from algorithms import ccmv, cmsaw, das, esbmv, fdmas, gcfmv, mv, template_algorithm
-from algorithms.shared_core import beamforming, common
+from algorithms.shared_core import beamforming
+from algorithms.shared_core.inputs import (
+    BeamformingInput as common_BeamformingInput,
+    PackedSample as common_PackedSample,
+    _H5_SAMPLE_CACHE as common__H5_SAMPLE_CACHE,
+    _load_cached_sample as common__load_cached_sample,
+)
+from shared_core.depth_grid import adaptive_rf_depth_subdivisions as common_adaptive_rf_depth_subdivisions
+from shared_core.images import beamformed_envelope as common_beamformed_envelope
+from shared_core.depth_grid import beamforming_depth_grid as common_beamforming_depth_grid
+from algorithms.shared_core.runtime import build_beamformer as common_build_beamformer
+from algorithms.shared_core.inputs import (
+    load_from_h5 as common_load_from_h5,
+    prepare_beamforming_input as common_prepare_beamforming_input,
+)
+from shared_core.depth_grid import (
+    resample_depth as common_resample_depth,
+    subdivide_depth_grid as common_subdivide_depth_grid,
+)
 from algorithms.shared_core.beamforming import (
     aperture_start_indices,
     generalized_coherence_factor,
@@ -25,12 +46,10 @@ from algorithms.shared_core.beamforming import (
     normalized_mv_weights,
     spatial_temporal_covariance,
 )
-from algorithms.shared_core.common import (
-    WINDOW_CHOICES,
-    envelope_to_db,
-    merge_common_params,
-)
-from algorithms.gcfmv import generalized_coherence_factor_2d
+from algorithms.shared_core.runtime import WINDOW_CHOICES
+from shared_core.images import envelope_to_db
+from algorithms.shared_core.runtime import merge_common_params
+from algorithms.shared_core.beamforming import generalized_coherence_factor_2d
 
 
 class BeamformerRegressionTests(unittest.TestCase):
@@ -379,7 +398,7 @@ class BeamformerRegressionTests(unittest.TestCase):
                                 totals[pixel] += weight
             expected /= totals[:, None, None]
             for fbss in (False, True):
-                actual = mv.joint_spatial_covariance(data, valid, axis, 2, fbss, weights)
+                actual = joint_spatial_covariance(data, valid, axis, 2, fbss, weights)
                 target = 0.5 * (expected + expected.conj().flip(-1, -2)) if fbss else expected
                 torch.testing.assert_close(actual, target)
 
@@ -588,7 +607,7 @@ class BeamformerRegressionTests(unittest.TestCase):
         self.assertEqual(actual[1, 1], 0.0)
 
     def test_ccmv_honors_its_device_independently_of_mv(self):
-        with patch("algorithms.shared_core.common.torch.cuda.is_available", side_effect=AssertionError("explicit device must not probe CUDA")):
+        with patch("torch.cuda.is_available", side_effect=AssertionError("explicit device must not probe CUDA")):
             bf = self.beamformer(ccmv, self.options(ccmv))
             signal = np.ones((1, 16, 8), dtype=np.float32)
             i, q = bf(signal, np.zeros_like(signal), np.zeros(1), np.zeros(1), 1.0)
@@ -605,12 +624,12 @@ class BeamformerRegressionTests(unittest.TestCase):
         angles = np.zeros(1, dtype=np.float32)
         i_data = np.random.default_rng(42).standard_normal((1, 32, 8), dtype=np.float32)
         q_data = np.zeros_like(i_data)
-        sample = common.PackedSample(1.0, 0.1, 1.0, 1.0, 8, angles, angles, z, x,
+        sample = common_PackedSample(1.0, 0.1, 1.0, 1.0, 8, angles, angles, z, x,
                                      i_data, q_data, None, False, "rf")
-        input_data = common.BeamformingInput(sample, np.arange(1), angles, i_data, q_data,
+        input_data = common_BeamformingInput(sample, np.arange(1), angles, i_data, q_data,
                                               angles, (-1000.0, 1000.0, 5000.0, 1000.0))
         speed = 1.25
-        expected = common.beamforming_depth_grid(z, "rf")
+        expected = common_beamforming_depth_grid(z, "rf")
         self.assertEqual(len(expected), 2 * len(z) - 1)
 
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
@@ -620,12 +639,11 @@ class BeamformerRegressionTests(unittest.TestCase):
             argv = ["--h5_path", str(h5_path), "--output_dir", directory, "--signal_domain", "rf",
                     "--c", str(speed), "--temporal_win", "1", "--no_tgc"]
             for module in (mv, ccmv, esbmv, gcfmv, cmsaw):
-                implementation = mv if module is ccmv else module
                 with (self.subTest(module=module.METHOD_NAME),
-                      patch.object(implementation, "prepare_beamforming_input", return_value=input_data),
-                      patch.object(implementation, "resolve_device", return_value=torch.device("cpu")),
-                      patch.object(implementation, "build_beamformer", wraps=common.build_beamformer) as build,
-                      patch.object(common, "save_figure")):
+                      patch("algorithms.shared_core.runtime.prepare_beamforming_input", return_value=input_data),
+                      patch("algorithms.shared_core.runtime.resolve_device", return_value=torch.device("cpu")),
+                      patch("algorithms.shared_core.runtime.build_beamformer", wraps=common_build_beamformer) as build,
+                      patch("algorithms.shared_core.runtime.save_figure")):
                     module.main(argv)
                     np.testing.assert_array_equal(build.call_args.args[1], expected)
                     self.assertEqual(build.call_args.args[5], speed)
@@ -686,6 +704,9 @@ class BeamformerRegressionTests(unittest.TestCase):
                     self.assertTrue((root / method / f"{method}.png").is_file())
                     params = json.loads((root / method / "params.json").read_text(encoding="utf-8"))
                     self.assertIn("cache_signature", params)
+                    if module is cmsaw:
+                        from algorithms.shared_core.runtime import validate_cached_outputs
+                        validate_cached_outputs(root / method / f"{method}.npy", source)
                     if module is gcfmv:
                         self.assertEqual(params["beamforming_mode"], "1D_RX")
 
@@ -708,7 +729,7 @@ class BeamformerRegressionTests(unittest.TestCase):
 
     def test_build_beamformer_prefers_explicit_geometry_over_options(self):
         options = cmsaw.build_parser().parse_args(["--c", "1540", "--temporal_win", "1", "--no_tgc"])
-        bf = common.build_beamformer(
+        bf = common_build_beamformer(
             cmsaw.CMSAWBeamformerIQ,
             np.array([0.01, 0.02], dtype=np.float32),
             np.array([0.0], dtype=np.float32),
@@ -736,15 +757,15 @@ class BeamformerRegressionTests(unittest.TestCase):
     def test_identity_depth_grid_rejects_nonincreasing_source(self):
         for grid in ([0.02, 0.01], [0.01, 0.01]):
             with self.subTest(grid=grid), self.assertRaisesRegex(ValueError, "strictly increasing"):
-                common.resample_depth(np.ones((2, 1)), grid, grid)
+                common_resample_depth(np.ones((2, 1)), grid, grid)
 
     def test_rf_envelope_uses_uniform_depth_for_hilbert(self):
         native_z = np.array([0, .4, .9, 2, 2.25, 2.8, 3.4, 4], dtype=np.float32) * .001
         uniform_z = np.linspace(native_z[0], native_z[-1], native_z.size, dtype=np.float32)
         real = np.cos(2 * np.pi * 520 * native_z)[:, None]
         uniform_real = np.interp(uniform_z, native_z, real[:, 0]).astype(np.float32)[:, None]
-        actual = common.beamformed_envelope(real, np.zeros_like(real), native_z, native_z, 5e6, False, .5, "rf")
-        expected = common.beamformed_envelope(
+        actual = common_beamformed_envelope(real, np.zeros_like(real), native_z, native_z, 5e6, False, .5, "rf")
+        expected = common_beamformed_envelope(
             uniform_real, np.zeros_like(uniform_real), uniform_z, native_z, 5e6, False, .5, "rf",
         )
         np.testing.assert_allclose(actual, expected, atol=1e-6)
@@ -752,11 +773,11 @@ class BeamformerRegressionTests(unittest.TestCase):
     def test_rf_imaging_grid_meets_sampling_rate_and_keeps_native_rows(self):
         native = np.arange(6, dtype=np.float32) * .00025
         c, fs = 1540., 20e6
-        fixed = common.beamforming_depth_grid(native, "rf")
+        fixed = common_beamforming_depth_grid(native, "rf")
         np.testing.assert_array_equal(fixed[::2], native)
         self.assertEqual(len(fixed), 2 * len(native) - 1)
-        subdivisions = common.adaptive_rf_depth_subdivisions(native, c, fs)
-        dense = common.subdivide_depth_grid(native, subdivisions)
+        subdivisions = common_adaptive_rf_depth_subdivisions(native, c, fs)
+        dense = common_subdivide_depth_grid(native, subdivisions)
         self.assertEqual(subdivisions, 7)
         np.testing.assert_array_equal(dense[::subdivisions], native)
         self.assertGreaterEqual(c / (2 * np.diff(dense).max()), fs)
@@ -888,30 +909,30 @@ class BeamformerRegressionTests(unittest.TestCase):
             stat = h5_path.stat()
             cache_key = (str(h5_path.resolve()), 0, "iq", False, stat.st_mtime_ns, stat.st_size, stat.st_ino)
             sentinel = object()
-            with patch.dict(common._H5_SAMPLE_CACHE, {cache_key: sentinel}, clear=True):
-                self.assertIs(common._load_cached_sample(h5_path, 0, signal_domain="iq", load_gt=False), sentinel)
+            with patch.dict(common__H5_SAMPLE_CACHE, {cache_key: sentinel}, clear=True):
+                self.assertIs(common__load_cached_sample(h5_path, 0, signal_domain="iq", load_gt=False), sentinel)
                 for bad_idx in (False, 0.9, -1):
                     with self.subTest(bad_idx=bad_idx), self.assertRaises((TypeError, IndexError)):
-                        common.load_from_h5(h5_path, bad_idx, signal_domain="iq", load_gt=False)
+                        common_load_from_h5(h5_path, bad_idx, signal_domain="iq", load_gt=False)
 
     def test_h5_cache_does_not_share_writable_sample_arrays(self):
         angles = np.array([0.0], dtype=np.float32)
         grid = np.array([0.001, 0.002], dtype=np.float32)
         frame = np.ones((1, 2, 2), dtype=np.float32)
         frame.setflags(write=False)
-        cached = common.PackedSample(
+        cached = common_PackedSample(
             1540., 5e6, 20e6, 0.0003, 2, angles, angles, grid, grid,
             frame, frame, None, False,
         )
-        with patch.object(common, "_load_cached_sample", return_value=cached):
-            sample = common.load_from_h5("unused.h5")
+        with patch("algorithms.shared_core.inputs._load_cached_sample", return_value=cached):
+            sample = common_load_from_h5("unused.h5")
             sample.i_data[:] = 3
             sample.z_grid[:] = 0
-            prepared = common.prepare_beamforming_input("unused.h5", 0, "all")
+            prepared = common_prepare_beamforming_input("unused.h5", 0, "all")
             self.assertFalse(prepared.sample.i_data.flags.writeable)
             self.assertTrue(prepared.sample.z_grid.flags.writeable)
             prepared.i_data[:] = 5
-            np.testing.assert_array_equal(common.load_from_h5("unused.h5").i_data, 1)
+            np.testing.assert_array_equal(common_load_from_h5("unused.h5").i_data, 1)
             np.testing.assert_array_equal(prepared.sample.z_grid, grid)
 
 

@@ -15,13 +15,13 @@ from shared_core.geometry import (
     plane_wave_distance,
     receive_distance,
 )
-from shared_core.phase import rotate_iq_by_travel_time
-from algorithms.shared_core import common
+from shared_core.signals import rotate_iq_by_travel_time
+from algorithms.shared_core.inputs import load_from_h5 as common_load_from_h5
 from algorithms.shared_core.beamforming import interpolate_channel_samples
-from tools.shared.run_output import ToolOutput
+from tools.shared.run_output import RunOutput
 
 
-from tools.shared.scenes import STANDARD_SCENE_IDS as SCENE_IDS, load_scenes as load_standard_scenes
+from tools.shared.workflow_common import STANDARD_SCENE_IDS as SCENE_IDS, load_scenes as load_standard_scenes
 
 METHODS = ("max", "rms", "std", "complex_whitening")
 
@@ -217,7 +217,7 @@ def main(argv=None):
     scenes = load_scenes(args.config)
     records = []
     for scene_idx, scene in enumerate(scenes):
-        sample = common.load_from_h5(scene["h5_path"], scene["sample_idx"], signal_domain=args.signal_domain)
+        sample = common_load_from_h5(scene["h5_path"], scene["sample_idx"], signal_domain=args.signal_domain)
         i_data, q_data, mask = _sample_vectors(sample, args.pixels, args.seed + scene_idx, args.f_number, device)
         for method in METHODS:
             row = _normalize(i_data, q_data, mask, method, args.whitening_epsilon)
@@ -225,7 +225,7 @@ def main(argv=None):
             records.append(row)
         log(f"[SCENE] id={scene['id']} | status=completed", "SUCCESS")
     summary = summarize(records)
-    output = ToolOutput("compare_input_normalization", args.output_dir)
+    output = RunOutput("compare_input_normalization", args.output_dir)
     output.config({
         "tool": "compare_input_normalization",
         "scope": "four standard scenes; aligned dynamic-aperture samples; no image-quality measurement",

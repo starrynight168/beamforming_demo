@@ -4,12 +4,30 @@ from pathlib import Path
 
 import h5py
 import numpy as np
-import yaml
 
 from shared_core.signals import ddc_lowpass_coefficients, ddc_lowpass_name, rf_to_analytic, rf_to_iq
-from shared_core.h5_schema import require_h5_schema
+from shared_core.h5_metadata import embedded_config, require_h5_schema
 from shared_core.normalization import normalization_scale, storage_normalization_mode
 from shared_core.paths import PROJECT_ROOT
+
+from shared_core.geometry import image_extent_mm
+from shared_core.h5_metadata import (
+    display_target_paths,
+    require_rf_envelope_method,
+    rf_envelope_grid,
+    source_sample_details,
+    target_label,
+)
+from shared_core.images import (
+    _dynamic_range_value,
+    db_to_display,
+    display_to_db,
+    tgc_gain_db_from_depth,
+    to_db,
+    to_envelope,
+)
+from shared_core.paths import portable_path
+import math
 
 FULL_CHECK_SCHEMA = "h5-full-check-v1"
 
@@ -41,77 +59,12 @@ def _require(hf, fields, message):
         raise KeyError(f"{message}; missing H5 fields: {missing}")
 
 
-def embedded_config(hf, *, field="config_yaml"):
-    """Decode and parse the YAML mapping embedded in an HDF5 file.
-
-    This is the single reader for the ``config_yaml`` contract; callers keep
-    their own validation of the fields they consume.
-    """
-    if field not in hf:
-        raise KeyError(f"H5 缺少 {field}")
-    dataset = hf[field]
-    if not isinstance(dataset, h5py.Dataset):
-        raise ValueError(f"H5 {field} 必须是标量 YAML 文本")
-    value = dataset[()]
-    if isinstance(value, np.ndarray):
-        if value.shape != ():
-            raise ValueError(f"H5 {field} 必须是标量 YAML 文本")
-        value = value.item()
-    if isinstance(value, (bytes, np.bytes_)):
-        try:
-            value = value.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"H5 {field} 必须是有效 UTF-8 文本") from exc
-    if not isinstance(value, str):
-        raise ValueError(f"H5 {field} 必须是标量 YAML 文本")
-    try:
-        config = yaml.safe_load(value)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"H5 {field} 不是有效 YAML: {exc}") from exc
-    if config is None:
-        config = {}
-    if not isinstance(config, dict):
-        raise ValueError(f"H5 {field} 必须是 YAML 映射")
-    return config
-
-
-def decode_compact_sequence(value) -> np.ndarray:
-    if isinstance(value, list):
-        return np.asarray(value)
-    if not isinstance(value, dict):
-        raise ValueError("Expected an array or a compact sequence mapping")
-    encoding = value.get("encoding")
-    if encoding == "arithmetic_sequence":
-        count = int(value["count"])
-        return np.asarray(value["start"]) + np.arange(count) * np.asarray(value["step"])
-    if encoding == "symmetric_interleaved_arithmetic_sequence":
-        pair_count = int(value["pair_count"])
-        magnitudes = np.asarray(value["magnitude_start"]) + np.arange(
-            pair_count
-        ) * np.asarray(value["magnitude_step"])
-        result = np.empty(pair_count * 2 + 1, dtype=np.float64)
-        result[:-1:2] = -magnitudes
-        result[1:-1:2] = magnitudes
-        result[-1] = 0.0
-        return result
-    raise ValueError(f"Unsupported compact sequence encoding: {encoding}")
 
 
 
-def source_sample_details(samples, count):
-    if not isinstance(samples, dict):
-        raise ValueError("config_yaml.source_samples must be a mapping")
-    sample_count = samples.get("count")
-    if type(sample_count) is not int or sample_count != count:
-        raise ValueError("config_yaml.source_samples.count must match the H5 sample axis")
-    if samples.get("encoding") not in ("root_labels", "root_labels_with_path_template"):
-        raise ValueError("Unsupported config_yaml.source_samples.encoding")
-    if "records" not in samples:
-        return ({},) * count
-    records = samples["records"]
-    if not isinstance(records, list) or len(records) != count or not all(isinstance(row, dict) for row in records):
-        raise ValueError("config_yaml.source_samples.records must contain one mapping per sample")
-    return records
+
+
+
 
 
 def _metadata(hf):
@@ -398,3 +351,305 @@ def load_target(h5_path, sample_idx, algorithm="mv", domain="iq", angles="input"
         scale = _scale(hf, sample_idx, required=True)
     return {"algorithm": algorithm, "domain": domain, "real": real, "imag": imag,
             "grid": grid, "scale": scale, "angles": angles}
+
+
+def _image(hf, path, sample_idx):
+    if path not in hf:
+        raise KeyError(f"H5 缺少显示目标字段 {path}")
+    value = np.asarray(hf[path][sample_idx], dtype=np.float32)
+    if value.ndim == 3 and value.shape[0] == 1:
+        value = value[0]
+    if value.ndim != 2 or not np.isfinite(value).all():
+        raise ValueError(f"显示目标 {path} 必须是有限二维图像")
+    return value
+
+
+def _dynamic_range(ground_truth):
+    dr = ground_truth.get("dynamic_range_db")
+    if dr is None:
+        raise ValueError("H5 ground_truth.dynamic_range_db 必须为有限正数")
+    return _dynamic_range_value(dr)
+
+
+def tgc_gain_db(hf, ground_truth, height):
+    tgc = ground_truth.get("tgc")
+    if type(tgc) is not bool:
+        raise ValueError("H5 ground_truth.tgc 必须明确为布尔值")
+    if not tgc:
+        return np.zeros(height, dtype=np.float64)
+    alpha = ground_truth.get("tgc_alpha_db_cm_mhz")
+    if alpha is None or not np.isfinite(alpha) or alpha < 0:
+        raise ValueError("H5 ground_truth.tgc_alpha_db_cm_mhz 必须为有限非负数")
+    if "fc" not in hf or "z_grid" not in hf:
+        raise KeyError("H5 必须包含 fc/z_grid 才能生成 TGC 显示目标")
+    fc = float(hf["fc"][()])
+    depth = np.asarray(hf["z_grid"][:], dtype=np.float32)
+    if depth.shape != (height,):
+        raise ValueError("H5 fc/z_grid 与 TGC 显示目标不匹配")
+    return tgc_gain_db_from_depth(depth, fc, alpha)
+
+
+def ground_truth_display_range(hf):
+    from shared_core.h5_metadata import embedded_config
+
+    return _dynamic_range(embedded_config(hf)["generation"]["ground_truth"])
+
+
+def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, rf_envelope_grid, signal_domain=None, unclipped=False):
+    from shared_core.h5_metadata import embedded_config
+
+    require_h5_schema(hf)
+    config = embedded_config(hf)
+    if not isinstance(config.get("generation"), dict):
+        raise ValueError("H5 config_yaml.generation 必须是映射")
+    generation = config["generation"]
+    ground_truth = generation.get("ground_truth", {})
+    targets = generation.get("reference_targets", {})
+    if not isinstance(ground_truth, dict) or not isinstance(targets, dict):
+        raise ValueError("H5 ground_truth/reference_targets 必须是映射")
+    main_algorithm = ground_truth.get("algorithm")
+    main_domain = ground_truth.get("signal_domain")
+    domain = main_domain if signal_domain is None else signal_domain
+    algorithm = main_algorithm if algorithm is None else algorithm
+    if not isinstance(algorithm, str) or not algorithm:
+        raise ValueError("H5 ground_truth.algorithm 必须明确主目标算法")
+    if domain not in ("rf", "analytic_rf", "iq"):
+        raise ValueError("H5 ground_truth.signal_domain 必须为 rf/analytic_rf/iq")
+    entry = targets.get("domain_targets", {}).get(domain, {}).get(algorithm, {})
+    image_path = entry.get("db")
+    envelope_path = entry.get("envelope")
+    pair = entry.get("signal")
+    has_complex = domain != "rf" and isinstance(pair, dict) and bool(pair.get("real") and pair.get("imag"))
+    if unclipped and normalized:
+        raise ValueError("未截断 dB 与显示归一化不能同时启用")
+    if unclipped and not (envelope_path or has_complex):
+        return None
+    if domain == "rf" and (image_path or envelope_path) and entry.get("kind") != "image_reference":
+        depth_grid = rf_envelope_grid(algorithm)
+        require_rf_envelope_method(entry, algorithm, depth_grid=depth_grid)
+    if image_path is not None and not unclipped:
+        image = _image(hf, image_path, sample_idx)
+        if np.any((image < 0) | (image > 1)):
+            raise ValueError(f"缓存显示目标 {image_path} 必须位于 [0,1]")
+        if normalized:
+            return image
+        dr = _dynamic_range(ground_truth)
+        return display_to_db(image, dr)
+
+    if envelope_path is not None:
+        envelope = _image(hf, envelope_path, sample_idx).astype(np.float64)
+        if np.any(envelope < 0):
+            raise ValueError("显示目标包络必须非负")
+    elif domain == "rf":
+        raise KeyError(f"H5 缺少 RF 包络；请配置 outputs.rf.{algorithm} 保存 envelope，不能对有符号 RF 直接取绝对值")
+    else:
+        if not isinstance(pair, dict) or not pair.get("real") or not pair.get("imag"):
+            raise KeyError(f"H5 缺少 {domain}/{algorithm} 显示缓存或复数标签；请配置 outputs.{domain}.{algorithm}")
+        real = _image(hf, pair["real"], sample_idx)
+        imag = _image(hf, pair["imag"], sample_idx)
+        if real.shape != imag.shape:
+            raise ValueError("显示目标实部/虚部必须具有相同形状")
+        envelope = to_envelope(real, imag, domain=domain).astype(np.float64)
+    dr = _dynamic_range(ground_truth)
+    if not np.any(envelope > 0):
+        raise ValueError("显示目标包络峰值必须为正数")
+    db = to_db(envelope, dr=None if unclipped else dr, gain_db=tgc_gain_db(hf, ground_truth, envelope.shape[0]))
+    return db_to_display(db, dr).astype(np.float32) if normalized else db
+
+
+def load_grid_and_gt(h5_path, sample_idx, has_gt, signal_domain="iq"):
+    """Load grid and gt."""
+    with h5py.File(h5_path, "r") as hf:
+        x_grid = hf["x_grid"][:].astype(np.float32)
+        z_grid = hf["z_grid"][:].astype(np.float32)
+        gt = None
+        if has_gt:
+            gt = ground_truth_db(hf, sample_idx, signal_domain=signal_domain, rf_envelope_grid=rf_envelope_grid)
+    for name, grid in (("x_grid", x_grid), ("z_grid", z_grid)):
+        if (
+            grid.ndim != 1
+            or grid.size < 2
+            or not np.isfinite(grid).all()
+            or not np.all(np.diff(grid) > 0)
+        ):
+            raise ValueError(f"{name} 必须是至少含两个点的有限严格递增一维网格")
+    if gt is not None and gt.ndim == 3:
+        if gt.shape[0] != 1:
+            raise ValueError(f"GT 三维形状必须为 [1,H,W]，实际 {gt.shape}")
+        gt = gt[0]
+    if gt is not None and (
+        gt.shape != (z_grid.size, x_grid.size) or not np.isfinite(gt).all()
+    ):
+        raise ValueError(f"GT 形状或数值非法: {gt.shape}")
+    extent_mm = image_extent_mm(x_grid, z_grid)
+    return extent_mm, gt
+
+
+def scene_has_gt(scene, signal_domain="iq"):
+    """Execute scene has gt."""
+    h5_path = portable_path(scene["h5_path"])
+    sample_idx = int(scene["sample_idx"])
+    with h5py.File(h5_path, "r") as hf:
+        require_h5_schema(hf)
+        config = embedded_config(hf)
+        generation = config["generation"]
+        ground_truth = generation["ground_truth"]
+        algorithm = ground_truth["algorithm"]
+        entry = generation["reference_targets"]["domain_targets"].get(signal_domain, {}).get(algorithm, {})
+        paths = display_target_paths(signal_domain, entry, strict=True)
+        for path in paths:
+            if path not in hf:
+                raise KeyError(f"声明的 GT 字段缺失: {path}")
+            if hf[path].ndim < 1 or not 0 <= sample_idx < hf[path].shape[0]:
+                raise ValueError(f"GT 样本索引超出范围: {path}, sample_idx={sample_idx}")
+        return bool(paths)
+
+
+def inspect_h5(path, *, sample_idx=None):
+    """Execute inspect h5."""
+    with h5py.File(path, "r") as hf:
+        require_h5_schema(hf)
+        if "config_yaml" not in hf:
+            raise ValueError("当前 H5 必须包含 config_yaml")
+        config = embedded_config(hf)
+        generation = config.get("generation", {})
+        storage = generation.get("storage", {}) if isinstance(generation, dict) else {}
+        declared = storage.get("inputs", {}) if isinstance(storage, dict) else {}
+        if not isinstance(declared, dict):
+            raise ValueError("generation.storage.inputs 必须是映射")
+        available = []
+        for domain in ("iq", "rf", "analytic_rf"):
+            if domain not in declared:
+                continue
+            if domain == "iq":
+                required = ("iq_i", "iq_q", "iq_fs", "iq_angles", "iq_t0", "iq_length")
+            elif domain == "rf":
+                required = ("rf", "rf_fs", "rf_angles", "rf_t0", "rf_length")
+            else:
+                required = ("ar_i", "ar_q", "ar_fs", "ar_angles", "ar_t0", "ar_length")
+            missing = sorted(set(required) - set(hf.keys()))
+            if missing:
+                raise ValueError(f"storage.inputs.{domain} 声明的字段缺失:{', '.join(missing)}")
+            available.append(domain)
+        stored_domains = list(available)
+        if "rf" in available:
+            if "analytic_rf" not in available:
+                available.append("analytic_rf")
+            if "iq" not in available:
+                try:
+                    _, _, coefficients, factor, _ = ddc_settings(hf, float(hf["rf_fs"][()]))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    lengths = hf["rf_length"][:]
+                    if sample_idx is not None:
+                        lengths = lengths[sample_idx:sample_idx + 1]
+                    if np.any((lengths > 3 * coefficients.size) & (lengths > factor)):
+                        available.append("iq")
+        if not available:
+            raise ValueError("H5 未保存可用的 rf、analytic_rf 或 iq 输入")
+        default_domain = next((d for d in ("iq", "analytic_rf", "rf") if d in available), available[0])
+        data_domain = next((d for d in ("iq", "analytic_rf", "rf") if d in stored_domains), stored_domains[0])
+        if data_domain == "iq":
+            data_name, imag_name = "iq_i", "iq_q"
+            fs_name, angles_name, starts_name, length_name = "iq_fs", "iq_angles", "iq_t0", "iq_length"
+        elif data_domain == "rf":
+            data_name, imag_name = "rf", None
+            fs_name, angles_name, starts_name, length_name = "rf_fs", "rf_angles", "rf_t0", "rf_length"
+        else:
+            data_name, imag_name = "ar_i", "ar_q"
+            fs_name, angles_name, starts_name, length_name = "ar_fs", "ar_angles", "ar_t0", "ar_length"
+        shape = hf[data_name].shape
+        n = len(hf["acquisition_id"]) if "acquisition_id" in hf else shape[0]
+        if len(shape) != 4 or shape[0] != n or min(shape[1], shape[3]) < 1 or shape[2] < 2:
+            raise ValueError(f"{data_name} 必须是非空 [N,A,T,C] 数组")
+        if imag_name and hf[data_name].shape != hf[imag_name].shape:
+            raise ValueError(f"{data_name}/{imag_name} 形状必须一致")
+        _, a, t, c = shape
+        valid_time_dataset = hf[length_name]
+        if valid_time_dataset.shape != (n,) or valid_time_dataset.dtype.kind not in "iu":
+            raise ValueError(f"{length_name} 必须是长度为 N 的整数数组")
+        valid_time = [int(value) for value in valid_time_dataset[:]]
+        if any(value < 2 or value > t for value in valid_time):
+            raise ValueError(f"{length_name} 必须为每个样本提供有效时间长度")
+        if hf[starts_name].shape != (n, a) or hf[angles_name].shape != (a,):
+            raise ValueError(f"{data_domain} 起始时间或角度形状与输入不匹配")
+        if not np.isfinite(hf[angles_name][:]).all() or not np.isfinite(hf[starts_name][:]).all():
+            raise ValueError(f"{data_domain} 角度或时间起点必须有限")
+        required = {"c", "fc", "pitch", "num_channels", "z_grid", "x_grid"}
+        missing = sorted(required - set(hf.keys()))
+        if missing:
+            raise ValueError(f"H5 缺少公共成像字段:{', '.join(missing)}")
+        for name in ("z_grid", "x_grid"):
+            values = np.asarray(hf[name][:], dtype=np.float32)
+            if (
+                values.ndim != 1
+                or values.size < 2
+                or not np.isfinite(values).all()
+                or not np.all(np.diff(values) > 0)
+            ):
+                raise ValueError(f"{name} 必须是一维有限严格递增坐标")
+        scalar_values = {}
+        for name in ("c", "fc", fs_name, "pitch"):
+            value = float(hf[name][()])
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} 必须是有限正数")
+            scalar_values[name] = value
+        if int(hf["num_channels"][()]) != c:
+            raise ValueError(f"num_channels 必须与 {data_domain} 通道维度一致")
+        targets = generation.get("reference_targets", {}) if isinstance(generation, dict) else {}
+        ground_truth = generation.get("ground_truth", {}) if isinstance(generation, dict) else {}
+        target_domains = targets.get("domain_targets", {}) if isinstance(targets, dict) else {}
+        if not isinstance(ground_truth, dict) or not ground_truth.get("algorithm") or ground_truth.get("signal_domain") not in ("rf", "analytic_rf", "iq"):
+            raise ValueError("config_yaml.generation.ground_truth 必须明确 algorithm 和 signal_domain")
+        gt_by_domain = {}
+        for domain in ("rf", "analytic_rf", "iq"):
+            algorithm = ground_truth["algorithm"]
+            entry = target_domains.get(domain, {}).get(algorithm, {}) if isinstance(target_domains, dict) else {}
+            paths = display_target_paths(domain, entry)
+            gt_by_domain[domain] = bool(paths and all(path in hf and hf[path].shape and hf[path].shape[0] == n for path in paths))
+        main_domain = ground_truth["signal_domain"]
+        gt = "有" if gt_by_domain.get(main_domain, False) else "无"
+        angles = a
+        fs = scalar_values[fs_name]
+        fc = scalar_values["fc"]
+        samples = config.get("source_samples")
+        if not isinstance(samples, dict):
+            raise ValueError("config_yaml.source_samples 必须是 schema v3 来源映射")
+        sample_details = source_sample_details(samples, n)
+        id_dataset = str(samples["acquisition_id_dataset"])
+        if id_dataset not in hf or hf[id_dataset].shape != (n,):
+            raise ValueError("紧凑样本元数据缺少有效 acquisition_id 标签")
+        names = [
+            str(value.decode("utf-8") if isinstance(value, bytes) else value)
+            for value in hf[id_dataset][:]
+        ]
+        dataset = config["dataset"]
+        in_vivo = [
+            (sample.get("phantom_mode") or samples.get("phantom_mode") or dataset.get("phantom_mode")) == "in_vivo"
+            or (sample.get("phantom_source") or samples.get("phantom_source") or dataset.get("phantom_source")) == "in_vivo"
+            for sample in sample_details
+        ]
+    return {
+        "n": n,
+        "a": a,
+        "t": t,
+        "c": c,
+        "gt": gt,
+        "gt_label": target_label(config, main_domain, ground_truth["algorithm"]) if gt == "有" else "无",
+        "angles": angles,
+        "fs": fs,
+        "fc": fc,
+        "names": names,
+        "valid_time": valid_time,
+        "in_vivo": in_vivo,
+        "domains": available,
+        "default_domain": default_domain,
+        "gt_by_domain": gt_by_domain,
+    }
+
+
+def supported_signal_domain(preferred, info):
+    if preferred not in ("iq", "rf", "analytic_rf"):
+        raise ValueError(f"不支持的 signal_domain={preferred!r}")
+    return preferred if preferred in info["domains"] else info["default_domain"]

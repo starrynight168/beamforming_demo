@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import sys
 import unittest
 from pathlib import Path
@@ -10,8 +9,12 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from evaluation.metrics import contrast_roi_metrics, normalize_db_panels, profile_sidelobe_metrics
-from shared_core.images import envelope_from_db
+from evaluation.metrics import (
+    contrast_roi_metrics,
+    normalize_db_panels,
+    point_target_profile_metrics,
+    profile_sidelobe_metrics,
+)
 
 
 class MetricCalculationTests(unittest.TestCase):
@@ -39,19 +42,42 @@ class MetricCalculationTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertAlmostEqual(result["CR_dB"] + result["cyst_residual_dB"], 0.0)
 
-    def test_sidelobe_metrics_keep_profile_ratio_definitions(self):
-        profile = np.array([-20.0, -15.0, -5.0, 0.0, -5.0, -15.0, -20.0])
-        main = envelope_from_db(profile[2:5])
-        side = envelope_from_db(profile[[0, 1, 5, 6]])
+    def test_sidelobes_use_first_nulls_of_sinc(self):
+        x = np.linspace(-8, 8, 16001)
+        amplitude = np.maximum(np.abs(np.sinc(x)), 1e-12)
+        pslr, islr = profile_sidelobe_metrics(20 * np.log10(amplitude))
+        main = np.abs(x) <= 1
+        expected_pslr = 20 * np.log10(amplitude[~main].max() / amplitude[main].max())
+        expected_islr = 10 * np.log10(np.sum(amplitude[~main] ** 2) / np.sum(amplitude[main] ** 2))
+        self.assertAlmostEqual(pslr, expected_pslr, places=3)
+        self.assertAlmostEqual(islr, expected_islr, places=3)
 
-        pslr, islr = profile_sidelobe_metrics(profile)
+    def test_sidelobes_without_two_minima_are_unmeasurable(self):
+        self.assertTrue(all(np.isnan(value) for value in profile_sidelobe_metrics([-9, -4, 0, -4, -9])))
 
-        expected_pslr = 20.0 * math.log10((float(side.max()) + 1e-12) / (float(main.max()) + 1e-12))
-        expected_islr = 10.0 * math.log10(
-            (float(np.sum(side**2)) + 1e-24) / (float(np.sum(main**2)) + 1e-24)
+    def test_point_target_sidelobes_require_two_minima(self):
+        x = np.linspace(-0.002, 0.002, 2001)
+        gaussian = np.exp(-0.5 * (x / 0.0002) ** 2)
+        one_sided_x = np.linspace(-0.0009, 0.004, 4901)
+        one_sided = np.abs(np.sinc(one_sided_x / 0.001))
+        for coordinates, profile in ((x, gaussian), (one_sided_x, one_sided)):
+            with self.subTest(coordinates=coordinates[[0, -1]]):
+                fwhm, pslr, islr, offset = point_target_profile_metrics(
+                    profile, coordinates, 0, 0.0041, 0.0001
+                )
+                self.assertTrue(np.isfinite(fwhm))
+                self.assertTrue(np.isnan(pslr) and np.isnan(islr))
+                self.assertAlmostEqual(offset, 0.0)
+
+    def test_point_target_sidelobes_with_two_minima(self):
+        coordinates = np.linspace(-0.004, 0.004, 8001)
+        profile = np.abs(np.sinc(coordinates / 0.001))
+        fwhm, pslr, islr, offset = point_target_profile_metrics(
+            profile, coordinates, 0, 0.004, 0.0001
         )
-        self.assertAlmostEqual(pslr, expected_pslr)
-        self.assertAlmostEqual(islr, expected_islr)
+        self.assertTrue(np.isfinite(fwhm) and np.isfinite(islr))
+        self.assertAlmostEqual(pslr, -13.26, places=2)
+        self.assertAlmostEqual(offset, 0.0)
 
 
 if __name__ == "__main__":

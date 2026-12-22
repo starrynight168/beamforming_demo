@@ -6,7 +6,11 @@ from contextvars import ContextVar
 import numpy as np
 import torch
 
-from shared_core.geometry import aperture_channel_count, element_positions, receive_distance
+from shared_core.geometry import (
+    aperture_channel_count,
+    element_positions,
+    receive_distance,
+)
 from shared_core.interpolation import interpolate_samples
 
 
@@ -105,15 +109,31 @@ def channel_tensor(data, device):
     return torch.from_numpy(values).to(device)
 
 
-def discrete_receive_rows(z_grid, x, n_channels, pitch, f_number, dynamic):
+def discrete_receive_rows(z_grid, x, n_channels, pitch, f_number, dynamic, *, aperture_counts=None,
+                          aperture_starts=None):
+    if aperture_counts is not None:
+        aperture_counts = np.asarray(aperture_counts)
+        if (not dynamic or aperture_counts.shape != (len(z_grid),)
+                or aperture_counts.dtype.kind not in "iu"
+                or np.any((aperture_counts < 1) | (aperture_counts > n_channels))):
+            raise ValueError("Dynamic aperture requires one valid integer channel count per depth")
     cached = {}
     offsets = torch.arange(n_channels, device=x.device)
-    for depth in z_grid:
-        count = dynamic_aperture_channel_count(depth, f_number, pitch, n_channels, dynamic)
-        if count not in cached:
-            starts = aperture_start_indices(x, n_channels, count, pitch)
-            cached[count] = (count, starts, starts[:, None] + offsets[:count])
-        yield cached[count]
+    if aperture_starts is not None:
+        aperture_starts = np.asarray(aperture_starts)
+        if (aperture_counts is None or aperture_starts.shape != (len(z_grid), len(x))
+                or aperture_starts.dtype.kind not in "iu" or np.any(aperture_starts < 0)
+                or np.any(aperture_starts + aperture_counts[:, None] > n_channels)):
+            raise ValueError("Invalid receive aperture starts")
+    for index, depth in enumerate(z_grid):
+        count = (dynamic_aperture_channel_count(depth, f_number, pitch, n_channels, dynamic)
+                 if aperture_counts is None else int(aperture_counts[index]))
+        key = (count, tuple(aperture_starts[index])) if aperture_starts is not None else count
+        if key not in cached:
+            starts = (torch.as_tensor(aperture_starts[index], device=x.device) if aperture_starts is not None
+                      else aperture_start_indices(x, n_channels, count, pitch))
+            cached[key] = (count, starts, starts[:, None] + offsets[:count])
+        yield cached[key]
 
 
 def select_receive_channels(values, indices):
@@ -179,6 +199,9 @@ def build_row_dynamic_geometry(
     subarray_ratio,
     temporal_win,
     device,
+    *,
+    aperture_counts=None,
+    aperture_starts=None,
 ):
     """Build shared geometry and row caches for MV-family beamformers."""
     if temporal_win < 1 or temporal_win % 2 != 1:
@@ -195,10 +218,12 @@ def build_row_dynamic_geometry(
     row_cache = []
     cache_by_size = {}
     depths = np.asarray(z_grid, dtype=np.float32).astype(np.float64)
-    apertures = discrete_receive_rows(depths, x_tensor, n_channels, pitch, f_number, dynamic_aperture)
-    for aperture_size, _, ch_idx in apertures:
-        if aperture_size in cache_by_size:
-            row_cache.append(cache_by_size[aperture_size])
+    apertures = discrete_receive_rows(depths, x_tensor, n_channels, pitch, f_number, dynamic_aperture,
+                                      aperture_counts=aperture_counts, aperture_starts=aperture_starts)
+    for row_index, (aperture_size, _, ch_idx) in enumerate(apertures):
+        key = (aperture_size, tuple(aperture_starts[row_index])) if aperture_starts is not None else aperture_size
+        if key in cache_by_size:
+            row_cache.append(cache_by_size[key])
             continue
         subarray_size = min(max(int(aperture_size * subarray_ratio), 2), aperture_size)
         subarray_count = aperture_size - subarray_size + 1
@@ -221,7 +246,7 @@ def build_row_dynamic_geometry(
                 device=device,
             ),
         }
-        cache_by_size[aperture_size] = cached
+        cache_by_size[key] = cached
         row_cache.append(cached)
     return {
         "height": height,
@@ -387,3 +412,99 @@ def interpolate_multi_angle_channel_samples(
         ]
 
     return interpolate_samples(sample, n_samples, interp, gather)
+
+
+def load_joint_covariance(covariance, dl_factor, eye):
+    trace = covariance.diagonal(dim1=-2, dim2=-1).real.sum(-1)
+    return covariance + (dl_factor / covariance.shape[-1]) * trace.view(-1, 1, 1) * eye
+
+
+def time_start_tensor(t_starts, n_angles, fs, device):
+    values = np.asarray(t_starts, dtype=np.float32).reshape(-1)
+    if not np.isfinite(values).all():
+        raise ValueError("time starts must be finite")
+    if values.size == 1:
+        values = np.repeat(values, n_angles)
+    if values.size != n_angles:
+        raise ValueError(
+            f"time starts must contain one value or exactly {n_angles} values, got {values.size}",
+        )
+    return torch.from_numpy(values).to(device) * fs
+
+
+def validate_beamformer_input(i_data, q_data, angles, fs, expected_fs, n_channels):
+    if i_data.shape != q_data.shape or i_data.ndim != 3 or min(i_data.shape) < 1:
+        raise ValueError("I/Q must have matching nonempty [angles,time,channels] shapes")
+    angles = np.asarray(angles)
+    if angles.ndim != 1 or angles.size != i_data.shape[0] or not np.isfinite(angles).all():
+        raise ValueError("selected_angles must match the IQ angle dimension and be finite")
+    if i_data.shape[2] != n_channels:
+        raise ValueError("IQ channel count does not match beamformer geometry")
+    if not np.isfinite(fs) or fs <= 0 or not np.isclose(fs, expected_fs, rtol=1e-6, atol=0):
+        raise ValueError("sampling frequency does not match beamformer geometry")
+    if not np.isfinite(i_data).all() or not np.isfinite(q_data).all():
+        raise ValueError("I/Q contains NaN/Inf")
+
+
+def joint_spatial_covariance(data, valid, axis, subarray_size, use_fbss, weights, cross=False):
+    width = data.shape[0]
+    scale = data.abs().amax(dim=(1, 2, 3), keepdim=True).clamp_min(
+        torch.finfo(data.real.dtype).tiny,
+    )
+    unfolded = (data / scale).unfold(axis, subarray_size, 1)
+    valid_windows = valid.unfold(axis, subarray_size, 1).all(dim=-1)
+    if axis == 2:
+        window_count = unfolded.shape[2]
+        n_outer, n_inner = data.shape[1], data.shape[3]
+    else:
+        window_count = unfolded.shape[1]
+        n_outer, n_inner = data.shape[2], data.shape[3]
+    if cross:
+        mean = data.new_zeros((width, subarray_size, n_outer, n_inner))
+        weight_sum = data.real.new_zeros((width, n_outer, n_inner))
+    else:
+        covariance = data.new_zeros((width, subarray_size, subarray_size))
+        denominator = data.real.new_zeros(width)
+    for start in range(0, window_count, 16):
+        stop = min(start + 16, window_count)
+        count = stop - start
+        if axis == 2:
+            block = unfolded[:, :, start:stop]
+            mask = valid_windows[:, :, start:stop]
+            weights_shape = (1, 1, count, 1)
+            repeats = (width, n_outer, count, n_inner)
+        else:
+            block = unfolded[:, start:stop]
+            mask = valid_windows[:, start:stop]
+            weights_shape = (1, count, 1, 1)
+            repeats = (width, count, n_outer, n_inner)
+        if weights is None:
+            sample_weights = torch.ones(
+                weights_shape, dtype=data.real.dtype, device=data.device,
+            )
+        else:
+            sample_weights = weights[start:stop].view(weights_shape)
+        sample_weights = sample_weights.expand(repeats).reshape(width, -1)
+        sample_weights = sample_weights * mask.reshape(width, -1).to(data.real.dtype)
+        if cross:
+            block_weights = sample_weights.view(repeats)
+            mean += (block * block_weights.unsqueeze(-1)).sum(dim=axis).permute(0, 3, 1, 2)
+            weight_sum += block_weights.sum(dim=axis)
+        else:
+            snapshots = block.permute(0, 4, 1, 2, 3).reshape(width, subarray_size, -1)
+            snapshots = snapshots * sample_weights.sqrt().unsqueeze(1)
+            covariance += snapshots @ snapshots.mH
+            denominator += sample_weights.sum(dim=-1)
+    if cross:
+        mean = mean / weight_sum.clamp_min(torch.finfo(data.real.dtype).tiny).unsqueeze(1)
+        mean = mean.flatten(2)
+        covariance = mean @ mean.mH
+        denominator = (weight_sum > 0).sum(dim=(1, 2)).to(data.real.dtype)
+    covariance = covariance / denominator.clamp_min(
+        torch.finfo(data.real.dtype).tiny,
+    ).view(-1, 1, 1)
+    return forward_backward_covariance(covariance, use_fbss)
+
+
+def generalized_coherence_factor_2d(data, tx_low_bins, rx_low_bins):
+    return generalized_coherence_factor_nd(data, (tx_low_bins, rx_low_bins))

@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from shared_core.hashing import sha256_file
+from shared_core.io_utils import sha256_file
 
 
 class HashingTests(unittest.TestCase):

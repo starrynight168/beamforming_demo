@@ -8,10 +8,9 @@ run_all.py expect, so keep them intact:
     results/<scene>/<method>/<method>.png   # rendered figure
     results/<scene>/<method>/params.json    # run parameters
 
-Reusable pieces live in algorithms/shared_core/common.py: input loading and angle selection
-(prepare_beamforming_input), device handling and GPU timing (run_beamformer),
-signal-domain-aware image and dB conversion (beamformed_image), and standard artifact
-output (save_algorithm_result). Use them instead of re-implementing the boilerplate.
+Input loading is in algorithms.shared_core.inputs, execution in
+algorithms.shared_core.runtime, image conversion in shared_core.images,
+and result saving in algorithms.shared_core.runtime.
 
 To also support H5 pack-time reference reconstruction, expose one uniquely named
 *BeamformerIQ class whose __call__(i_data, q_data, selected_angles, t_starts, fs)
@@ -30,15 +29,15 @@ else:
 
 PROJECT_ROOT = initialize_project_path(__file__)
 
-from algorithms.shared_core.common import (
-    log_beamforming_start,
+from algorithms.shared_core.inputs import prepare_beamforming_input
+from algorithms.shared_core.runtime import (
     add_common_arguments,
     add_io_arguments,
-    prepare_beamforming_input,
-    resolve_project_path,
+    log_beamforming_start,
     save_algorithm_result,
-    validate_db_output,
 )
+from shared_core.paths import resolve_project_path
+from shared_core.validation import validate_db_output
 
 METHOD_NAME = "template_algorithm"
 
@@ -76,7 +75,8 @@ def beamform(input_data, args):
     helpers, which keeps device handling, GPU timing and the dB conversion
     consistent with the other algorithms:
 
-        from algorithms.shared_core.common import beamformed_image, run_beamformer
+        from shared_core.images import beamformed_image
+        from algorithms.shared_core.runtime import run_beamformer
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         i_out, q_out, elapsed = run_beamformer(
             beamformer, input_data.i_data, input_data.q_data,

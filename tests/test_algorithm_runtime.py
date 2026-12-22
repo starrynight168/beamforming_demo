@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import torch
 
-from algorithms.shared_core.common import COMMON_PARAMS
+from algorithms.shared_core.runtime import COMMON_PARAMS
 
 
 class AlgorithmRuntimeTests(unittest.TestCase):
@@ -22,8 +22,7 @@ class AlgorithmRuntimeTests(unittest.TestCase):
 import importlib
 from unittest.mock import patch
 import torch
-import algorithms.shared_core.common as common
-with patch.object(common, 'load_common_params', side_effect=AssertionError('configuration read during import')), patch.object(torch.cuda, 'is_available', side_effect=AssertionError('CUDA probed during import')):
+with patch('algorithms.shared_core.runtime.load_common_params', side_effect=AssertionError('configuration read during import')), patch.object(torch.cuda, 'is_available', side_effect=AssertionError('CUDA probed during import')):
     for name in ('das', 'mv', 'ccmv', 'esbmv', 'gcfmv', 'fdmas', 'cmsaw'):
         importlib.import_module('algorithms.' + name)
 """
@@ -34,7 +33,7 @@ with patch.object(common, 'load_common_params', side_effect=AssertionError('conf
         defaults = {**COMMON_PARAMS, "dr": 37.0}
         for name in self.names:
             module = importlib.import_module("algorithms." + name)
-            with self.subTest(name=name), patch("algorithms.shared_core.common.load_common_params", side_effect=AssertionError("unexpected config read")):
+            with self.subTest(name=name), patch("algorithms.shared_core.runtime.load_common_params", side_effect=AssertionError("unexpected config read")):
                 first = module.build_parser(defaults)
                 first.set_defaults(dr=12.0)
                 second = module.build_parser(defaults)

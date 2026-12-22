@@ -27,7 +27,7 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
 from shared_core.plot_style import DIAGNOSTIC, FONT_SIZE, apply_style, save_figure
-from tools.shared.run_output import ToolOutput
+from tools.shared.run_output import RunOutput
 
 
 def main(argv=None):
@@ -39,10 +39,10 @@ def main(argv=None):
         parser.error("--output 与 --output-dir 不能同时使用")
     if args.output is not None:
         custom_output = args.output.expanduser().resolve()
-        output = ToolOutput("normalization_demo", custom_output.parent)
+        output = RunOutput("normalization_demo", custom_output.parent)
         figure_path = custom_output
     else:
-        output = ToolOutput("normalization_demo", args.output_dir)
+        output = RunOutput("normalization_demo", args.output_dir)
         figure_path = output.path("figures", "normalization_demo.png")
     # ---------------------------------------------------------------------------
     # 1. 造一批二维点：两个特征量纲不同、且正相关

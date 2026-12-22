@@ -3,7 +3,7 @@
 import h5py
 
 
-from shared_core.h5_schema import H5_SCHEMA_VERSION, require_h5_schema, write_h5_schema
+from shared_core.h5_metadata import H5_SCHEMA_VERSION, require_h5_schema, write_h5_schema
 
 
 def validate_h5_schema(path):

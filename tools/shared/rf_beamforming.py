@@ -4,25 +4,25 @@ import numpy as np
 import torch
 from scipy.signal import welch
 
-from shared_core.data import input_is_normalized
-from shared_core.geometry import element_positions, plane_wave_distance, receive_distance
-from shared_core.signals import rf_to_analytic
-from algorithms.shared_core.common import (
-    beamformed_envelope,
-    build_beamformer,
-    beamforming_depth_grid,
-    resample_depth,
-    run_beamformer,
-)
-from .run_output import emit
-
 from algorithms.shared_core.beamforming import (
     defer_mv_solve_checks,
     dynamic_aperture_channel_count,
     interpolate_channel_samples,
+    load_joint_covariance,
     normalized_mv_weights,
     spatial_temporal_covariance,
 )
+from algorithms.shared_core.runtime import build_beamformer, run_beamformer
+from shared_core.cli_logging import emit
+from shared_core.data import input_is_normalized
+from shared_core.depth_grid import beamforming_depth_grid, resample_depth
+from shared_core.geometry import (
+    element_positions,
+    plane_wave_distance,
+    receive_distance,
+)
+from shared_core.images import beamformed_envelope
+from shared_core.signals import rf_to_analytic
 
 
 def read_center_iq(hf, sample_idx, channel_count):
@@ -74,6 +74,7 @@ def prepare_analytic_rf(raw):
 
 def rf_mv(raw, x, z, angle, fs, c, pitch, t0, loading, ratio, temporal_win, device, f_number=1.5, dynamic_aperture=True, interp="cubic", fbss=True, complex_weights=False, *, prepared_analytic=None):
     from types import SimpleNamespace
+
     from algorithms.mv import RowDynamicMVBeamformerIQ
     if complex_weights:
         real, imag = prepare_analytic_rf(raw) if prepared_analytic is None else prepared_analytic
@@ -150,7 +151,6 @@ def estimate_stft_frequency_bands(raw, fs, fc, window_len):
 
 
 def stft_frequency_mv(raw, x, z, angle, fs, fc, c, pitch, t0, loading, ratio, temporal_win, device, window_len=16, selected_bins=None, f_number=1.5, dynamic_aperture=True, interp="cubic", fbss=True, *, prepared_analytic=None):
-    from algorithms.mv import _load_joint_covariance
     if window_len < 3:
         raise ValueError("STFT window length must be at least 3")
     _, quadrature = prepare_analytic_rf(raw) if prepared_analytic is None else prepared_analytic
@@ -201,7 +201,7 @@ def stft_frequency_mv(raw, x, z, angle, fs, fc, c, pitch, t0, loading, ratio, te
             row_output = torch.zeros(len(x), dtype=torch.complex64, device=device)
             for freq_idx, phase_factor in zip(selected_bin_values, reconstruction_phase):
                 snapshots, cov = spatial_temporal_covariance(spectrum[..., freq_idx], length, temporal_win, fbss)
-                cov = _load_joint_covariance(cov, loading, eye)
+                cov = load_joint_covariance(cov, loading, eye)
                 weights = normalized_mv_weights(cov, ones)
                 center = snapshots[:, :, :, temporal_win // 2].mean(dim=2)
                 row_output += (weights.squeeze(-1).conj() * center).sum(dim=1) * phase_factor

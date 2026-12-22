@@ -14,7 +14,7 @@ import unittest
 
 import h5py
 
-from shared_core.data import embedded_config
+from shared_core.h5_metadata import embedded_config
 
 
 class EmbeddedConfigTests(unittest.TestCase):

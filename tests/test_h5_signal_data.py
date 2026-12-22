@@ -12,9 +12,10 @@ from scipy.signal import firwin, hilbert
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from shared_core.data import load_input, load_target, source_sample_details
+from shared_core.data import load_input, load_target
+from shared_core.h5_metadata import source_sample_details
 from shared_core.signals import ddc_lowpass_coefficients, rf_to_analytic, rf_to_iq
-from shared_core.h5_schema import write_h5_schema
+from shared_core.h5_metadata import write_h5_schema
 
 
 class SignalDataTests(unittest.TestCase):

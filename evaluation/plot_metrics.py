@@ -15,18 +15,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evaluation.comparison import load_comparison
+from evaluation.context import load_comparison
 from evaluation.context import load_grids, read_phantom, resolve
 from evaluation.metrics import (
     build_square_label_map,
     cyst_lateral_profile,
-    db_to_display,
     normalize_db_panels,
     target_response_peak,
 )
 from shared_core.cli_logging import log
-from shared_core.csv_io import read_dict_csv
-from shared_core.file_sets import replace_file_set
+from shared_core.images import db_to_display
+from shared_core.io_utils import read_dict_csv
+from shared_core.io_utils import replace_file_set
 import matplotlib
 
 matplotlib.use("Agg")
@@ -34,6 +34,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np
 from matplotlib.patches import Patch
 
+from shared_core.plot_style import PROFILE_LINESTYLES, PROFILE_MARKERS
 from shared_core.plot_style import (
     DIAGNOSTIC,
     FONT_SIZE,
@@ -72,20 +73,6 @@ REFERENCE_METHODS = set(_REFERENCE_METHOD_ORDER)
 GROUP_HATCHES = ["", "//", "..", "\\\\", "xx"]
 
 
-METHOD_PALETTE = [
-    "#4C72B0",
-    "#55A868",
-    "#C44E52",
-    "#8172B3",
-    "#CCB974",
-    "#64B5CD",
-    "#E17C05",
-    "#937860",
-    "#DA8BC3",
-    "#8C8C8C",
-    "#2A9D8F",
-    "#E76F51",
-]
 
 
 def method_sort_key(method):
@@ -212,8 +199,6 @@ def build_page_method_colors(methods):
     return result
 
 
-PROFILE_LINESTYLES = ["-", "--", "-.", ":", (0, (5, 1)), (0, (3, 1, 1, 1)), (0, (1, 1))]
-PROFILE_MARKERS = ["o", "s", "^", "D", "v", "P", "X"]
 
 
 def build_profile_styles(methods, page_methods=None):

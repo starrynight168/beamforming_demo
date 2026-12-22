@@ -1,4 +1,6 @@
-"""Channel RF conversions using the acquisition time axis."""
+"""Channel RF conversions, carrier phase helpers, and complex magnitude."""
+
+import math
 
 import numpy as np
 from scipy.fft import next_fast_len
@@ -223,3 +225,41 @@ def decimate_iq(i_data, q_data, factor, *, axis):
         resample_poly(component, up=1, down=factor, axis=axis, window=("kaiser", 12.0)).astype(np.float32)
         for component in (i_data, q_data)
     )
+
+
+def component_magnitude(real, imag):
+    if not isinstance(real, np.ndarray):
+        import torch
+
+        if torch.is_tensor(real):
+            return torch.hypot(real, imag)
+    return np.hypot(np.asarray(real), np.asarray(imag))
+
+
+def carrier_phase(frequency, travel_time):
+    return 2.0 * math.pi * frequency * travel_time
+
+
+def phase_factors(phase):
+    import torch
+
+    return torch.cos(phase), torch.sin(phase)
+
+
+def rotate_components(real, imag, cosine, sine):
+    return real * cosine - imag * sine, real * sine + imag * cosine
+
+
+def phase_factors_from_travel_time(frequency, travel_time):
+    return phase_factors(carrier_phase(frequency, travel_time))
+
+
+def receive_phase_factors(frequency, total_travel_time, transmit_travel_time):
+    return phase_factors_from_travel_time(
+        frequency, total_travel_time - transmit_travel_time
+    )
+
+
+def rotate_iq_by_travel_time(real, imag, frequency, travel_time):
+    cosine, sine = phase_factors_from_travel_time(frequency, travel_time)
+    return rotate_components(real, imag, cosine, sine)

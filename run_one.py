@@ -16,50 +16,40 @@ import h5py
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+
+from algorithms.shared_core.registry import algorithm_module_file
+from shared_core.data import load_grid_and_gt, scene_has_gt
+from shared_core.scene_config import find_scene, load_config, scene_ids
+from shared_core.figures import save_individual_images
+
 import numpy as np
 import yaml
 from PIL import Image
 
-from algorithms.shared_core.common import (
+from shared_core.h5_metadata import target_label
+from algorithms.shared_core.registry import algorithm_metadata
+from shared_core.cli_logging import format_command, read_run_details, remember_run_details, show_run_details
+from algorithms.shared_core.runtime import (
     add_common_arguments,
-    algorithm_metadata,
-    configured_depth_subdivisions,
-    add_scale_bar,
-    ground_truth_db,
     merge_common_params,
-    parse_depth_subdivisions,
     result_cache_signature,
-    validate_db_output,
-    validate_cached_outputs,
 )
-from evaluation.context import display_target_paths, load_picmus_context
+from evaluation.context import load_picmus_context
+from shared_core.figures import save_comparison
+from algorithms.shared_core.runtime import validate_cached_outputs
 from shared_core.cli_logging import log, scene_logging_context
-from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
-from shared_core.plot_style import (
-    DIAGNOSTIC,
-    FONT_SIZE,
-    PLOT_LOCK,
-    apply_style,
-    draw_bmode,
-    save_figure,
-    style_axes,
+from shared_core.h5_metadata import embedded_config
+from shared_core.depth_grid import (
+    configured_depth_subdivisions,
+    parse_depth_subdivisions,
 )
-from shared_core.h5_schema import require_h5_schema
-from shared_core.hashing import sha256_file
-from shared_core.data import embedded_config
-from shared_core.geometry import image_extent_mm
-from shared_core.file_sets import replace_file_set
+from shared_core.depth_grid import format_depth_sampling, format_grid, grid_metadata
+from shared_core.io_utils import sha256_file
 from shared_core.paths import portable_path as resolve_path
-from algorithms.shared_core.labels import target_label
-from algorithms.shared_core.run_logging import (
-    format_command, read_run_details, remember_run_details, show_run_details,
-)
+from shared_core.plot_style import PLOT_LOCK
+from shared_core.validation import validate_db_output
 
 ROOT = Path(__file__).resolve().parent
-
-MAX_COMPARISON_IMAGES_PER_PAGE = 8
-
 
 def run_subprocess(command, *, scene_summary=False, seen_details=None):
     env = os.environ.copy()
@@ -138,43 +128,6 @@ def parse_args():
     return args
 
 
-def load_config(path):
-    """Load config."""
-    with open(path, encoding="utf-8") as f:
-        config = yaml.safe_load(f)
-    if not isinstance(config, dict):
-        raise ValueError(f"Config must be a mapping: {path}")
-    return config
-
-
-def find_scene(config, scene_id):
-    """Execute find scene."""
-    scene_ids(config)
-    for scene in config["scenes"]:
-        if scene.get("id") == scene_id:
-            return scene
-    raise ValueError(f"Scene not found: {scene_id}")
-
-
-def scene_ids(config):
-    """Return validated scene ids."""
-    scenes = config.get("scenes")
-    if not isinstance(scenes, list) or not all(
-        isinstance(scene, dict) for scene in scenes
-    ):
-        raise ValueError("config.scenes 必须是场景字典列表")
-    ids = [scene.get("id") for scene in scenes]
-    if (
-        not ids
-        or any(not isinstance(value, str) or not value.strip() for value in ids)
-        or len(ids) != len(set(ids))
-    ):
-        raise ValueError("config.scenes 必须包含非空且不重复的 id")
-    if any("allow_evaluation" in scene for scene in scenes):
-        raise ValueError("scene.allow_evaluation 已移除，关闭评估请使用 --no_evaluate")
-    return ids
-
-
 def select_algorithms(config, override):
     selected = ",".join(config["algorithms"]) if override is None else override
     methods = [
@@ -191,16 +144,7 @@ def select_algorithms(config, override):
     return methods
 
 
-def algorithm_module_file(algorithm):
-    if algorithm == "template_algorithm":
-        raise ValueError("template_algorithm 是脚手架，不能作为运行算法")
-    parts = algorithm.split(".")
-    if not all(part.isidentifier() for part in parts):
-        raise ValueError(f"算法模块名无效: {algorithm!r}")
-    module_file = ROOT / Path("algorithms", *parts).with_suffix(".py")
-    if not module_file.is_file():
-        raise FileNotFoundError(f"Algorithm module not found: {module_file}")
-    return module_file
+
 
 
 def flag(cmd, enabled, name, no_name):
@@ -304,167 +248,16 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
     return cmd
 
 
-def load_grid_and_gt(h5_path, sample_idx, has_gt, signal_domain="iq"):
-    """Load grid and gt."""
-    with h5py.File(h5_path, "r") as hf:
-        x_grid = hf["x_grid"][:].astype(np.float32)
-        z_grid = hf["z_grid"][:].astype(np.float32)
-        gt = None
-        if has_gt:
-            gt = ground_truth_db(hf, sample_idx, signal_domain=signal_domain)
-    for name, grid in (("x_grid", x_grid), ("z_grid", z_grid)):
-        if (
-            grid.ndim != 1
-            or grid.size < 2
-            or not np.isfinite(grid).all()
-            or not np.all(np.diff(grid) > 0)
-        ):
-            raise ValueError(f"{name} 必须是至少含两个点的有限严格递增一维网格")
-    if gt is not None and gt.ndim == 3:
-        if gt.shape[0] != 1:
-            raise ValueError(f"GT 三维形状必须为 [1,H,W]，实际 {gt.shape}")
-        gt = gt[0]
-    if gt is not None and (
-        gt.shape != (z_grid.size, x_grid.size) or not np.isfinite(gt).all()
-    ):
-        raise ValueError(f"GT 形状或数值非法: {gt.shape}")
-    extent_mm = image_extent_mm(x_grid, z_grid)
-    return extent_mm, gt
 
 
-def scene_has_gt(scene, signal_domain="iq"):
-    """Execute scene has gt."""
-    h5_path = resolve_path(scene["h5_path"])
-    sample_idx = int(scene["sample_idx"])
-    with h5py.File(h5_path, "r") as hf:
-        require_h5_schema(hf)
-        config = embedded_config(hf)
-        generation = config["generation"]
-        ground_truth = generation["ground_truth"]
-        algorithm = ground_truth["algorithm"]
-        entry = generation["reference_targets"]["domain_targets"].get(signal_domain, {}).get(algorithm, {})
-        paths = display_target_paths(signal_domain, entry, strict=True)
-        for path in paths:
-            if path not in hf:
-                raise KeyError(f"声明的 GT 字段缺失: {path}")
-            if hf[path].ndim < 1 or not 0 <= sample_idx < hf[path].shape[0]:
-                raise ValueError(f"GT 样本索引超出范围: {path}, sample_idx={sample_idx}")
-        return bool(paths)
 
 
-def save_comparison(images, titles, extent_mm, output_path, dr):
-    """Render comparison pages before replacing the previous page set."""
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=".comparison-stage-", dir=output_path.parent
-    ) as temporary:
-        stage_root = Path(temporary)
-        staged_output = stage_root / output_path.name
-        _render_comparison_pages(
-            images, titles, extent_mm, staged_output, dr
-        )
-        generated = tuple(
-            path.relative_to(stage_root)
-            for path in stage_root.glob(f"{output_path.stem}*{output_path.suffix}")
-            if path.is_file()
-        )
-        managed = [Path(output_path.name)]
-        managed.extend(
-            Path(path.name)
-            for path in output_path.parent.glob(
-                f"{output_path.stem}_page*{output_path.suffix}"
-            )
-        )
-        replace_file_set(stage_root, output_path.parent, generated, managed)
 
 
-def _render_comparison_pages(images, titles, extent_mm, output_path, dr):
-    """Render comparison pages into a staging directory."""
-    apply_style(DIAGNOSTIC)
-    n_images = len(images)
-    max_images_per_page = MAX_COMPARISON_IMAGES_PER_PAGE
-    if n_images > max_images_per_page:
-        for page_idx, start in enumerate(
-            range(0, n_images, max_images_per_page), start=1
-        ):
-            page_path = (
-                output_path
-                if page_idx == 1
-                else output_path.with_name(
-                    f"{output_path.stem}_page{page_idx}{output_path.suffix}"
-                )
-            )
-            _render_comparison_pages(
-                images[start : start + max_images_per_page],
-                titles[start : start + max_images_per_page],
-                extent_mm,
-                page_path,
-                dr,
-            )
-        return
-    cols = 4 if n_images > 4 else min(2, n_images)
-    rows = math.ceil(n_images / cols)
-    fig, axes = plt.subplots(
-        rows,
-        cols,
-        figsize=(3.4 * cols, 3.8 * rows),
-        squeeze=False,
-        constrained_layout=True,
-    )
-    im = None
-    for idx, (image, title) in enumerate(zip(images, titles, strict=True)):
-        ax = axes[idx // cols][idx % cols]
-        im = draw_bmode(ax, image, extent_mm, dr)
-        ax.set_title(title, pad=6)
-        ax.set_xlabel("Lateral (mm)")
-        if idx % cols == 0:
-            ax.set_ylabel("Depth (mm)")
-        else:
-            ax.set_yticklabels([])
-        style_axes(ax)
-        add_scale_bar(ax, extent_mm, fontsize=FONT_SIZE)
-
-    for idx in range(n_images, rows * cols):
-        axes[idx // cols][idx % cols].axis("off")
-
-    cbar = fig.colorbar(im, ax=axes.ravel().tolist(), fraction=0.025, pad=0.02)
-    cbar.set_label("Amplitude (dB)")
-    save_figure(fig, output_path, profile=DIAGNOSTIC)
 
 
-def save_single_image(image, title, extent_mm, output_path, dr):
-    """Save single image."""
-    apply_style(DIAGNOSTIC)
-    fig, ax = plt.subplots(figsize=(4.0, 4.4), constrained_layout=True)
-    im = draw_bmode(ax, image, extent_mm, dr)
-    ax.set_title(title, pad=6)
-    ax.set_xlabel("Lateral (mm)")
-    ax.set_ylabel("Depth (mm)")
-    style_axes(ax)
-    add_scale_bar(ax, extent_mm, fontsize=FONT_SIZE)
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label("Amplitude (dB)")
-    save_figure(fig, output_path, profile=DIAGNOSTIC)
 
 
-def save_individual_images(images, titles, image_names, extent_mm, output_dir, dr):
-    """Render individual images before replacing the previous image set."""
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=".individual-stage-", dir=output_dir.parent
-    ) as temporary:
-        stage_root = Path(temporary)
-        staged_dir = stage_root / output_dir.name
-        staged_dir.mkdir()
-        for image, title, name in zip(images, titles, image_names, strict=True):
-            save_single_image(image, title, extent_mm, staged_dir / f"{name}.png", dr)
-        generated = tuple(
-            path.relative_to(staged_dir) for path in staged_dir.glob("*.png")
-        )
-        managed = tuple(Path(path.name) for path in output_dir.glob("*.png"))
-        replace_file_set(staged_dir, output_dir, generated, managed)
 
 
 def can_reuse_existing(scene_dir, config, scene, method, args, *, expected_shape=None, has_gt=False):
@@ -543,6 +336,10 @@ def can_reuse_existing(scene_dir, config, scene, method, args, *, expected_shape
 def run_evaluation(args, config, scene, scene_dir, comparison_path):
     """Execute run evaluation."""
     params = merge_common_params(config)
+    from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS
+    from shared_core.h5_metadata import rf_envelope_grid
+
+    rf_grids = {alg: grid for alg in SUPPORTED_ALGORITHMS if (grid := rf_envelope_grid(alg)) is not None}
     cmd = [
         args.python_exe,
         "-m",
@@ -564,6 +361,8 @@ def run_evaluation(args, config, scene, scene_dir, comparison_path):
         "--signal_domain",
         str(params["signal_domain"]),
     ]
+    if rf_grids:
+        cmd.extend(["--rf_envelope_grid_json", json.dumps(rf_grids)])
     if _use_in_process(args):
         result = _run_module_in_process("evaluation.evaluate", cmd[3:], scene_summary=True)
     else:

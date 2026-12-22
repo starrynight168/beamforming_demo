@@ -1,4 +1,4 @@
-from .interactive import ROOT
+from shared_core.paths import PROJECT_ROOT
 
 
 _ALL_TOOLS = (
@@ -16,12 +16,12 @@ _ALL_TOOLS = (
     },
     {
         "name": "RF/解析 RF/IQ/STFT 频带敏感性对比",
-        "entry": "tools.cn_core.compare_rf_iq_cn",
+        "entry": "tools.code.compare_rf_iq",
         "script": "compare_rf_iq.py",
         "output_name": "rf_iq_comparison",
         "basic": (
             ("rf_source", "原始 RF 的 NPZ 文件或数据集文件夹", "rf_source", None),
-            ("settings_dir", "原始 RF 的 settings 文件夹", "settings", ROOT / "data/EPFL/settings"),
+            ("settings_dir", "原始 RF 的 settings 文件夹", "settings", PROJECT_ROOT / "data/EPFL/settings"),
             ("display_scale", "图像归一化方式", "choice", (("independent", "标准 B-mode（每幅按本幅峰值归一化）"), ("shared", "以 RF 峰值为参考（幅度对比）"))),
         ),
         "advanced": (
@@ -57,13 +57,13 @@ _ALL_TOOLS = (
     },
     {
         "name": "合成单点信号域消融",
-        "entry": "tools.cn_core.evaluate_point_targets_cn",
+        "entry": "tools.code.evaluate_point_targets",
         "script": "evaluate_point_targets.py",
-        "mode": "native",
+        "mode": "point_targets",
     },
     {
         "name": "MV 对角加载点靶消融",
-        "entry": "tools.cn_core.evaluate_mv_dl_sweep_cn",
+        "entry": "tools.code.evaluate_mv_dl_sweep",
         "script": "evaluate_mv_dl_sweep.py",
         "output_name": "mv_dl_sweep",
         "h5_argument": "data",
@@ -96,7 +96,7 @@ _ALL_TOOLS = (
     },
     {
         "name": "归一化示意图",
-        "entry": "tools.cn_core.normalization_demo_cn",
+        "entry": "tools.code.normalization_demo",
         "script": "normalization_demo.py",
         "mode": "native",
     },
@@ -104,6 +104,12 @@ _ALL_TOOLS = (
         "name": "信号域与插值组合消融",
         "entry": "tools.code.compare_interpolation",
         "script": "compare_interpolation.py",
+        "mode": "native",
+    },
+    {
+        "name": "DAS 与 MV 动态接收孔径对比",
+        "entry": "tools.code.compare_apertures",
+        "script": "compare_apertures.py",
         "mode": "native",
     },
 )

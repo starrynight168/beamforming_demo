@@ -39,3 +39,28 @@ def relative_path(path: str | Path, root: Path = PROJECT_ROOT) -> str:
         return candidate.resolve().relative_to(root.resolve()).as_posix()
     except (OSError, ValueError):
         return candidate.as_posix()
+
+
+def resolve_project_path(path, project_root):
+    path = Path(path)
+    return str(path if path.is_absolute() else Path(project_root) / path)
+
+
+def resolved_project_path(path, project_root=PROJECT_ROOT) -> Path:
+    return Path(resolve_project_path(path, project_root)).resolve()
+
+
+def validate_path_outputs(input_paths, output_paths):
+    inputs = {Path(path).resolve() for path in input_paths}
+    outputs = [Path(path).resolve() for path in output_paths]
+    collisions = inputs.intersection(outputs)
+    seen = set()
+    duplicates = set()
+    for path in outputs:
+        if path in seen:
+            duplicates.add(path)
+        seen.add(path)
+    if collisions:
+        raise ValueError(f"输出路径与输入路径不能重合: {', '.join(map(str, sorted(collisions)))}")
+    if duplicates:
+        raise ValueError(f"输出路径不能重复: {', '.join(map(str, sorted(duplicates)))}")

@@ -10,31 +10,24 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evaluation.comparison import comparison_meta, load_comparison
-from evaluation.context import load_grids
+from evaluation.context import comparison_meta, load_comparison, load_grids
 from shared_core.cli_logging import log
-from shared_core.file_sets import replace_files
+from shared_core.figures import save_comparison
 from shared_core.paths import portable_path
 
 
 
-def replace_pages(pending: list[tuple[Path, Path]]) -> None:
-    """Install rendered pages through the shared rollback-safe file helper."""
-    if not pending:
-        return
-    targets = [target for _, target in pending]
-    parents = {Path(os.path.abspath(target.parent)) for target in targets}
-    if len(parents) != 1:
-        raise ValueError("all replacement pages must share one target directory")
-    backup_root = parents.pop()
-    replace_files(pending, targets, backup_root)
+
 
 
 
@@ -55,9 +48,7 @@ def replot_comparison(directory: Path) -> bool:
         raise ValueError(f"比较图尺寸或坐标网格无效: {array_path}, {h5_path}")
     extent = [float(x_mm[0]), float(x_mm[-1]), float(z_mm[-1]), float(z_mm[0])]
     titles = methods
-    import run_one
-
-    run_one.save_comparison(
+    save_comparison(
         [images[index] for index in range(len(methods))],
         titles,
         extent,

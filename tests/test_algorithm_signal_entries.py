@@ -23,8 +23,9 @@ import h5py
 import numpy as np
 import yaml
 
-from algorithms.shared_core.common import beamforming_depth_grid, beamformed_image_db
-from shared_core.h5_schema import write_h5_schema
+from shared_core.depth_grid import beamforming_depth_grid
+from shared_core.images import beamformed_image_db
+from shared_core.h5_metadata import write_h5_schema
 
 
 class AlgorithmSignalEntryTests(unittest.TestCase):

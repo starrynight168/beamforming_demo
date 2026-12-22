@@ -21,6 +21,7 @@ from evaluation.evaluate import (
     resolve_signal_domain,
 )
 from evaluation.context import (
+    is_reference_only,
     load_picmus_context,
     picmus_distortion_z_offset_mm,
     picmus_reference_path,
@@ -29,8 +30,9 @@ from evaluation.context import (
     validate_picmus_geometry,
 )
 from evaluation.metrics import build_square_label_map, picmus_distortion_pass, target_resolution
-from shared_core.hashing import sha256_file
-from shared_core.images import RF_ENVELOPE_OPERATION, RF_IMAGING_GRID_SUBDIVISIONS
+from shared_core.io_utils import sha256_file
+from shared_core.depth_grid import RF_IMAGING_GRID_SUBDIVISIONS
+from shared_core.h5_metadata import RF_ENVELOPE_OPERATION
 from shared_core.paths import resolve_picmus_path
 from evaluation.evaluate import (
     main as evaluate_main,
@@ -56,6 +58,24 @@ from evaluation.tests.picmus_fixtures import (
 
 
 class EvaluationInputTests(unittest.TestCase):
+    def test_reference_only_uses_h5_phantom_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = write_picmus_sample(root)
+            self.assertFalse(is_reference_only(path, 0))
+            path = write_picmus_sample(root, mode="in_vivo", source="in_vivo")
+            self.assertTrue(is_reference_only(path, 0))
+            update_sample_metadata(path, phantom_mode="contrast_speckle", phantom_source="invalid")
+            with self.assertRaises(ValueError):
+                is_reference_only(path, 0)
+
+    def test_csv_rejects_rows_with_fields_outside_an_empty_schema(self):
+        from evaluation.evaluate import write_csv
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                write_csv(Path(directory) / "report.csv", [{"unexpected": 1}], [])
+
     def test_picmus_path_prefers_canonical_spelling_and_requires_a_file(self):
         with tempfile.TemporaryDirectory() as directory:
             preferred = Path(directory) / "resolution_distortion.hdf5"

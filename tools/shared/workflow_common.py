@@ -1,34 +1,63 @@
 """Shared input and interaction helpers for beamforming workflows."""
 
-import json
-import math
-from datetime import datetime
+from shared_core.paths import PROJECT_ROOT
+from shared_core.scene_config import scene_sample_index, validate_scene_ids
+import argparse
 from pathlib import Path
 
-import h5py
 import numpy as np
 import yaml
 
-from algorithms.shared_core.labels import target_label
 from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS, algorithm_metadata
-from shared_core.h5_schema import require_h5_schema
-from evaluation.context import display_target_paths, load_picmus_context
-from tools.shared.run_output import TOOLS_OUTPUT_ROOT, emit
+from evaluation.context import load_picmus_context
+from shared_core.cli_logging import emit
+from shared_core.paths import relative_path, resolved_project_path as _resolved_project_path
+
+from shared_core.data import inspect_h5
+from tools.shared.interactive import BackCommandError, ask_choice, ask_text
 
 SAMPLE_HELP = "一个 H5 里可以有多个样本。样本编号就是选择第几帧/第几个场景来成像。"
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = PROJECT_ROOT
 
 DATA_DIR = ROOT / "data"
 
+STANDARD_SCENE_IDS = (
+    "simulation_contrast_speckle",
+    "simulation_resolution_distortion",
+    "experiments_contrast_speckle",
+    "experiments_resolution_distortion",
+)
+RESOLUTION_SCENE_SOURCES = {
+    "simulation_resolution_distortion": "simulation",
+    "experiments_resolution_distortion": "experiments",
+}
+SCENE_LABELS = {
+    "simulation_contrast_speckle": "Sim. contrast",
+    "simulation_resolution_distortion": "Sim. resolution",
+    "experiments_contrast_speckle": "Exp. contrast",
+    "experiments_resolution_distortion": "Exp. resolution",
+}
 
-def append_run_log(entry):
-    """追加一条运行记录到工具统一输出目录。"""
-    log_path = TOOLS_OUTPUT_ROOT / "run_log.jsonl"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    entry.setdefault("time", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+CATEGORICAL_PARAM_CHOICES = {
+    "aperture_mode": ("discrete", "geometry"),
+    "signal_domain": ("rf", "analytic_rf", "iq"),
+    "mv_axis": ("rx", "tx", "joint"),
+    "window": ("rect", "tukey", "hann", "hamming", "blackman", "kaiser"),
+    "interp": (
+        "nearest",
+        "linear",
+        "cubic",
+        "catmull_rom",
+        "quintic",
+        "farrow",
+        "sinc",
+    ),
+}
+
+
+
 
 
 ALGORITHMS = {
@@ -44,136 +73,36 @@ def print_title(text):
     emit(None, "info", text)
 
 
-class BackCommandError(Exception):
-    """Represent BackCommandError."""
 
 
-class ExitCommandError(Exception):
-    """Represent ExitCommandError."""
 
 
-def handle_nav_command(value):
-    """Execute handle nav command."""
-    low = value.strip().lower()
-    if low in ("b", "back", "上一步", "返回"):
-        raise BackCommandError
-    if low in ("q", "quit", "exit", "退出"):
-        raise ExitCommandError
 
 
-def read_line(prompt):
-    """Read line."""
-    try:
-        return input(prompt)
-    except EOFError:
-        print()
-        raise SystemExit("输入已结束,向导退出。") from None
 
 
-def ask_text(prompt, default=None):
-    """Execute ask text."""
-    suffix = f"(默认:{default})" if default not in (None, "") else ""
-    value = read_line(f"{prompt}{suffix}: ").strip()
-    handle_nav_command(value)
-    if value == "" and default is not None:
-        return str(default)
-    return value
 
 
-def ask_yes_no(prompt, default=True):
-    """Execute ask yes no."""
-    default_text = "Y/n" if default else "y/N"
-    while True:
-        value = read_line(f"{prompt} [{default_text}]: ").strip().lower()
-        handle_nav_command(value)
-        if value == "":
-            return default
-        if value in ("y", "yes", "是", "1"):
-            return True
-        if value in ("n", "no", "否", "0"):
-            return False
-        print("请输入 y 或 n。")
 
 
-def ask_choice(prompt, options, default_index=0):
-    """Execute ask choice."""
-    if not options:
-        raise ValueError("没有可选项。")
-    print(f"\n{prompt}")
-    for idx, (_, desc) in enumerate(options, 1):
-        default_mark = "  ← 默认" if idx - 1 == default_index else ""
-        print(f"  {idx}. {desc}{default_mark}")
-    while True:
-        raw = read_line("请输入序号: ").strip()
-        handle_nav_command(raw)
-        if raw == "":
-            return options[default_index][0]
-        if raw.isdigit() and 1 <= int(raw) <= len(options):
-            return options[int(raw) - 1][0]
-        for key, _ in options:
-            if isinstance(key, str) and raw.lower() == key.lower():
-                return key
-        print("序号不合法,请重新输入。")
 
 
-def configured_choice_index(options, value, setting_name):
-    for index, (key, _) in enumerate(options):
-        if key == value:
-            return index
-    raise ValueError(f"{setting_name} 配置值不受支持: {value}")
 
 
-def ask_multi_choice(prompt, options, default_keys):
-    """Execute ask multi choice."""
-    option_keys = {key for key, _ in options}
-    if (
-        not isinstance(default_keys, (list, tuple))
-        or not default_keys
-        or any(not isinstance(key, str) for key in default_keys)
-        or len(default_keys) != len(set(default_keys))
-        or any(key not in option_keys for key in default_keys)
-    ):
-        raise ValueError("config.algorithms 必须是非空且仅含支持算法的列表")
-    print(f"\n{prompt}")
-    for idx, (key, desc) in enumerate(options, 1):
-        print(f"  {idx}. {key:<7} {desc}")
-    default_text = ",".join(default_keys)
-    while True:
-        raw = read_line(
-            f"请输入序号或名称,多个用逗号分隔(默认:{default_text}): ",
-        ).strip()
-        handle_nav_command(raw)
-        if raw == "":
-            return default_keys
-        selected = []
-        ok = True
-        for item in raw.split(","):
-            token = item.strip().lower()
-            if not token:
-                continue
-            if token.isdigit() and 1 <= int(token) <= len(options):
-                selected.append(options[int(token) - 1][0])
-            elif token in dict(options):
-                selected.append(token)
-            else:
-                ok = False
-                print(f"无法识别:{item}")
-                break
-        if ok and selected:
-            if len(selected) != len(set(selected)):
-                print("算法列表包含重复项,请重新选择。")
-                continue
-            return selected
-        print("请选择至少一个合法算法。")
+
+
+
+
+
+
+
+
+
 
 
 def relative_to_root(path):
     """Execute relative to root."""
-    path = Path(path)
-    try:
-        return path.resolve().relative_to(ROOT)
-    except ValueError:
-        return path.resolve()
+    return Path(relative_path(Path(path).resolve(), ROOT))
 
 
 def list_h5_files():
@@ -182,150 +111,7 @@ def list_h5_files():
     return [p for p in paths if p.is_file()]
 
 
-def inspect_h5(path, *, sample_idx=None):
-    """Execute inspect h5."""
-    from shared_core.data import ddc_settings, embedded_config, source_sample_details
 
-    with h5py.File(path, "r") as hf:
-        require_h5_schema(hf)
-        if "config_yaml" not in hf:
-            raise ValueError("当前 H5 必须包含 config_yaml")
-        config = embedded_config(hf)
-        generation = config.get("generation", {})
-        storage = generation.get("storage", {}) if isinstance(generation, dict) else {}
-        declared = storage.get("inputs", {}) if isinstance(storage, dict) else {}
-        if not isinstance(declared, dict):
-            raise ValueError("generation.storage.inputs 必须是映射")
-        available = []
-        for domain in ("iq", "rf", "analytic_rf"):
-            if domain not in declared:
-                continue
-            if domain == "iq":
-                required = ("iq_i", "iq_q", "iq_fs", "iq_angles", "iq_t0", "iq_length")
-            elif domain == "rf":
-                required = ("rf", "rf_fs", "rf_angles", "rf_t0", "rf_length")
-            else:
-                required = ("ar_i", "ar_q", "ar_fs", "ar_angles", "ar_t0", "ar_length")
-            missing = sorted(set(required) - set(hf.keys()))
-            if missing:
-                raise ValueError(f"storage.inputs.{domain} 声明的字段缺失:{', '.join(missing)}")
-            available.append(domain)
-        stored_domains = list(available)
-        if "rf" in available:
-            if "analytic_rf" not in available:
-                available.append("analytic_rf")
-            if "iq" not in available:
-                try:
-                    _, _, coefficients, factor, _ = ddc_settings(hf, float(hf["rf_fs"][()]))
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    pass
-                else:
-                    lengths = hf["rf_length"][:]
-                    if sample_idx is not None:
-                        lengths = lengths[sample_idx:sample_idx + 1]
-                    if np.any((lengths > 3 * coefficients.size) & (lengths > factor)):
-                        available.append("iq")
-        if not available:
-            raise ValueError("H5 未保存可用的 rf、analytic_rf 或 iq 输入")
-        default_domain = next((d for d in ("iq", "analytic_rf", "rf") if d in available), available[0])
-        data_domain = next((d for d in ("iq", "analytic_rf", "rf") if d in stored_domains), stored_domains[0])
-        if data_domain == "iq":
-            data_name, imag_name = "iq_i", "iq_q"
-            fs_name, angles_name, starts_name, length_name = "iq_fs", "iq_angles", "iq_t0", "iq_length"
-        elif data_domain == "rf":
-            data_name, imag_name = "rf", None
-            fs_name, angles_name, starts_name, length_name = "rf_fs", "rf_angles", "rf_t0", "rf_length"
-        else:
-            data_name, imag_name = "ar_i", "ar_q"
-            fs_name, angles_name, starts_name, length_name = "ar_fs", "ar_angles", "ar_t0", "ar_length"
-        shape = hf[data_name].shape
-        n = len(hf["acquisition_id"]) if "acquisition_id" in hf else shape[0]
-        if len(shape) != 4 or shape[0] != n or min(shape[1], shape[3]) < 1 or shape[2] < 2:
-            raise ValueError(f"{data_name} 必须是非空 [N,A,T,C] 数组")
-        if imag_name and hf[data_name].shape != hf[imag_name].shape:
-            raise ValueError(f"{data_name}/{imag_name} 形状必须一致")
-        _, a, t, c = shape
-        valid_time_dataset = hf[length_name]
-        if valid_time_dataset.shape != (n,) or valid_time_dataset.dtype.kind not in "iu":
-            raise ValueError(f"{length_name} 必须是长度为 N 的整数数组")
-        valid_time = [int(value) for value in valid_time_dataset[:]]
-        if any(value < 2 or value > t for value in valid_time):
-            raise ValueError(f"{length_name} 必须为每个样本提供有效时间长度")
-        if hf[starts_name].shape != (n, a) or hf[angles_name].shape != (a,):
-            raise ValueError(f"{data_domain} 起始时间或角度形状与输入不匹配")
-        if not np.isfinite(hf[angles_name][:]).all() or not np.isfinite(hf[starts_name][:]).all():
-            raise ValueError(f"{data_domain} 角度或时间起点必须有限")
-        required = {"c", "fc", "pitch", "num_channels", "z_grid", "x_grid"}
-        missing = sorted(required - set(hf.keys()))
-        if missing:
-            raise ValueError(f"H5 缺少公共成像字段:{', '.join(missing)}")
-        for name in ("z_grid", "x_grid"):
-            values = np.asarray(hf[name][:], dtype=np.float32)
-            if (
-                values.ndim != 1
-                or values.size < 2
-                or not np.isfinite(values).all()
-                or not np.all(np.diff(values) > 0)
-            ):
-                raise ValueError(f"{name} 必须是一维有限严格递增坐标")
-        scalar_values = {}
-        for name in ("c", "fc", fs_name, "pitch"):
-            value = float(hf[name][()])
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f"{name} 必须是有限正数")
-            scalar_values[name] = value
-        if int(hf["num_channels"][()]) != c:
-            raise ValueError(f"num_channels 必须与 {data_domain} 通道维度一致")
-        targets = generation.get("reference_targets", {}) if isinstance(generation, dict) else {}
-        ground_truth = generation.get("ground_truth", {}) if isinstance(generation, dict) else {}
-        target_domains = targets.get("domain_targets", {}) if isinstance(targets, dict) else {}
-        if not isinstance(ground_truth, dict) or not ground_truth.get("algorithm") or ground_truth.get("signal_domain") not in ("rf", "analytic_rf", "iq"):
-            raise ValueError("config_yaml.generation.ground_truth 必须明确 algorithm 和 signal_domain")
-        gt_by_domain = {}
-        for domain in ("rf", "analytic_rf", "iq"):
-            algorithm = ground_truth["algorithm"]
-            entry = target_domains.get(domain, {}).get(algorithm, {}) if isinstance(target_domains, dict) else {}
-            paths = display_target_paths(domain, entry)
-            gt_by_domain[domain] = bool(paths and all(path in hf and hf[path].shape and hf[path].shape[0] == n for path in paths))
-        main_domain = ground_truth["signal_domain"]
-        gt = "有" if gt_by_domain.get(main_domain, False) else "无"
-        angles = a
-        fs = scalar_values[fs_name]
-        fc = scalar_values["fc"]
-        samples = config.get("source_samples")
-        if not isinstance(samples, dict):
-            raise ValueError("config_yaml.source_samples 必须是 schema v3 来源映射")
-        sample_details = source_sample_details(samples, n)
-        id_dataset = str(samples["acquisition_id_dataset"])
-        if id_dataset not in hf or hf[id_dataset].shape != (n,):
-            raise ValueError("紧凑样本元数据缺少有效 acquisition_id 标签")
-        names = [
-            str(value.decode("utf-8") if isinstance(value, bytes) else value)
-            for value in hf[id_dataset][:]
-        ]
-        dataset = config["dataset"]
-        in_vivo = [
-            (sample.get("phantom_mode") or samples.get("phantom_mode") or dataset.get("phantom_mode")) == "in_vivo"
-            or (sample.get("phantom_source") or samples.get("phantom_source") or dataset.get("phantom_source")) == "in_vivo"
-            for sample in sample_details
-        ]
-    return {
-        "n": n,
-        "a": a,
-        "t": t,
-        "c": c,
-        "gt": gt,
-        "gt_label": target_label(config, main_domain, ground_truth["algorithm"]) if gt == "有" else "无",
-        "angles": angles,
-        "fs": fs,
-        "fc": fc,
-        "names": names,
-        "valid_time": valid_time,
-        "in_vivo": in_vivo,
-        "domains": available,
-        "default_domain": default_domain,
-        "gt_by_domain": gt_by_domain,
-    }
 
 
 def sample_can_be_evaluated(h5_path, sample_idx, *, signal_domain=None):
@@ -333,10 +119,7 @@ def sample_can_be_evaluated(h5_path, sample_idx, *, signal_domain=None):
     return context is not None and context["meta"]["has_gt"]
 
 
-def supported_signal_domain(preferred, info):
-    if preferred not in ("iq", "rf", "analytic_rf"):
-        raise ValueError(f"不支持的 signal_domain={preferred!r}")
-    return preferred if preferred in info["domains"] else info["default_domain"]
+
 
 
 def choose_h5():
@@ -456,3 +239,72 @@ def run_steps(steps):
         else:
             index -= 1
             print("\n已返回上一步。")
+
+
+def resolve_project_path(path):
+    return _resolved_project_path(path, ROOT)
+
+
+def load_config(path):
+    from shared_core.scene_config import load_config as _load_scene_config
+
+    config = _load_scene_config(resolve_project_path(path))
+    if not config.get("scenes"):
+        raise ValueError("场景配置必须包含 scenes 列表。")
+    return config
+
+
+def load_scenes(config_path, scene_ids, *, sources=None):
+    config = load_config(config_path)
+    scenes = config.get("scenes")
+    ids = validate_scene_ids(scenes)
+    by_id = dict(zip(ids, scenes, strict=True))
+    missing = [scene_id for scene_id in scene_ids if scene_id not in by_id]
+    if missing:
+        kind = "resolution" if sources is not None else "standard"
+        raise ValueError(f"config.yaml is missing {kind} scenes: {missing}")
+    selected = []
+    for scene_id in scene_ids:
+        scene = by_id[scene_id]
+        sample_idx = scene_sample_index(scene)
+        data_path = resolve_project_path(scene["h5_path"])
+        if not data_path.is_file():
+            raise FileNotFoundError(f"{scene_id}: H5 file not found: {data_path}")
+        item = {"id": scene_id, "h5_path": data_path, "sample_idx": sample_idx}
+        if sources is not None:
+            item["expected_source"] = sources[scene_id]
+        selected.append(item)
+    return selected
+
+
+DEFAULT_SCENE = "simulation_contrast_speckle"
+
+def parse_float_list(text: str) -> list[float]:
+    try:
+        values = [float(value.strip()) for value in text.split(",") if value.strip()]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("请输入逗号分隔的数字") from error
+    if not values or not np.isfinite(values).all():
+        raise argparse.ArgumentTypeError("列表不能为空，且所有值必须为有限数")
+    return values
+
+def parse_int_list(text: str) -> list[int]:
+    try:
+        values = [int(value.strip()) for value in text.split(",") if value.strip()]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("请输入逗号分隔的整数") from error
+    if not values or any(value < 2 for value in values):
+        raise argparse.ArgumentTypeError("像素数列表不能为空，且每个值至少为 2")
+    return values
+
+def configured_scene(config_path: Path, scene_id: str) -> tuple[Path, int]:
+    with resolve_project_path(config_path).open(encoding="utf-8") as stream:
+        config = yaml.safe_load(stream) or {}
+    scenes = config.get("scenes")
+    if not isinstance(scenes, list):
+        raise ValueError("config.yaml 必须包含 scenes 列表")
+    matches = [scene for scene in scenes if isinstance(scene, dict) and scene.get("id") == scene_id]
+    if len(matches) != 1:
+        raise ValueError(f"config.yaml 中必须恰好包含场景 {scene_id!r}")
+    scene = matches[0]
+    return resolve_project_path(Path(scene["h5_path"])), scene_sample_index(scene) + 1

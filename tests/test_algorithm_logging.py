@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from algorithms.shared_core.common import log_beamforming_start
-from algorithms.shared_core.run_logging import read_run_details, remember_run_details
-from shared_core.grid_reporting import format_grid, grid_coordinates_key, grid_metadata
+from algorithms.shared_core.runtime import log_beamforming_start
+from shared_core.cli_logging import read_run_details, remember_run_details
+from shared_core.depth_grid import format_grid, grid_coordinates_key, grid_metadata
 
 
 class AlgorithmLoggingTests(unittest.TestCase):
@@ -69,6 +69,24 @@ class AlgorithmLoggingTests(unittest.TestCase):
             self.assertIn("[GRID]", log_text)
             self.assertIn("first=", log_text)
             self.assertIn("second=changed", log_text)
+
+    def test_log_uses_effective_sound_speed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(output_dir=directory, h5_path="input.h5", h5_sample_idx=0, c=1490.0)
+            sample = SimpleNamespace(
+                signal_domain="iq", angles=np.array([0.0]), n_elem=8, fc=5e6, fs=20e6,
+                c=1540.0, pitch=0.0003, has_gt=False,
+                x_grid=np.array([0.0, 0.001]), z_grid=np.array([0.001, 0.002]),
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                log_beamforming_start("mv", args, "cpu", sample, sample.angles, 0.0, None)
+            text = (Path(directory) / "mv" / "algorithm.log").read_text(encoding="utf-8")
+            self.assertIn("c=1490 m/s | wavelength=0.298 mm", text)
+            args.c = None
+            with contextlib.redirect_stdout(io.StringIO()):
+                log_beamforming_start("mv", args, "cpu", sample, sample.angles, 0.0, None)
+            text = (Path(directory) / "mv" / "algorithm.log").read_text(encoding="utf-8")
+            self.assertIn("c=1540 m/s | wavelength=0.308 mm", text)
 
     def test_reads_only_the_current_attempt(self):
         with tempfile.TemporaryDirectory() as tmp_path:

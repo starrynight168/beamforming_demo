@@ -18,7 +18,7 @@ import h5py
 import json
 
 from evaluation import replot_existing
-from shared_core.h5_schema import write_h5_schema
+from shared_core.h5_metadata import write_h5_schema
 from shared_core.paths import PROJECT_ROOT, portable_path
 
 
@@ -34,7 +34,7 @@ class ReplotExistingTests(unittest.TestCase):
             metrics = root / "metrics"
             metrics.mkdir()
             (metrics / "evaluation_meta.json").write_text(
-                json.dumps({"h5_path": str(h5_path), "methods": ["DAS"]}),
+                json.dumps({"h5_path": str(h5_path), "comparison_npy": str(root / "comparison.npy"), "methods": ["DAS"]}),
                 encoding="utf-8",
             )
             np.save(root / "comparison.npy", np.zeros((1, 2, 2)))

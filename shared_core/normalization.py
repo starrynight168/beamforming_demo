@@ -1,6 +1,6 @@
 import numpy as np
 
-from shared_core.numerics import component_magnitude
+from shared_core.signals import component_magnitude
 
 
 def normalize_storage_inputs(inputs):
@@ -58,3 +58,10 @@ def normalization_scale(real, imag, mode, epsilon=1e-12):
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("Normalization scale must be finite and positive")
     return scale
+
+
+def complex_scale_normalization(i_data, q_data, norm_mode="rms"):
+    pass
+
+    scale = normalization_scale(i_data, q_data, norm_mode)
+    return np.asarray(i_data, dtype=np.float32) / scale, np.asarray(q_data, dtype=np.float32) / scale, scale

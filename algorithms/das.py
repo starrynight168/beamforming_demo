@@ -3,10 +3,10 @@
 # ruff: noqa: E402
 
 import argparse
+import sys
 
 import numpy as np
 import torch
-
 
 if __package__:
     from algorithms.bootstrap import initialize_project_path
@@ -15,30 +15,22 @@ else:
 
 PROJECT_ROOT = initialize_project_path(__file__)
 
-from shared_core.geometry import plane_wave_distance, receive_distance
-from shared_core.phase import carrier_phase, phase_factors, rotate_components
-
 from algorithms.shared_core.beamforming import (
     ReceiveAperture,
     channel_tensor,
     interpolate_channel_samples,
 )
-from algorithms.shared_core.common import (
-    build_beamformer,
-    resolve_device,
+from algorithms.shared_core.beamforming import time_start_tensor, validate_beamformer_input
+from algorithms.shared_core.runtime import (
     add_common_arguments,
     add_io_arguments,
-    algorithm_depth_grid,
-    beamformed_image,
-    prepare_beamforming_input,
-    log_beamforming_start,
-    resolve_project_path,
-    run_beamformer,
-    save_algorithm_result,
-    time_start_tensor,
-    validate_db_output,
-    validate_beamformer_input,
+    format_common_title_parts,
+    run_algorithm_cli,
 )
+from shared_core.geometry import plane_wave_distance, receive_distance
+from shared_core.signals import carrier_phase, phase_factors, rotate_components
+from shared_core.validation import resolve_device
+
 
 # ================= 命令行参数配置 =================
 def build_parser(params=None):
@@ -50,12 +42,6 @@ def build_parser(params=None):
         type=int,
         default=24,
         help="GPU按深度方向分块行数;<=0 表示整幅一次计算",
-    )
-    parser.add_argument(
-        "--aperture_mode", "--aperture-mode",
-        choices=["discrete", "geometry"],
-        default="discrete",
-        help="DAS 接收孔径:discrete=离散 aperture_size;geometry=连续几何截断（仅动态孔径启用时生效；关闭动态孔径时使用全孔径）",
     )
     return parser
 
@@ -73,6 +59,7 @@ METHOD_NAME = "das"
 
 
 class DASBeamformerIQ:
+    arat_supported = True
     """Represent DASBeamformerIQ."""
 
     def __init__(self, z_grid, x_grid, n_elem, pitch, c, fc, fs, _t0_all, angles_rad, options=None, device=None):
@@ -99,7 +86,7 @@ class DASBeamformerIQ:
             * self.sc
         )
 
-        geometry = (x_mesh, z_mesh, self.ep) if self.options.aperture_mode == "geometry" else None
+        geometry = (x_mesh, z_mesh, self.ep) if getattr(self.options, "aperture_mode", "discrete") == "geometry" else None
         self.aperture = ReceiveAperture(
             z_grid, self.x_grid, n_elem, pitch, self.options.f_number,
             self.options.dynamic_aperture, self.options.window, geometry=geometry,
@@ -186,34 +173,12 @@ class DASBeamformerIQ:
 # ================= 主程序 =================
 def main(argv=None):
     """Run the command-line workflow."""
-    args = build_parser().parse_args(argv)
-    device = resolve_device()
-    h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-
-    input_data = prepare_beamforming_input(
-        h5_path,
-        args.h5_sample_idx,
-        args.select_angles,
-        signal_domain=args.signal_domain,
-    )
-    sample = input_data.sample
-    selected_angles = input_data.selected_angles
-    c, fc, fs, pitch, n_elem = (
-        sample.c,
-        sample.fc,
-        sample.fs,
-        sample.pitch,
-        sample.n_elem,
-    )
-    z_grid, x_grid = sample.z_grid, sample.x_grid
-    compute_z = algorithm_depth_grid(z_grid, c, fs, args)
-    i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    angles_all = sample.angles
-    height, width = len(z_grid), len(x_grid)
-
-    log_beamforming_start(
-        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
-        parameters=[
+    return run_algorithm_cli(
+        argv,
+        module=sys.modules[__name__],
+        method_name=METHOD_NAME,
+        beamformer_class=DASBeamformerIQ,
+        parameters_fn=lambda args, _sample, _compute_z: [
             ("f_number", args.f_number),
             ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
             ("aperture_mode", args.aperture_mode),
@@ -223,57 +188,13 @@ def main(argv=None):
             *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
             ("dynamic_range", f"{args.dr} dB"),
         ],
-    )
-
-    bf = build_beamformer(
-        DASBeamformerIQ, compute_z, x_grid, n_elem, pitch, c, fc, fs,
-        t0_sub, angles_all, args, device,
-    )
-
-    i_out, q_out, dt = run_beamformer(
-        bf,
-        i_sub,
-        q_sub,
-        selected_angles,
-        t0_sub,
-        fs,
-        device,
-    )
-    envelope, das_db = beamformed_image(
-        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
-    )
-    das_db = validate_db_output(das_db, (height, width), METHOD_NAME)
-
-    # ========== 生成图标题(所有参数简写) ==========
-    title_parts = [
-        f"F{args.f_number}",
-        f"{args.window.upper()}",
-        f"{args.interp[:3]}",
-    ]
-    if len(selected_angles) == 1:
-        title_parts.append(f"{np.degrees(selected_angles[0]):.1f}°")
-    else:
-        title_parts.append(f"{len(selected_angles)}A")
-    if args.tgc:
-        title_parts.append(f"TGC{args.tgc_alpha}")
-    else:
-        title_parts.append("noTGC")
-    if args.dynamic_aperture:
-        title_parts.append("Dyn")
-    else:
-        title_parts.append("Full")
-    title_params = " | ".join(title_parts)
-
-    title = f"{title_params} | {args.aperture_mode}"
-    save_algorithm_result(
-        das_db,
-        input_data,
-        args,
-        METHOD_NAME,
-        title,
-        dt,
-        linear_envelope=envelope,
-        compute_z=compute_z,
+        title_fn=lambda args, selected_angles: " | ".join([
+            f"F{args.f_number}",
+            f"{args.window.upper()}",
+            f"{args.interp[:3]}",
+            *format_common_title_parts(args, selected_angles),
+            args.aperture_mode,
+        ]),
     )
 
 

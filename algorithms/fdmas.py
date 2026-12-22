@@ -3,10 +3,10 @@
 # ruff: noqa: E402
 
 import argparse
+import sys
 
 import numpy as np
 import torch
-
 from scipy.signal import filtfilt, firwin
 
 if __package__:
@@ -16,32 +16,23 @@ else:
 
 PROJECT_ROOT = initialize_project_path(__file__)
 
-from shared_core.geometry import plane_wave_distance, receive_distance
-from shared_core.phase import carrier_phase, phase_factors, rotate_components
-
 from algorithms.shared_core.beamforming import (
     ReceiveAperture,
     channel_tensor,
     interpolate_channel_samples,
 )
-from algorithms.shared_core.common import (
-    build_beamformer,
-    resolve_device,
+from algorithms.shared_core.beamforming import time_start_tensor, validate_beamformer_input
+from algorithms.shared_core.runtime import (
     add_common_arguments,
     add_io_arguments,
-    algorithm_depth_grid,
-    beamformed_image,
-    adaptive_rf_depth_subdivisions,
-    subdivide_depth_grid,
-    prepare_beamforming_input,
-    log_beamforming_start,
-    resolve_project_path,
-    run_beamformer,
-    save_algorithm_result,
-    time_start_tensor,
-    validate_db_output,
-    validate_beamformer_input,
+    format_common_title_parts,
+    run_algorithm_cli,
 )
+from shared_core.depth_grid import adaptive_rf_depth_subdivisions, subdivide_depth_grid
+from shared_core.geometry import plane_wave_distance, receive_distance
+from shared_core.signals import carrier_phase, phase_factors, rotate_components
+from shared_core.validation import resolve_device
+
 
 # ================= 命令行参数配置 =================
 def build_parser(params=None):
@@ -68,7 +59,6 @@ ALGORITHM_METADATA = {
     "rf_depth_sampling": "fdmas_filter",
     "rf_depth_has_subdivisions": False,
     "rf_signal_native_grid": False,
-    "rf_envelope_grid": "fdmas_filter",
 }
 
 METHOD_NAME = "fdmas"
@@ -124,6 +114,7 @@ class FDMASBeamformerIQ:
         self.aperture = ReceiveAperture(
             z_grid, self.x_grid, n_elem, pitch, self.options.f_number,
             self.options.dynamic_aperture, self.options.window,
+            geometry=(x_mesh, z_mesh, self.ep) if getattr(self.options, "aperture_mode", "discrete") == "geometry" else None,
         )
         self.window = self.aperture.window
 
@@ -270,38 +261,18 @@ def fdmas_depth_grid(z_grid, c, fc, fs, signal_domain):
 # ================= 主程序 =================
 def main(argv=None):
     """Run the command-line workflow."""
-    args = build_parser().parse_args(argv)
-    device = resolve_device()
-    h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
-
-    input_data = prepare_beamforming_input(
-        h5_path,
-        args.h5_sample_idx,
-        args.select_angles,
-        signal_domain=args.signal_domain,
-    )
-    sample = input_data.sample
-    c, fc, fs, pitch, n_elem = (
-        sample.c,
-        sample.fc,
-        sample.fs,
-        sample.pitch,
-        sample.n_elem,
-    )
-    angles_all, z_grid, x_grid = sample.angles, sample.z_grid, sample.x_grid
-    compute_z = (
-        fdmas_depth_grid(z_grid, c, fc, fs, args.signal_domain)
-        if args.signal_domain == "rf"
-        else algorithm_depth_grid(z_grid, c, fs, args)
-    )
-    selected_angles = input_data.selected_angles
-    i_sub, q_sub, t0_sub = input_data.i_data, input_data.q_data, input_data.t0
-    height, width = len(z_grid), len(x_grid)
-
-    log_beamforming_start(
-        METHOD_NAME, args, device, sample, selected_angles, t0_sub, compute_z,
-        parameters=[
-            *([("rf_output_depth_sampling", f"{c / (2.0 * np.diff(compute_z).mean()) / 1e6:.3f} MHz")] if args.signal_domain == "rf" else []),
+    return run_algorithm_cli(
+        argv,
+        module=sys.modules[__name__],
+        method_name=METHOD_NAME,
+        beamformer_class=FDMASBeamformerIQ,
+        depth_grid_fn=lambda z_grid, c, fc, fs, args, default_fn: (
+            fdmas_depth_grid(z_grid, c, fc, fs, args.signal_domain)
+            if args.signal_domain == "rf"
+            else default_fn(z_grid, c, fs, args)
+        ),
+        parameters_fn=lambda args, sample, compute_z: [
+            *([("rf_output_depth_sampling", f"{sample.c / (2.0 * np.diff(compute_z).mean()) / 1e6:.3f} MHz")] if args.signal_domain == "rf" else []),
             ("f_number", args.f_number),
             ("aperture", "dynamic" if args.dynamic_aperture else "fixed_full"),
             ("window", args.window.upper()),
@@ -310,56 +281,12 @@ def main(argv=None):
             *([("tgc_alpha", f"{args.tgc_alpha} dB/MHz/cm")] if args.tgc else []),
             ("dynamic_range", f"{args.dr} dB"),
         ],
-    )
-
-    beamformer = build_beamformer(
-        FDMASBeamformerIQ, compute_z, x_grid, n_elem, pitch, c, fc, fs,
-        t0_sub, angles_all, args, device,
-    )
-
-    i_out, q_out, dt = run_beamformer(
-        beamformer,
-        i_sub,
-        q_sub,
-        selected_angles,
-        t0_sub,
-        fs,
-        device,
-    )
-    envelope, fdmas_db = beamformed_image(
-        i_out, q_out, compute_z, z_grid, fc, args.tgc, args.tgc_alpha, args.signal_domain,
-    )
-    fdmas_db = validate_db_output(fdmas_db, (height, width), METHOD_NAME)
-
-    # ========== 生成图标题(所有参数简写) ==========
-    title_parts = [
-        f"F{args.f_number}",
-        f"{args.window.upper()}",
-        f"{args.interp[:3]}",
-    ]
-    if len(selected_angles) == 1:
-        title_parts.append(f"{np.degrees(selected_angles[0]):.1f}°")
-    else:
-        title_parts.append(f"{len(selected_angles)}A")
-    if args.tgc:
-        title_parts.append(f"TGC{args.tgc_alpha}")
-    else:
-        title_parts.append("noTGC")
-    if args.dynamic_aperture:
-        title_parts.append("Dyn")
-    else:
-        title_parts.append("Full")
-    title_params = " | ".join(title_parts)
-
-    save_algorithm_result(
-        fdmas_db,
-        input_data,
-        args,
-        METHOD_NAME,
-        title_params,
-        dt,
-        linear_envelope=envelope,
-        compute_z=compute_z,
+        title_fn=lambda args, selected_angles: " | ".join([
+            f"F{args.f_number}",
+            f"{args.window.upper()}",
+            f"{args.interp[:3]}",
+            *format_common_title_parts(args, selected_angles),
+        ]),
     )
 
 

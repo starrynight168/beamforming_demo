@@ -13,7 +13,7 @@ import unittest
 
 import numpy as np
 
-from algorithms.shared_core.labels import target_label
+from shared_core.h5_metadata import target_label
 from shared_core.normalization import normalization_scale, normalize_storage_inputs, storage_normalization_mode
 
 

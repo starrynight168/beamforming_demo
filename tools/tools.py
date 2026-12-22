@@ -1,13 +1,12 @@
 import sys
-from importlib import import_module
 from pathlib import Path
 
 if not __package__:
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
-from tools.shared.interactive import PromptCancelled
+from shared_core.cli_logging import PromptCancelled, emit
+from tools.shared.interactive import run_registered_tool
 from tools.shared.registry import TOOLS
-from tools.shared.run_output import emit
 
 
 def main():
@@ -28,7 +27,7 @@ def main():
             emit(None, "warning", "Invalid selection. Try again.")
             continue
         try:
-            import_module(TOOLS[int(selected) - 1]["entry"]).main()
+            run_registered_tool(TOOLS[int(selected) - 1]["script"])
         except PromptCancelled as exc:
             if exc.code not in (None, 0):
                 print(exc.code)

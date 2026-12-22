@@ -13,9 +13,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from shared_core.h5_metadata import decode_h5_text
+
 from algorithms import mv
-from algorithms.shared_core.common import build_beamformer, run_beamformer
-from shared_core.h5_schema import require_h5_schema
+from algorithms.shared_core.runtime import build_beamformer, run_beamformer
+from shared_core.paths import resolved_project_path
+from shared_core.h5_metadata import require_h5_schema
 from shared_core.geometry import image_extent_mm
 from tools.shared.rf_beamforming import (
     estimate_stft_frequency_bands,
@@ -26,13 +29,7 @@ from tools.shared.rf_beamforming import (
     stft_frequency_mv,
 )
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode, style_axes
-from tools.shared.run_output import ToolOutput
-
-
-def decode_h5_text(value):
-    return (
-        value.decode("utf-8") if isinstance(value, (bytes, np.bytes_)) else str(value)
-    )
+from tools.shared.run_output import RunOutput
 
 
 def validate_time_axis(time_axis, sample_count, t0, fs):
@@ -127,8 +124,7 @@ def main():
         parser.error("Invalid sample, MV, aperture or display parameters")
 
     def resolve(path):
-        path = path.expanduser()
-        return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
+        return resolved_project_path(path.expanduser(), ROOT)
 
     h5_path = resolve(args.h5_path)
     settings = resolve(args.settings_dir)
@@ -179,7 +175,7 @@ def main():
         raise ValueError("RF data 必须是有限实数数组")
     rf = raw_data[0, angle_idx].T.astype(np.float32, copy=True)
     rf_fs, rf_t0 = raw_rf_timing(np.load(settings / "time_axis.npy"), len(rf))
-    output = ToolOutput("compare_rf_iq", output_root)
+    output = RunOutput("compare_rf_iq", output_root)
     output.log("prepare", f"[COMPARE] h5={h5_path} | frame={args.sample_idx}")
     output.log("info", f"[SIGNAL] domain=rf | verified_input={path}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

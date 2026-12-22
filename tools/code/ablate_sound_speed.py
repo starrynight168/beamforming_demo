@@ -1,7 +1,6 @@
 """Run a sound-speed sweep across the four standard scenes and optional in-vivo scenes."""
 
 import argparse
-import csv
 import json
 import math
 import sys
@@ -11,21 +10,26 @@ from pathlib import Path
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
-import yaml
+
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.code import run_ablation as workflow
-from tools.shared.workflow_common import BackCommandError, ExitCommandError
+from shared_core.data import inspect_h5
+from tools.shared.interactive import ask_text, ask_yes_no
+from tools.shared.run_output import append_run_log
+
+from tools.shared import ablation as workflow, workflow_common as common
+from shared_core.io_utils import read_dict_csv
+from shared_core.paths import resolved_project_path as resolve
+from tools.shared.interactive import BackCommandError, ExitCommandError
+from shared_core.scene_config import scene_sample_index, validate_scene_ids
+from tools.shared.workflow_common import SCENE_LABELS, load_config
 from shared_core.plot_style import DIAGNOSTIC, apply_style, save_figure, style_axes
-from tools.shared.run_output import (
-    emit,
-    prepare_output_tree,
-    write_csv,
-    write_json,
-)
+from shared_core.cli_logging import emit
+from tools.shared.run_output import DEFAULT_OUTPUT_ROOT, prepare_output_tree, write_json
+from shared_core.io_utils import write_csv
 
 DEFAULT_C_VALUES = (1430, 1460, 1490, 1520, 1540, 1570, 1600, 1620)
 CURVE_METRICS = (
@@ -35,14 +39,6 @@ CURVE_METRICS = (
     ("FWHM_lateral_mm", "Lateral FWHM (mm)"),
     ("FWHM_axial_mm", "Axial FWHM (mm)"),
 )
-from tools.shared.scenes import (
-    SCENE_LABELS,
-    resolve_project_path as resolve,
-    scene_sample_index,
-    validate_scene_ids,
-)
-
-
 def parse_c_values(raw):
     try:
         values = [float(item.strip()) for item in str(raw).split(",") if item.strip()]
@@ -58,14 +54,6 @@ def parse_c_values(raw):
     return sorted(rounded)
 
 
-def load_config(path):
-    with resolve(path).open(encoding="utf-8") as stream:
-        config = yaml.safe_load(stream) or {}
-    if not isinstance(config, dict) or not config.get("scenes"):
-        raise ValueError("场景配置必须包含 scenes 列表。")
-    return config
-
-
 def select_scenes(config):
     validate_scene_ids(config.get("scenes"))
     selected = []
@@ -75,11 +63,11 @@ def select_scenes(config):
         sample_idx = scene_sample_index(scene)
         info = info_by_path.setdefault(str(h5_path), None)
         if info is None:
-            info = workflow.inspect_h5(h5_path)
+            info = inspect_h5(h5_path)
             info_by_path[str(h5_path)] = info
         if not 0 <= sample_idx < info["n"]:
             raise IndexError(f"{scene['id']} 的 sample_idx 超出 H5 范围。")
-        is_picmus = workflow.load_picmus_context(h5_path, sample_idx) is not None
+        is_picmus = common.load_picmus_context(h5_path, sample_idx) is not None
         is_in_vivo = bool(info["in_vivo"][sample_idx])
         if is_picmus:
             role = "picmus"
@@ -128,18 +116,16 @@ def collect_metrics(evaluated_scenes, run_root):
         metrics_path = metrics_dir / "summary_metrics.csv"
         if not metrics_path.is_file():
             continue
-        with metrics_path.open(encoding="utf-8-sig", newline="") as stream:
-            reader = csv.DictReader(stream)
-            metric_fields = reader.fieldnames
-            for row in reader:
-                records.append(
-                    {
-                        "scenario": scene["id"],
-                        "h5_path": str(scene["h5_path"]),
-                        "sample_idx": scene["sample_idx"],
-                        **row,
-                    },
-                )
+        metric_rows, metric_fields = read_dict_csv(metrics_path, with_fieldnames=True)
+        for row in metric_rows:
+            records.append(
+                {
+                    "scenario": scene["id"],
+                    "h5_path": str(scene["h5_path"]),
+                    "sample_idx": scene["sample_idx"],
+                    **row,
+                },
+            )
     output_path = run_root / "metrics" / "four_scene_metrics.csv"
     if not records or not metric_fields:
         output_path.unlink(missing_ok=True)
@@ -258,7 +244,7 @@ def main():
     default_values = ",".join(str(value) for value in DEFAULT_C_VALUES)
     raw_values = args.c_values
     if raw_values is None and interactive:
-        raw_values = workflow.ask_text("请输入声速取值", default=default_values)
+        raw_values = ask_text("请输入声速取值", default=default_values)
     values = parse_c_values(raw_values or default_values)
     for scene in scenes:
         if not any(np.isclose(value, scene["nominal_c"], atol=1e-3, rtol=0) for value in values):
@@ -268,14 +254,14 @@ def main():
     metrics_enabled = args.metrics
     if metrics_enabled is None:
         metrics_enabled = (
-            workflow.ask_yes_no("是否计算四个 PICMUS 场景的标准指标？", default=True)
+            ask_yes_no("是否计算四个 PICMUS 场景的标准指标？", default=True)
             if interactive
             else True
         )
-    default_output = workflow.TOOLS_OUTPUT_ROOT / "ablate_sound_speed"
+    default_output = DEFAULT_OUTPUT_ROOT / "ablate_sound_speed"
     output_root = args.output_dir
     if output_root is None and interactive and not args.run_dir:
-        output_root = workflow.ask_text("请输入结果根目录", default=str(default_output))
+        output_root = ask_text("请输入结果根目录", default=str(default_output))
     output_root = resolve(output_root or default_output)
     run_root = (
         resolve(args.run_dir)
@@ -341,7 +327,7 @@ def main():
                 value,
             )
             emit(run_root, "progress", f"[SWEEP] scene={scene['id']} | c={value:g} m/s | progress={index}/{len(values)}")
-            code, _ = workflow.run_one(
+            code, cmd = workflow.run_one(
                 config_path,
                 scene_value_id,
                 scene_root,
@@ -352,10 +338,7 @@ def main():
             if code == 0:
                 if (
                     scene["role"] == "picmus"
-                    and not (
-                        (scene_root / "data" / "ground_truth.npy").exists()
-                        or (scene_root / "ground_truth.npy").exists()
-                    )
+                    and (cmd or not (scene_root / "data" / "ground_truth.npy").is_file())
                 ):
                     workflow.preserve_ground_truth(result_dir, scene_root)
                 workflow.flatten_ablation_result(result_dir, "mv")
@@ -400,15 +383,20 @@ def main():
         metrics_path, records = collect_metrics(evaluated_scenes, run_root) or (None, ())
         curve_path = save_c_sweep_curve(records, scenes, run_root / "figures")
 
-    workflow.append_run_log(
+    append_run_log(
         {
             "type": "sound_speed_ablation",
-            "dir": str(workflow.relative_to_root(run_root)).replace("\\", "/"),
+            "dir": str(common.relative_to_root(run_root)).replace("\\", "/"),
             "c_values": values,
             "metrics": metrics_enabled,
             "scenes": [scene["id"] for scene in scenes],
         },
     )
+    failed = [row for row in all_rows if row["status"] != "ok"]
+    if failed:
+        message = f"{len(failed)} 个声速消融任务失败，详情见 {all_rows_path}"
+        emit(run_root, "error", message)
+        raise RuntimeError(message)
     emit(run_root, "done", f"[OUTPUT] summary={all_rows_path}")
     if metrics_path:
         emit(run_root, "info", f"[OUTPUT] four_scene_metrics={metrics_path}")

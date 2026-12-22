@@ -5,7 +5,6 @@ Default input:
 """
 
 import argparse
-import csv
 import json
 import math
 import os
@@ -18,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import h5py
 import numpy as np
 
-from evaluation.comparison import load_comparison
+from evaluation.context import load_comparison
 from evaluation.context import (
     EXPERIMENT_CONTRAST_ROIS,
     EXPERIMENT_RESOLUTION_TARGETS,
@@ -32,7 +31,6 @@ from evaluation.metrics import (
     TARGET_MIN_PROMINENCE_DB,
     build_square_label_map,
     contrast_roi_metrics,
-    db_to_envelope,
     local_ssim,
     mean_or_nan,
     normalize_db_panels,
@@ -43,9 +41,11 @@ from evaluation.metrics import (
     target_resolution,
 )
 from shared_core.cli_logging import is_scene_summary, log
-from shared_core.grid_reporting import format_depth_sampling, format_grid, grid_metadata
-from shared_core.file_sets import replace_files
-from shared_core.images import db_to_display, ground_truth_db
+from shared_core.depth_grid import format_depth_sampling, format_grid, grid_metadata
+from shared_core.io_utils import replace_files, write_csv as _write_csv
+from shared_core.images import db_to_display, envelope_from_db as db_to_envelope
+from shared_core.data import ground_truth_db, ground_truth_display_range
+from shared_core.h5_metadata import rf_envelope_grid as expected_rf_envelope_grid
 from shared_core.paths import relative_path
 
 
@@ -99,6 +99,11 @@ def parse_args(argv=None):
         choices=SIGNAL_DOMAINS,
         default=None,
         help="输入信号域；默认读取 H5 声明，显式值须与 H5 输入域一致。",
+    )
+    parser.add_argument(
+        "--rf_envelope_grid_json", "--rf-envelope-grid-json",
+        default=None,
+        help="可选的算法 RF 包络网格映射 JSON（由调用方传入）。",
     )
     return parser.parse_args(argv)
 
@@ -211,12 +216,14 @@ def validate_comparison_source(record, h5_path, sample_index, signal_domain):
     return {}
 
 
-def validate_comparison_reference(panel, h5_path, sample_index, signal_domain):
-    from algorithms.shared_core.envelope import rf_envelope_grid
-
+def validate_comparison_reference(panel, h5_path, sample_index, signal_domain, *, rf_envelope_grid=None):
     with h5py.File(h5_path, "r") as hf:
+        grid_lookup = rf_envelope_grid if rf_envelope_grid is not None else expected_rf_envelope_grid
         reference = ground_truth_db(
-            hf, sample_index, rf_envelope_grid=rf_envelope_grid, signal_domain=signal_domain,
+            hf,
+            sample_index,
+            rf_envelope_grid=grid_lookup,
+            signal_domain=signal_domain,
         ).astype(np.float64)
     if reference.shape != panel.shape or not np.allclose(
         panel, reference - reference.max(), rtol=0, atol=1e-4,
@@ -460,10 +467,7 @@ def write_picmus_report(
 
 def write_csv(path, rows, fieldnames):
     """Execute write csv."""
-    with open(path, "w", newline="", encoding="utf-8-sig") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    _write_csv(path, rows, fieldnames=fieldnames, extrasaction="raise")
 
 
 def clear_skipped_evaluation(out_dir, *input_paths):
@@ -488,9 +492,18 @@ def clear_skipped_evaluation(out_dir, *input_paths):
         replace_files((), managed, root)
 
 
-def main(extra_metadata=None, argv=None):
+def main(extra_metadata=None, argv=None, *, rf_envelope_grid=None):
     """Run the command-line workflow."""
     args = parse_args(argv)
+    if rf_envelope_grid is None:
+        raw_grid_json = getattr(args, "rf_envelope_grid_json", None)
+        if raw_grid_json:
+            grid_map = json.loads(raw_grid_json)
+
+            def lookup_rf_envelope_grid(algorithm):
+                return grid_map.get(algorithm)
+
+            rf_envelope_grid = lookup_rf_envelope_grid
     positive_args = {
         "dr": args.dr,
         "fwhm_window_mm": args.fwhm_window_mm,
@@ -546,8 +559,22 @@ def main(extra_metadata=None, argv=None):
     methods = load_method_names(args, comparison_path, comparison.shape[0], has_gt, run_params=run_params)
     peaks = comparison.max(axis=(1, 2))
     comparison = normalize_db_panels(comparison)
+    metric_gt = None
+    metric_floor = None
     if has_gt:
-        validate_comparison_reference(comparison[0], h5_path, args.h5_sample_idx, signal_domain)
+        validate_comparison_reference(
+            comparison[0], h5_path, args.h5_sample_idx, signal_domain,
+            rf_envelope_grid=rf_envelope_grid,
+        )
+        with h5py.File(h5_path, "r") as hf:
+            metric_gt = ground_truth_db(
+                hf, args.h5_sample_idx, signal_domain=signal_domain,
+                rf_envelope_grid=rf_envelope_grid or expected_rf_envelope_grid, unclipped=True,
+            )
+            if metric_gt is None:
+                metric_floor = -ground_truth_display_range(hf)
+            else:
+                metric_gt = metric_gt - metric_gt.max()
 
     distortion_z_offset_mm = context["distortion_z_offset_mm"]
     os.makedirs(out_dir, exist_ok=True)
@@ -557,6 +584,9 @@ def main(extra_metadata=None, argv=None):
     log(f"[EVAL] H5={h5_path} | frame={args.h5_sample_idx} | domain={signal_domain}", path=log_path)
     log(f"[NORMALIZATION] input_peak_db={peaks.tolist()} | output_peak_db=0", path=log_path)
     standalone = not is_scene_summary()
+    if has_gt:
+        log(f"[GT METRICS] reference={'unclipped' if metric_gt is not None else 'display_range'}",
+            path=log_path, console=standalone)
     log(f"[GRID] {format_grid(grid)}", path=log_path, console=standalone)
     if reference:
         log(
@@ -604,14 +634,18 @@ def main(extra_metadata=None, argv=None):
                 z_offset_mm=distortion_z_offset_mm,
             )
 
-    gt_display = db_to_display(gt_db, args.dr) if has_gt else None
-    gt_linear_envelope = db_to_envelope(gt_db) if has_gt else None
+    reference_db = metric_gt if metric_gt is not None else gt_db
+    gt_display = db_to_display(reference_db, args.dr) if has_gt else None
+    gt_linear_envelope = db_to_envelope(reference_db) if has_gt else None
     rows = []
     roi_rows = []
     target_rows = []
     for method, db_img in zip(methods, comparison, strict=True):
-        display = db_to_display(db_img, args.dr)
-        env = db_to_envelope(db_img)
+        metric_img = metric_gt if method == "GT" and metric_gt is not None else db_img
+        if metric_floor is not None:
+            metric_img = np.maximum(metric_img, metric_floor)
+        display = db_to_display(metric_img, args.dr)
+        env = db_to_envelope(metric_img)
         row = {"method": method}
         if has_gt and method == "GT":
             row["SSIM_dB_vs_GT"] = 1.0
@@ -626,8 +660,8 @@ def main(extra_metadata=None, argv=None):
                 data_range=1.0,
             )
             row["PSNR_dB_vs_GT"] = psnr(display, gt_display, data_range=1.0)
-            clipped_db = np.clip(db_img, -args.dr, 0.0)
-            clipped_gt_db = np.clip(gt_db, -args.dr, 0.0)
+            clipped_db = np.clip(metric_img, -args.dr, 0.0)
+            clipped_gt_db = np.clip(reference_db, -args.dr, 0.0)
             row["MAE_dB_vs_GT"] = float(np.mean(np.abs(clipped_db - clipped_gt_db)))
         else:
             row["SSIM_dB_vs_GT"] = np.nan
@@ -642,14 +676,14 @@ def main(extra_metadata=None, argv=None):
         residual_scores = []
         for idx, roi in enumerate(rois):
             score = standard_contrast_score(
-                db_img,
+                metric_img,
                 x_mm,
                 z_mm,
                 roi,
                 lateral_resolution_mm,
             )
             metrics = contrast_roi_metrics(
-                db_img,
+                metric_img,
                 x_mm,
                 z_mm,
                 roi,

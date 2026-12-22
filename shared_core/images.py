@@ -2,25 +2,20 @@
 
 import numpy as np
 
-from shared_core.h5_schema import require_h5_schema
-from shared_core.numerics import component_magnitude
+from shared_core.depth_grid import resample_depth
+from shared_core.signals import component_magnitude
 
 
-RF_IMAGING_GRID_SUBDIVISIONS = 2
-RF_ENVELOPE_OPERATION = "beamformed RF envelope with symmetric depth-Hilbert zero-padding on an evenly spaced axis and linear resampling to z_grid"
 
 
-def rf_envelope_metadata(algorithm, subdivisions=RF_IMAGING_GRID_SUBDIVISIONS, *, depth_grid=None):
-    grid = {"depth_grid": depth_grid} if depth_grid is not None else {"native_interval_subdivisions": subdivisions}
-    return {"operation": RF_ENVELOPE_OPERATION, "tgc_applied": False, **grid}
 
 
-def require_rf_envelope_method(entry, algorithm, *, depth_grid=None):
-    method = entry.get("rf_envelope_method")
-    subdivisions = method.get("native_interval_subdivisions") if isinstance(method, dict) else None
-    valid_subdivisions = depth_grid is not None or (type(subdivisions) is int and subdivisions > 0)
-    if not valid_subdivisions or method != rf_envelope_metadata(algorithm, subdivisions, depth_grid=depth_grid):
-        raise ValueError(f"H5 RF 包络缓存已过期或方法元数据不匹配：{algorithm}，请重新打包")
+
+
+
+
+
+
 
 
 def to_envelope(real, imag=None, *, domain="iq"):
@@ -111,22 +106,10 @@ def envelope_from_db(db):
     return np.power(10.0, np.asarray(db) / 20.0)
 
 
-def _image(hf, path, sample_idx):
-    if path not in hf:
-        raise KeyError(f"H5 缺少显示目标字段 {path}")
-    value = np.asarray(hf[path][sample_idx], dtype=np.float32)
-    if value.ndim == 3 and value.shape[0] == 1:
-        value = value[0]
-    if value.ndim != 2 or not np.isfinite(value).all():
-        raise ValueError(f"显示目标 {path} 必须是有限二维图像")
-    return value
 
 
-def _dynamic_range(ground_truth):
-    dr = ground_truth.get("dynamic_range_db")
-    if dr is None:
-        raise ValueError("H5 ground_truth.dynamic_range_db 必须为有限正数")
-    return _dynamic_range_value(dr)
+
+
 
 
 def tgc_attenuation_db(depth, fc, alpha):
@@ -207,76 +190,64 @@ def apply_tgc(envelope, depth, fc, alpha, enabled=True, *, depth_axis=0):
     return envelope * gain
 
 
-def tgc_gain_db(hf, ground_truth, height):
-    tgc = ground_truth.get("tgc")
-    if type(tgc) is not bool:
-        raise ValueError("H5 ground_truth.tgc 必须明确为布尔值")
-    if not tgc:
-        return np.zeros(height, dtype=np.float64)
-    alpha = ground_truth.get("tgc_alpha_db_cm_mhz")
-    if alpha is None or not np.isfinite(alpha) or alpha < 0:
-        raise ValueError("H5 ground_truth.tgc_alpha_db_cm_mhz 必须为有限非负数")
-    if "fc" not in hf or "z_grid" not in hf:
-        raise KeyError("H5 必须包含 fc/z_grid 才能生成 TGC 显示目标")
-    fc = float(hf["fc"][()])
-    depth = np.asarray(hf["z_grid"][:], dtype=np.float32)
-    if depth.shape != (height,):
-        raise ValueError("H5 fc/z_grid 与 TGC 显示目标不匹配")
-    return tgc_gain_db_from_depth(depth, fc, alpha)
 
 
-def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, rf_envelope_grid, signal_domain=None):
-    from shared_core.data import embedded_config
 
-    require_h5_schema(hf)
-    config = embedded_config(hf)
-    if not isinstance(config.get("generation"), dict):
-        raise ValueError("H5 config_yaml.generation 必须是映射")
-    generation = config["generation"]
-    ground_truth = generation.get("ground_truth", {})
-    targets = generation.get("reference_targets", {})
-    if not isinstance(ground_truth, dict) or not isinstance(targets, dict):
-        raise ValueError("H5 ground_truth/reference_targets 必须是映射")
-    main_algorithm = ground_truth.get("algorithm")
-    main_domain = ground_truth.get("signal_domain")
-    domain = main_domain if signal_domain is None else signal_domain
-    algorithm = main_algorithm if algorithm is None else algorithm
-    if not isinstance(algorithm, str) or not algorithm:
-        raise ValueError("H5 ground_truth.algorithm 必须明确主目标算法")
-    if domain not in ("rf", "analytic_rf", "iq"):
-        raise ValueError("H5 ground_truth.signal_domain 必须为 rf/analytic_rf/iq")
-    entry = targets.get("domain_targets", {}).get(domain, {}).get(algorithm, {})
-    image_path = entry.get("db")
-    envelope_path = entry.get("envelope")
-    if domain == "rf" and (image_path or envelope_path) and entry.get("kind") != "image_reference":
-        depth_grid = rf_envelope_grid(algorithm)
-        require_rf_envelope_method(entry, algorithm, depth_grid=depth_grid)
-    if image_path is not None:
-        image = _image(hf, image_path, sample_idx)
-        if np.any((image < 0) | (image > 1)):
-            raise ValueError(f"缓存显示目标 {image_path} 必须位于 [0,1]")
-        if normalized:
-            return image
-        dr = _dynamic_range(ground_truth)
-        return display_to_db(image, dr)
 
-    if envelope_path is not None:
-        envelope = _image(hf, envelope_path, sample_idx).astype(np.float64)
-        if np.any(envelope < 0):
-            raise ValueError("显示目标包络必须非负")
-    elif domain == "rf":
-        raise KeyError(f"H5 缺少 RF 包络；请配置 outputs.rf.{algorithm} 保存 envelope，不能对有符号 RF 直接取绝对值")
+
+
+def envelope_to_db(i_output, q_output, z_grid, fc, tgc_enabled, tgc_alpha):
+    return beamformed_image_db(i_output, q_output, z_grid, z_grid, fc, tgc_enabled, tgc_alpha, "iq")
+
+def beamformed_envelope(real, imag, computed_z, image_z, fc, tgc_enabled, tgc_alpha, signal_domain):
+    real = np.asarray(real, dtype=np.float32)
+    imag = np.asarray(imag, dtype=np.float32)
+    computed_z = np.asarray(computed_z, dtype=np.float32)
+    image_z = np.asarray(image_z, dtype=np.float32)
+    if real.ndim != 2 or real.shape != imag.shape:
+        raise ValueError("beamformer outputs must have matching 2D shapes")
+    if not np.isfinite(real).all() or not np.isfinite(imag).all():
+        raise FloatingPointError("beamformer output contains NaN/Inf")
+    if computed_z.shape != (real.shape[0],) or image_z.ndim != 1:
+        raise ValueError("depth grids must match the beamformer output")
+    if not np.isfinite(computed_z).all() or not np.isfinite(image_z).all():
+        raise ValueError("depth grids must be finite")
+
+    if signal_domain == "rf":
+        from scipy.signal import hilbert
+
+        if np.any(imag != 0):
+            raise ValueError("RF 成像输出必须为实数，不能丢弃非零虚部")
+        if computed_z.size > 2:
+            depth = computed_z.astype(np.float64)
+            spacing = np.diff(depth)
+            step = (depth[-1] - depth[0]) / spacing.size
+            tolerance = 2 * np.finfo(np.float32).eps * np.max(np.abs(depth))
+            if np.any(np.abs(spacing - step) > tolerance):
+                # The FFT Hilbert transform uses evenly spaced samples.
+                uniform_z = np.linspace(depth[0], depth[-1], depth.size, dtype=np.float32)
+                real = resample_depth(real, computed_z, uniform_z)
+                computed_z = uniform_z
+        pad_before = real.shape[0] // 2
+        pad_after = real.shape[0] - pad_before
+        padded = np.pad(real, ((pad_before, pad_after), (0, 0)))
+        envelope = np.abs(hilbert(padded, axis=0)[pad_before:pad_before + real.shape[0]])
     else:
-        pair = entry.get("signal")
-        if not isinstance(pair, dict) or not pair.get("real") or not pair.get("imag"):
-            raise KeyError(f"H5 缺少 {domain}/{algorithm} 显示缓存或复数标签；请配置 outputs.{domain}.{algorithm}")
-        real = _image(hf, pair["real"], sample_idx)
-        imag = _image(hf, pair["imag"], sample_idx)
-        if real.shape != imag.shape:
-            raise ValueError("显示目标实部/虚部必须具有相同形状")
-        envelope = to_envelope(real, imag, domain=domain).astype(np.float64)
-    dr = _dynamic_range(ground_truth)
-    if not np.any(envelope > 0):
-        raise ValueError("显示目标包络峰值必须为正数")
-    db = to_db(envelope, dr=dr, gain_db=tgc_gain_db(hf, ground_truth, envelope.shape[0]))
-    return db_to_display(db, dr).astype(np.float32) if normalized else db
+        envelope = to_envelope(real, imag)
+
+    envelope = resample_depth(envelope, computed_z, image_z)
+    if tgc_enabled:
+        envelope = apply_tgc(envelope, image_z, fc, tgc_alpha)
+    return np.asarray(envelope, dtype=np.float32)
+
+def beamformed_image_db(real, imag, computed_z, image_z, fc, tgc_enabled, tgc_alpha, signal_domain):
+    return beamformed_image(
+        real, imag, computed_z, image_z, fc, tgc_enabled, tgc_alpha, signal_domain
+    )[1]
+
+def beamformed_image(real, imag, computed_z, image_z, fc, tgc_enabled, tgc_alpha, signal_domain):
+    envelope = beamformed_envelope(
+        real, imag, computed_z, image_z, fc, False, tgc_alpha, signal_domain
+    )
+    gain_db = tgc_gain_db_from_depth(image_z, fc, tgc_alpha) if tgc_enabled else None
+    return envelope, to_db(envelope, gain_db=gain_db)

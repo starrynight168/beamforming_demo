@@ -14,10 +14,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from algorithms.shared_core.beamforming import aperture_window_1d
-from algorithms.shared_core.common import (
-    merge_common_params,
-    result_cache_signature,
-)
+from algorithms.shared_core.runtime import merge_common_params, result_cache_signature
 from evaluation.tests.picmus_fixtures import (
     update_sample_metadata,
     write_picmus_sample,
@@ -32,9 +29,13 @@ from run_one import (
     select_algorithms,
     validate_algorithm_labels,
 )
-from tools.code.run_ablation import can_reuse_flat_result, run_ablation_evaluation
+from tools.shared.ablation import (
+    can_reuse_flat_result,
+    run_ablation_evaluation,
+)
 from tools.code.run_wizard import build_config
-from tools.shared.workflow_common import inspect_h5, sample_can_be_evaluated
+from shared_core.data import inspect_h5
+from tools.shared.workflow_common import sample_can_be_evaluated
 
 
 class ResultCacheTests(unittest.TestCase):
@@ -241,7 +242,7 @@ class WizardFlowTests(unittest.TestCase):
             rows = [{"status": "ok", "parameter": "f_number", "value": 1.5, "index": 1}]
             rows[0]["result_dir"] = str(result_dir)
             with patch(
-                "tools.code.run_ablation.run_process",
+                "tools.shared.ablation.run_process",
                 return_value=0,
             ) as run:
                 run_ablation_evaluation(
