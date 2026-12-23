@@ -148,19 +148,19 @@ def validate_physical_parameters(fs, c, fc, pitch):
 def read_gt(gt_path):
     """Read gt."""
     with h5py.File(gt_path, "r") as f:
-        real_raw = f[f"{BASE}/data/real"][:]
-        imag_raw = f[f"{BASE}/data/imag"][:]
-    if (
-        real_raw.shape != imag_raw.shape
-        or real_raw.ndim != 3
-        or min(real_raw.shape) < 1
-    ):
-        raise ValueError(
-            f"GT real/imag 必须是形状一致的非空三维数组: "
-            f"{real_raw.shape}/{imag_raw.shape}"
-        )
-    real = real_raw[-1].T.astype(np.float64)
-    imag = imag_raw[-1].T.astype(np.float64)
+        real_raw = f[f"{BASE}/data/real"]
+        imag_raw = f[f"{BASE}/data/imag"]
+        if (
+            real_raw.shape != imag_raw.shape
+            or real_raw.ndim != 3
+            or min(real_raw.shape) < 1
+        ):
+            raise ValueError(
+                f"GT real/imag 必须是形状一致的非空三维数组: "
+                f"{real_raw.shape}/{imag_raw.shape}"
+            )
+        real = real_raw[-1].T.astype(np.float64)
+        imag = imag_raw[-1].T.astype(np.float64)
     if not np.isfinite(real).all() or not np.isfinite(imag).all():
         raise ValueError("GT real/imag 包含 NaN/Inf")
     env_sq = real**2 + imag**2

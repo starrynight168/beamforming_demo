@@ -20,17 +20,31 @@ from data.check_data import (
     shorten_text,
 )
 from data.pack_data import (
+    BASE,
     compact_sequence_config,
     das_reference_from_iq,
     pack_dataset,
     pad_and_concat,
     process_scene,
+    read_gt,
     parse_args,
     validate_grid,
 )
 
 
 class DataUtilityTests(unittest.TestCase):
+    def test_read_gt_uses_last_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gt.h5"
+            real = np.array([[[9., 9.], [9., 9.]], [[1., 0.], [0., 2.]]])
+            with h5py.File(path, "w") as handle:
+                handle.create_dataset(f"{BASE}/data/real", data=real)
+                handle.create_dataset(f"{BASE}/data/imag", data=np.zeros_like(real))
+            image, peak = read_gt(path)
+            self.assertEqual(peak, 2.)
+            self.assertEqual(image.shape, (1, 1, 2, 2))
+            self.assertEqual(image[0, 0, 1, 1], 1.)
+
     def test_checker_reports_iq_shape_mismatch_without_indexing_past_q(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mismatched.h5"
