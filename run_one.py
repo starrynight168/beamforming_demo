@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 import h5py
@@ -19,15 +18,14 @@ matplotlib.use("Agg")
 
 from algorithms.shared_core.registry import algorithm_module_file
 from shared_core.data import load_grid_and_gt, scene_has_gt
-from shared_core.scene_config import find_scene, load_config, scene_ids
+from shared_core.scene_config import find_scene, load_config
 from shared_core.figures import save_individual_images
 
 import numpy as np
-import yaml
 from PIL import Image
 
 from shared_core.h5_metadata import target_label
-from algorithms.shared_core.registry import algorithm_metadata
+from algorithms.shared_core.registry import algorithm_metadata, format_method_name, rf_envelope_grid
 from shared_core.cli_logging import format_command, read_run_details, remember_run_details, show_run_details
 from algorithms.shared_core.runtime import (
     add_common_arguments,
@@ -147,29 +145,30 @@ def select_algorithms(config, override):
 
 
 
-def flag(cmd, enabled, name, no_name):
-    """Execute flag."""
-    cmd.append(name if enabled else no_name)
-
-
-def value_to_cli_args(name, value):
-    """Execute value to cli args."""
+def parameter_to_cli_args(parser, name, value):
+    name = name.replace("-", "_")
+    actions = [action for action in parser._actions if action.dest == name and action.option_strings]
+    if not actions:
+        raise ValueError(f"不支持的算法参数: {name}")
     if value is None:
         return []
-    option = f"--{name}"
+    def option_for(action):
+        preferred = f"--{name}"
+        return preferred if preferred in action.option_strings else action.option_strings[0]
+
     if isinstance(value, bool):
-        if value:
-            return [option]
-        negative_options = {
-            "fbss": "--no_fbss",
-            "dynamic_aperture": "--no_dynamic_aperture",
-            "tgc": "--no_tgc",
-        }
-        negative = negative_options.get(name)
-        return [negative] if negative else []
-    if isinstance(value, (list, tuple)):
-        return [option, ",".join(str(item) for item in value)]
-    return [option, str(value)]
+        for action in actions:
+            if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)) and action.const is value:
+                return [option_for(action)]
+            if isinstance(action, argparse.BooleanOptionalAction):
+                flags = [flag for flag in action.option_strings if flag.startswith("--no-") != value]
+                if flags:
+                    return [flags[0]]
+        if parser.get_default(name) is value:
+            return []
+        raise ValueError(f"参数 {name} 不支持布尔值 {value}")
+    option = option_for(actions[0])
+    return [option, ",".join(map(str, value)) if isinstance(value, (list, tuple)) else str(value)]
 
 
 def algorithm_params(config, algorithm):
@@ -181,7 +180,7 @@ def algorithm_params(config, algorithm):
 def algorithm_label(config, algorithm):
     """Execute algorithm label."""
     labels = config.get("algorithm_labels", {}) or {}
-    return labels.get(algorithm, algorithm.upper())
+    return labels.get(algorithm, format_method_name(algorithm))
 
 
 def validate_algorithm_labels(config, algorithms, has_gt):
@@ -217,33 +216,24 @@ def build_algorithm_cmd(args, config, scene, algorithm, scene_dir):
         str(scene["sample_idx"]),
         "--output_dir",
         str(scene_dir),
-        "--select_angles",
-        str(params["select_angles"]),
-        "--signal_domain",
-        str(params["signal_domain"]),
-        "--f_number",
-        str(params["f_number"]),
-        "--dr",
-        str(params["dr"]),
     ]
     metadata = algorithm_metadata(algorithm)
-    omitted = metadata.get("omit_common_options", ())
-    for name in ("window", "interp"):
-        if name not in omitted:
-            cmd.extend([f"--{name}", str(params[name])])
-    flag(
-        cmd,
-        bool(params["dynamic_aperture"]),
-        "--dynamic_aperture",
-        "--no_dynamic_aperture",
-    )
-    flag(cmd, bool(params["tgc"]), "--tgc", "--no_tgc")
-    cmd.extend(["--tgc_alpha", str(params["tgc_alpha"])])
+    parser = importlib.import_module(module).build_parser()
+    omitted = set(metadata.get("omit_common_options", ()))
+    supported = {action.dest for action in parser._actions if action.option_strings}
+    for name, value in params.items():
+        if name in supported and name not in omitted:
+            cmd.extend(parameter_to_cli_args(parser, name, value))
     if metadata.get("supports_depth_subdivisions"):
         mode = configured_depth_subdivisions(params, params["signal_domain"])
         cmd.extend(["--depth-subdivisions", str(mode)])
     for name, value in method_params.items():
-        cmd.extend(value_to_cli_args(name, value))
+        cmd.extend(parameter_to_cli_args(parser, name, value))
+    for name, value in getattr(args, "common_cli_overrides", {}).items():
+        if name in {key.replace("-", "_") for key in method_params}:
+            cmd.extend(parameter_to_cli_args(parser, name, value))
+    if metadata.get("supports_depth_subdivisions") and getattr(args, "depth_override", None) is not None:
+        cmd.extend(["--depth-subdivisions", str(args.depth_override)])
     cmd.extend(args.extra_algorithm_args)
     return cmd
 
@@ -336,8 +326,7 @@ def can_reuse_existing(scene_dir, config, scene, method, args, *, expected_shape
 def run_evaluation(args, config, scene, scene_dir, comparison_path):
     """Execute run evaluation."""
     params = merge_common_params(config)
-    from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS
-    from shared_core.h5_metadata import rf_envelope_grid
+    from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS, rf_envelope_grid
 
     rf_grids = {alg: grid for alg in SUPPORTED_ALGORITHMS if (grid := rf_envelope_grid(alg)) is not None}
     cmd = [
@@ -418,11 +407,15 @@ def run_scene(args, *, executor=None):
     common_parser = argparse.ArgumentParser(add_help=False)
     add_common_arguments(common_parser, merge_common_params(config))
     common_parser.add_argument("--depth-subdivisions", type=parse_depth_subdivisions)
+    for action in common_parser._actions:
+        action.default = argparse.SUPPRESS
+    common_parser._defaults.clear()
     common_params, args.extra_algorithm_args = common_parser.parse_known_args(
         args.extra_algorithm_args
     )
-    config["params"] = vars(common_params)
-    depth_override = config["params"].pop("depth_subdivisions")
+    args.common_cli_overrides = vars(common_params)
+    depth_override = args.depth_override = args.common_cli_overrides.pop("depth_subdivisions", None)
+    config["params"] = merge_common_params(config) | args.common_cli_overrides
     methods = select_algorithms(config, args.algorithms)
     signal_domain = config["params"]["signal_domain"]
     if depth_override is not None:
@@ -516,6 +509,7 @@ def run_scene(args, *, executor=None):
             int(scene["sample_idx"]),
             has_gt,
             signal_domain=params["signal_domain"],
+            rf_grid_lookup=rf_envelope_grid,
         )
         images = []
         titles = []

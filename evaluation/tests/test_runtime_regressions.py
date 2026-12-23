@@ -25,7 +25,6 @@ from run_one import (
     algorithm_params,
     can_reuse_existing,
     run_evaluation,
-    scene_ids,
     select_algorithms,
     validate_algorithm_labels,
 )
@@ -35,6 +34,7 @@ from tools.shared.ablation import (
 )
 from tools.code.run_wizard import build_config
 from shared_core.data import inspect_h5
+from shared_core.scene_config import scene_ids
 from tools.shared.workflow_common import sample_can_be_evaluated
 
 
@@ -158,7 +158,8 @@ class ResultCacheTests(unittest.TestCase):
             config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
             np.save(root / "das.npy", [[0, -5], [-10, -20]])
             params = {
-                **config["params"],
+                **{key: value for key, value in merge_common_params(config).items()
+                   if key != "depth_subdivisions_by_domain"},
                 **config["algorithm_params"]["das"],
                 "h5_path": str(h5_path.resolve()),
                 "h5_sample_idx": 0,

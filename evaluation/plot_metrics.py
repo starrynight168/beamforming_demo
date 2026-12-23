@@ -15,6 +15,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from algorithms.shared_core.registry import (
+    SUPPORTED_ALGORITHMS,
+    format_method_name,
+)
 from evaluation.context import load_comparison
 from evaluation.context import load_grids, read_phantom, resolve
 from evaluation.metrics import (
@@ -65,11 +69,29 @@ MAX_METRICS_PER_PAGE = 4
 METRIC_PANEL_WIDTH = 5.0
 METRIC_PANEL_HEIGHT = 3.8
 METRIC_COLUMNS = 2
-_REFERENCE_METHOD_ORDER = ("GT", "DAS", "MV", "CCMV", "ESBMV", "GCFMV", "CMSAW", "FDMAS")
+def _normalize_method_key(method_name):
+    return str(method_name).upper().replace("-", "").replace("_", "").replace(" ", "")
+
+
+_REFERENCE_METHOD_ORDER = (
+    "GT",
+    *(_normalize_method_key(format_method_name(alg)) for alg in SUPPORTED_ALGORITHMS),
+)
 _REFERENCE_METHOD_ORDER_INDEX = {
     method: index for index, method in enumerate(_REFERENCE_METHOD_ORDER)
 }
 REFERENCE_METHODS = set(_REFERENCE_METHOD_ORDER)
+_REFERENCE_METHOD_COLORS = {
+    _normalize_method_key(name): color for name, color in METHOD_COLORS.items()
+}
+_used_ref_colors = {color.lower() for color in _REFERENCE_METHOD_COLORS.values()}
+_fallback_ref_palette = [
+    color for color in PAGE_EXTRA_PALETTE if color.lower() not in _used_ref_colors
+] or PAGE_EXTRA_PALETTE
+for _index, _alg in enumerate(SUPPORTED_ALGORITHMS):
+    _key = _normalize_method_key(format_method_name(_alg))
+    if _key not in _REFERENCE_METHOD_COLORS:
+        _REFERENCE_METHOD_COLORS[_key] = _fallback_ref_palette[_index % len(_fallback_ref_palette)]
 GROUP_HATCHES = ["", "//", "..", "\\\\", "xx"]
 
 
@@ -77,7 +99,7 @@ GROUP_HATCHES = ["", "//", "..", "\\\\", "xx"]
 
 def method_sort_key(method):
     text = str(method)
-    normalized = text.upper().replace("-", "").replace(" ", "")
+    normalized = _normalize_method_key(text)
     if normalized in _REFERENCE_METHOD_ORDER_INDEX:
         return (0, _REFERENCE_METHOD_ORDER_INDEX[normalized], ())
     natural = tuple(
@@ -88,8 +110,7 @@ def method_sort_key(method):
 
 
 def is_reference_method(method):
-    normalized = str(method).upper().replace("-", "").replace(" ", "")
-    return normalized in REFERENCE_METHODS
+    return _normalize_method_key(method) in REFERENCE_METHODS
 
 
 def balanced_pages(items, max_per_page):
@@ -114,7 +135,7 @@ def paginate_methods(methods, repeat_references=True):
     references = [method for method in methods if is_reference_method(method)]
     models = [method for method in methods if not is_reference_method(method)]
     if not models:
-        return [references] if references else [[]]
+        return balanced_pages(references, MAX_METHODS_PER_PAGE) if references else [[]]
     model_capacity = max(MAX_METHODS_PER_PAGE - len(references), 1)
     pages = []
     for page_models in balanced_pages(models, model_capacity):
@@ -129,7 +150,7 @@ def paginate_profile_methods(methods, repeat_references=True):
     references = [method for method in methods if is_reference_method(method)]
     models = [method for method in methods if not is_reference_method(method)]
     if not models:
-        return [references] if references else [[]]
+        return balanced_pages(references, MAX_PROFILE_ALGORITHMS_PER_PAGE) if references else [[]]
     if not references:
         return balanced_pages(models, MAX_PROFILE_ALGORITHMS_PER_PAGE)
     return [
@@ -139,18 +160,10 @@ def paginate_profile_methods(methods, repeat_references=True):
 
 
 def get_color(method_name):
-    name = method_name.upper().replace("-", "").replace(" ", "")
-    mapping = {
-        "GT": METHOD_COLORS["GT"],
-        "DAS": METHOD_COLORS["DAS"],
-        "MV": METHOD_COLORS["MV"],
-        "CCMV": "#2A9D8F",  # 蓝绿色
-        "ESBMV": "#8172B3",  # 紫色
-        "GCFMV": "#64B5CD",  # 青色
-        "CMSAW": "#FF7F0E",  # 橙色
-        "FDMAS": "#C44E52",  # 红色
-    }
-    return mapping[name]
+    name = _normalize_method_key(method_name)
+    if name in _REFERENCE_METHOD_COLORS:
+        return _REFERENCE_METHOD_COLORS[name]
+    raise KeyError(name)
 
 
 def display_method(method):
@@ -645,7 +658,7 @@ def build_metric_plots(rows):
     for title, key in [
         ("Contrast [log] (dB)", "contrast_score_dB"),
         ("CNR [env]", "CNR_env"),
-        ("gCNR [env]", "gCNR"),
+        ("gCNR [log]", "gCNR"),
         ("Speckle pass rate", "speckle_pass_rate"),
         ("Speckle SNR [env]", "speckle_SNR"),
         ("ENL [env]", "ENL_env"),
@@ -1020,7 +1033,7 @@ def main(argv=None):
         [
             ("contrast_score_dB", "Contrast [log] (dB)"),
             ("CNR_env", "CNR [env]"),
-            ("gCNR", "gCNR [env]"),
+            ("gCNR", "gCNR [log]"),
             ("CR_dB", "CR [env] (dB)"),
         ],
         "Contrast groups",

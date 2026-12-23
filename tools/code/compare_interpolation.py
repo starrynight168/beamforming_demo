@@ -30,6 +30,7 @@ from tools.shared.run_output import append_run_log
 
 from tools.shared import ablation as workflow
 from tools.shared import workflow_common as common  # noqa: E402
+from algorithms.shared_core.registry import supported_signal_domains
 from shared_core.io_utils import read_dict_csv
 from shared_core.plot_style import (  # noqa: E402
     METHOD_PALETTE,
@@ -444,15 +445,23 @@ def main(argv=None):
     args = parse_args(argv)
     config = load_config(args.config)
     interactive = sys.stdin.isatty() and argv is None and len(sys.argv) == 1
-    algorithm = args.algorithm or "mv"
+    algorithm = args.algorithm or (config.get("interpolation_comparison", {}) or {}).get("algorithm", "mv")
+    if algorithm not in common.ALGORITHMS:
+        raise ValueError(f"未注册算法: {algorithm}")
 
-    default_domains = ",".join(DEFAULT_DOMAINS)
+    supported_domains = supported_signal_domains(algorithm)
+    default_domains = ",".join(domain for domain in DEFAULT_DOMAINS if domain in supported_domains)
     raw_domains = args.domains
     if raw_domains is None and interactive:
         raw_domains = ask_text(
             "请输入信号域列表（逗号分隔）", default=default_domains
         )
     domains = parse_domains(raw_domains or default_domains)
+    if raw_domains is not None and not set(domains) <= set(supported_domains):
+        raise ValueError(f"{algorithm} 支持的信号域为 {supported_domains}")
+    domains = [domain for domain in domains if domain in supported_domains]
+    if not domains:
+        raise ValueError(f"{algorithm} 没有可用的信号域")
 
     default_interps = ",".join(DEFAULT_INTERPS)
     raw_interps = args.interps

@@ -127,7 +127,7 @@ class GeometricColumns:
             del bf
         return i_out, q_out
 
-    def _receive_mv(self, i_data, q_data, selected_angles, t_starts, fs):
+    def _receive_mv(self, i_data, q_data, selected_angles, t_starts, fs, *, return_counts=False):
         device = resolve_device(self.device)
         opts = SimpleNamespace(**vars(self.options))
         opts.aperture_mode = "discrete"
@@ -144,11 +144,16 @@ class GeometricColumns:
         sample = SimpleNamespace(z_grid=self.z, x_grid=self.x, n_elem=self.n, pitch=self.pitch,
                                  c=self.c, fc=self.fc, fs=self.fs)
         output = np.zeros((len(self.z), len(self.x)), np.complex64)
+        counts = np.zeros(output.shape, np.float64) if return_counts else None
         for a in range(len(selected_angles)):
             data = SimpleNamespace(sample=sample, i_data=i_data[a:a + 1], q_data=q_data[a:a + 1],
                                    selected_angles=selected_angles[a:a + 1], t0=starts[a:a + 1])
-            value, _ = pixel_mv(data, self.counts, opts, device, coherence_tensors(data, device),
-                                self.starts, delegate)
+            value, valid_counts = pixel_mv(data, self.counts, opts, device, coherence_tensors(data, device),
+                                           self.starts, delegate)
             output += value
+            if counts is not None:
+                counts += valid_counts
         output /= len(selected_angles)
+        if counts is not None:
+            return output, counts / len(selected_angles)
         return output.real.copy(), output.imag.copy()

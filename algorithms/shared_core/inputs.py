@@ -6,7 +6,8 @@ import h5py
 import numpy as np
 
 from shared_core.data import ground_truth_db as _ground_truth_db
-from shared_core.h5_metadata import rf_envelope_grid, embedded_config
+from algorithms.shared_core.registry import rf_envelope_grid
+from shared_core.h5_metadata import embedded_config
 from shared_core.data import load_input_from_h5
 from shared_core.geometry import image_extent_mm
 

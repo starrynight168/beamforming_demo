@@ -54,6 +54,7 @@ def save_comparison_figure(
     title_str,
     dr=60.0,
     method_name="Beamforming",
+    gt_title="GT",
 ):
     image_db = _to_2d(image_db)
     gt_db = _to_2d(gt_db)
@@ -64,7 +65,7 @@ def save_comparison_figure(
 
     gt_axis = fig.add_subplot(grid[0, 0])
     draw_bmode(gt_axis, gt_db, extent_mm, dr)
-    gt_axis.set_title("Ground Truth", pad=6)
+    gt_axis.set_title(gt_title, pad=6)
     gt_axis.set_xlabel("Lateral (mm)")
     gt_axis.set_ylabel("Depth (mm)")
     style_axes(gt_axis)

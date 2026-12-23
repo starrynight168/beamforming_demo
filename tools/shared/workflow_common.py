@@ -8,7 +8,13 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS, algorithm_metadata
+from algorithms.shared_core.registry import (
+    APERTURE_MODES,
+    ARAT_NORMALIZATIONS,
+    SIGNAL_DOMAINS,
+    WINDOW_CHOICES,
+    algorithm_choices,
+)
 from evaluation.context import load_picmus_context
 from shared_core.cli_logging import emit
 from shared_core.paths import relative_path, resolved_project_path as _resolved_project_path
@@ -41,10 +47,11 @@ SCENE_LABELS = {
 
 
 CATEGORICAL_PARAM_CHOICES = {
-    "aperture_mode": ("discrete", "geometry"),
-    "signal_domain": ("rf", "analytic_rf", "iq"),
+    "aperture_mode": APERTURE_MODES,
+    "arat_normalization": ARAT_NORMALIZATIONS,
+    "signal_domain": SIGNAL_DOMAINS,
     "mv_axis": ("rx", "tx", "joint"),
-    "window": ("rect", "tukey", "hann", "hamming", "blackman", "kaiser"),
+    "window": tuple(WINDOW_CHOICES),
     "interp": (
         "nearest",
         "linear",
@@ -60,12 +67,7 @@ CATEGORICAL_PARAM_CHOICES = {
 
 
 
-ALGORITHMS = {
-    name: algorithm_metadata(name).get("description")
-    or algorithm_metadata(name).get("display_name")
-    or name.upper()
-    for name in SUPPORTED_ALGORITHMS
-}
+ALGORITHMS = algorithm_choices()
 
 
 def print_title(text):

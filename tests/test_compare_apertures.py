@@ -1,12 +1,13 @@
 import unittest
+import sys
+import types
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
-from algorithms.arat_das import ARATDASBeamformerIQ
-from algorithms.shared_core.runtime import build_beamformer
-from tools.code.compare_apertures import options_for, reconstruct
+from tools.code.compare_apertures import comparison_pairs, options_for, reconstruct
 
 
 class ApertureComparisonTests(unittest.TestCase):
@@ -22,6 +23,29 @@ class ApertureComparisonTests(unittest.TestCase):
         self.args = SimpleNamespace(f_number=1.5, cf_threshold=.12, arat_normalization="nominal")
         self.device = torch.device("cpu")
 
+    def test_configured_algorithms_use_registered_modes_and_parameters(self):
+        self.assertEqual(
+            comparison_pairs(["das", "fdmas"], ["discrete", "arat"]),
+            [("das", "discrete"), ("das", "arat"), ("fdmas", "discrete")],
+        )
+        self.args.experiment_config = {
+            "algorithm_params": {"mv": {"mv_dl": 0.2}},
+            "aperture_comparison": {"algorithm_params": {"mv": {"mv_dl": 0.3}}},
+        }
+        _, opts = options_for("mv", "discrete", self.args)
+        self.assertEqual(opts.mv_dl, 0.3)
+        module, opts = options_for("das", "arat", self.args)
+        image, counts, _ = reconstruct("das", "arat", self.data, module, opts, self.device)
+        self.assertEqual(image.shape, counts.shape)
+
+    def test_point_target_entry_reads_algorithm_selection_from_config(self):
+        from tools.code import generate_point_target_images
+
+        config = {"point_target_images": {"algorithms": ["fdmas"]}}
+        with patch.object(generate_point_target_images, "common_load_config", return_value=config):
+            with self.assertRaises(SystemExit):
+                generate_point_target_images.main(["--aperture-mode", "arat"])
+
     def test_all_pairs_and_alias(self):
         for algorithm in ("das", "mv"):
             for mode in ("discrete", "geometry", "arat"):
@@ -31,16 +55,9 @@ class ApertureComparisonTests(unittest.TestCase):
                     self.assertEqual(image.shape, (2, 3))
                     self.assertTrue(np.isfinite(image).all())
                     self.assertTrue(np.all((counts >= 0) & (counts <= 8)))
-                    if (algorithm, mode) == ("das", "arat"):
-                        s = self.data.sample
-                        alias = build_beamformer(ARATDASBeamformerIQ, s.z_grid, s.x_grid, 8, s.pitch,
-                                                 s.c, s.fc, s.fs, self.data.t0, s.angles, opts, self.device)
-                        i, q = alias(self.data.i_data, self.data.q_data, self.data.selected_angles,
-                                     self.data.t0, s.fs)
-                        np.testing.assert_allclose(image, i + 1j * q, atol=1e-6)
 
     def test_reject_unsupported_arat(self):
         module, opts = options_for("mv", "arat", self.args)
         opts.mv_axis = "joint"
-        with self.assertRaisesRegex(ValueError, "receive-axis"):
+        with self.assertRaisesRegex(ValueError, "mv_axis|receive-axis"):
             reconstruct("mv", "arat", self.data, module, opts, self.device)

@@ -2,6 +2,8 @@ import argparse
 import sys
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -10,12 +12,23 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from algorithms import das, mv
-from algorithms.shared_core.runtime import build_beamformer as common_build_beamformer
+from algorithms.shared_core.registry import (
+    APERTURE_MODES,
+    SUPPORTED_ALGORITHMS,
+    find_beamformer_class,
+    import_traditional_algorithm,
+    supported_aperture_modes,
+    supported_signal_domains,
+)
+from algorithms.shared_core.runtime import (
+    build_beamformer as common_build_beamformer,
+    merge_common_params as common_merge_common_params,
+    resolve_beamformer_parameters as common_resolve_beamformer_parameters,
+    run_beamformer as common_run_beamformer,
+)
 from shared_core.images import envelope_to_db as common_envelope_to_db
-from algorithms.shared_core.runtime import load_common_params as common_load_common_params
 from algorithms.shared_core.inputs import prepare_beamforming_input as common_prepare_beamforming_input
-from algorithms.shared_core.runtime import run_beamformer as common_run_beamformer
+from shared_core.scene_config import load_config as common_load_config
 from evaluation.context import load_picmus_context, read_sample_meta
 from evaluation.metrics import build_square_label_map, target_resolution
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode, style_axes
@@ -31,7 +44,9 @@ def load_scenes(config_path):
 
 def beamform(sample_input, method, args, device):
     sample = sample_input.sample
-    params = common_load_common_params(args.config)
+    config = common_load_config(args.config)
+    params = common_merge_common_params(config)
+    alg_params = (config.get("algorithm_params", {}) or {}).get(method, {}) or {}
     x_grid = np.linspace(
         float(sample.x_grid[0]),
         float(sample.x_grid[-1]),
@@ -40,36 +55,34 @@ def beamform(sample_input, method, args, device):
     )
     sample = sample._replace(x_grid=x_grid)
     sample_input = sample_input._replace(sample=sample)
-    if method == "das":
-        options = das.build_parser(params=params).parse_args([])
-        options.signal_domain = "iq"
+    module = import_traditional_algorithm(method)
+    resolved = common_resolve_beamformer_parameters(method, params, alg_params)
+    options = SimpleNamespace(**resolved)
+    options.signal_domain = "iq"
+    if args.f_number is not None:
         options.f_number = args.f_number
-        options.tgc = True
-        options.tgc_alpha = 0.5
-        beamformer = common_build_beamformer(
-            das.DASBeamformerIQ, sample.z_grid, sample.x_grid, sample.n_elem,
-            sample.pitch, sample.c, sample.fc, sample.fs, sample_input.t0,
-            sample.angles, options, device,
-        )
-    else:
-        options = mv.build_parser(params=params).parse_args([])
-        options.signal_domain = "iq"
-        options.f_number = args.f_number
+    if args.aperture_mode is not None and hasattr(options, "aperture_mode"):
+        allowed = supported_aperture_modes(method)
+        if args.aperture_mode not in allowed:
+            raise ValueError(f"Algorithm {method} does not support aperture_mode={args.aperture_mode!r}; allowed: {allowed}")
+        options.aperture_mode = args.aperture_mode
+    if args.mv_dl is not None and hasattr(options, "mv_dl"):
         options.mv_dl = args.mv_dl
+    if args.subarray_ratio is not None and hasattr(options, "subarray_ratio"):
         options.subarray_ratio = args.subarray_ratio
+    if args.temporal_win is not None and hasattr(options, "temporal_win"):
         options.temporal_win = args.temporal_win
-        options.fbss = True
-        beamformer = common_build_beamformer(
-            mv.RowDynamicMVBeamformerIQ, sample.z_grid, sample.x_grid,
-            sample.n_elem, sample.pitch, sample.c, sample.fc, sample.fs,
-            sample_input.t0, sample.angles, options, device,
-        )
+    beamformer = common_build_beamformer(
+        find_beamformer_class(module, method), sample.z_grid, sample.x_grid, sample.n_elem,
+        sample.pitch, sample.c, sample.fc, sample.fs, sample_input.t0,
+        sample.angles, options, device, method_name=method,
+    )
     i_out, q_out, _ = common_run_beamformer(
         beamformer, sample_input.i_data, sample_input.q_data,
         sample_input.selected_angles, sample_input.t0, sample.fs, device,
     )
     image = common_envelope_to_db(
-        i_out, q_out, sample.z_grid, sample.fc, True, 0.5,
+        i_out, q_out, sample.z_grid, sample.fc, options.tgc, options.tgc_alpha,
     )
     return x_grid, image
 
@@ -155,24 +168,43 @@ def main(argv=None):
         description="Reconstruct and measure the annotated point targets in the two resolution scenes.",
     )
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
-    parser.add_argument("--algorithms", nargs="+", choices=("das", "mv"), default=("das", "mv"))
+    parser.add_argument("--algorithms", nargs="+", choices=SUPPORTED_ALGORITHMS)
+    parser.add_argument("--aperture-mode", "--aperture_mode", choices=APERTURE_MODES, default=None)
     parser.add_argument("--grid-factor", type=int, default=8)
     parser.add_argument("--window-mm", type=float, default=1.8)
-    parser.add_argument("--f-number", type=float, default=1.5)
-    parser.add_argument("--mv-dl", type=float, default=0.01)
-    parser.add_argument("--subarray-ratio", type=float, default=0.25)
-    parser.add_argument("--temporal-win", type=int, default=9)
+    parser.add_argument("--f-number", type=float, default=None)
+    parser.add_argument("--mv-dl", type=float, default=None)
+    parser.add_argument("--subarray-ratio", type=float, default=None)
+    parser.add_argument("--temporal-win", type=int, default=None)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+    config = common_load_config(args.config)
+    args.algorithms = args.algorithms or (config.get("point_target_images", {}) or {}).get("algorithms", ["das", "mv"])
     if not args.algorithms or len(set(args.algorithms)) != len(args.algorithms):
         parser.error("algorithms must be unique")
-    numeric = (args.window_mm, args.f_number, args.mv_dl, args.subarray_ratio)
-    if args.grid_factor < 1 or not np.isfinite(numeric).all() or args.window_mm <= 0 or args.f_number <= 0:
+    if not set(args.algorithms) <= set(SUPPORTED_ALGORITHMS):
+        parser.error("algorithms must be registered")
+    if any("iq" not in supported_signal_domains(algorithm) for algorithm in args.algorithms):
+        parser.error("point target images require algorithms supporting IQ")
+    if args.aperture_mode is not None:
+        for method in args.algorithms:
+            allowed = supported_aperture_modes(method)
+            if args.aperture_mode not in allowed:
+                parser.error(f"algorithm {method} does not support aperture-mode={args.aperture_mode!r}; allowed: {allowed}")
+    numeric = [args.window_mm]
+    if args.f_number is not None:
+        numeric.append(args.f_number)
+    if args.mv_dl is not None:
+        numeric.append(args.mv_dl)
+    if args.subarray_ratio is not None:
+        numeric.append(args.subarray_ratio)
+    if (args.grid_factor < 1 or not np.isfinite(numeric).all() or args.window_mm <= 0
+            or (args.f_number is not None and args.f_number <= 0)):
         parser.error("grid-factor, window-mm and f-number must be positive")
-    if args.mv_dl < 0 or not 0 < args.subarray_ratio <= 1:
+    if (args.mv_dl is not None and args.mv_dl < 0) or (args.subarray_ratio is not None and not 0 < args.subarray_ratio <= 1):
         parser.error("mv-dl must be nonnegative and subarray-ratio must be in (0,1]")
-    if args.temporal_win < 1 or args.temporal_win % 2 != 1:
+    if args.temporal_win is not None and (args.temporal_win < 1 or args.temporal_win % 2 != 1):
         parser.error("temporal-win must be a positive odd integer")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable")
@@ -185,6 +217,7 @@ def main(argv=None):
         "tool": "generate_point_target_images",
         "scenes": [{key: str(value) if isinstance(value, Path) else value for key, value in scene.items()} for scene in scenes],
         "algorithms": args.algorithms,
+        "aperture_mode": args.aperture_mode,
         "signal_domain": "iq",
         "grid_factor": args.grid_factor,
         "window_mm": args.window_mm,

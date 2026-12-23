@@ -1,6 +1,8 @@
+import argparse
 import importlib
 import inspect
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -11,7 +13,7 @@ import torch
 import yaml
 
 from algorithms.shared_core.inputs import PackedSample, ground_truth_db, prepare_beamforming_input
-from algorithms.shared_core.registry import WINDOW_CHOICES, algorithm_metadata
+from algorithms.shared_core.registry import algorithm_metadata
 from shared_core.cli_logging import (
     format_command,
     get_seen_details,
@@ -33,6 +35,7 @@ from shared_core.depth_grid import format_depth_sampling, format_grid, grid_meta
 from shared_core.io_utils import sha256_file
 from shared_core.interpolation import INTERP_CHOICES
 from shared_core.paths import PROJECT_ROOT, resolve_project_path
+from shared_core.h5_metadata import ground_truth_label
 from shared_core.plot_style import PLOT_LOCK
 from shared_core.validation import (
     closed_unit_interval_float,
@@ -43,9 +46,19 @@ from shared_core.validation import (
 )
 
 from algorithms.shared_core.registry import (
+    APERTURE_MODES,
+    APERTURE_PARAM_DEFAULTS,
+    ARAT_NORMALIZATIONS,
+    SIGNAL_DOMAINS,
+    WINDOW_CHOICES,
     algorithm_depth_has_subdivisions,
     algorithm_depth_sampling_mode,
     format_method_name,
+    supported_aperture_modes,
+    supported_signal_domains,
+    validate_algorithm_options,
+    validate_aperture_mode_options,
+    validate_aperture_params,
 )
 
 
@@ -55,15 +68,97 @@ COMMON_PARAMS = {
     "f_number": 1.5,
     "dr": 60.0,
     "dynamic_aperture": True,
-    "aperture_mode": "discrete",
-    "cf_threshold": 0.12,
-    "arat_normalization": "nominal",
+    **APERTURE_PARAM_DEFAULTS,
     "tgc": True,
     "tgc_alpha": 0.5,
     "window": "rect",
     "interp": "cubic",
     "depth_subdivisions_by_domain": DEFAULT_DEPTH_SUBDIVISIONS,
 }
+
+
+def parameter_specs(algorithm=None):
+    """Introspect CLI parameter metadata from add_common_arguments or an algorithm's build_parser."""
+    if algorithm is None:
+        parser = argparse.ArgumentParser(add_help=False)
+        add_common_arguments(parser)
+    else:
+        module = importlib.import_module(f"algorithms.{algorithm}")
+        build_parser = getattr(module, "build_parser", None)
+        if not callable(build_parser):
+            raise ValueError(f"不支持算法 {algorithm}: 缺少 build_parser")
+        parser = build_parser()
+    specs = {}
+    for action in parser._actions:
+        if action.dest == "help" or action.dest in specs:
+            continue
+        is_bool = isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction))
+        choices = tuple(action.choices) if action.choices is not None else None
+        if action.dest == "aperture_mode" and algorithm is not None:
+            choices = supported_aperture_modes(algorithm)
+        default = parser.get_default(action.dest)
+        if choices is not None and default is not None and default not in choices:
+            default = choices[0]
+        specs[action.dest] = {
+            "type": bool if is_bool else (action.type or str),
+            "choices": choices,
+            "default": default,
+            "help": action.help or "",
+            "is_bool": is_bool,
+            "nullable": default is None,
+        }
+    return specs
+
+
+def method_parameter_defaults(algorithm):
+    common = set(parameter_specs()) | {
+        "h5_path", "h5_sample_idx", "output_dir", "save_gt", "save_envelope", "depth_subdivisions",
+    }
+    return {name: spec["default"] for name, spec in parameter_specs(algorithm).items() if name not in common}
+
+
+def is_integer_param(algorithm, name):
+    """Return whether the algorithm parameter expects an integer value."""
+    spec = parameter_specs(algorithm).get(name)
+    if spec is None or spec["is_bool"]:
+        return False
+    converter = spec["type"]
+    if converter is int:
+        return True
+    return isinstance(spec["default"], int) and not isinstance(spec["default"], bool)
+
+
+def validate_parameter_value(algorithm, name, raw_value):
+    """Parse and validate one parameter value using the algorithm's own CLI parser spec."""
+    spec = parameter_specs(algorithm).get(name)
+    if spec is None:
+        raise ValueError(f"不支持的算法参数: {algorithm}.{name}")
+    if raw_value is None and spec["nullable"]:
+        return None
+    if spec["is_bool"]:
+        if not isinstance(raw_value, bool):
+            raise ValueError(f"{algorithm}.{name} 必须是布尔值")
+        return raw_value
+    converter = spec["type"]
+    if isinstance(raw_value, bool):
+        raise ValueError(f"{algorithm}.{name} 不能为布尔值")
+    if converter is int:
+        if isinstance(raw_value, float) and not raw_value.is_integer():
+            raise ValueError(f"{algorithm}.{name} 必须是整数")
+        text = str(raw_value).strip()
+        value = int(text)
+        if str(value) != text and text != f"+{value}":
+            raise ValueError(f"{algorithm}.{name} 必须是整数")
+    else:
+        try:
+            value = converter(raw_value) if not isinstance(raw_value, str) and converter in (float, str) else converter(str(raw_value))
+        except (TypeError, ValueError, argparse.ArgumentTypeError) as exc:
+            raise ValueError(str(exc)) from exc
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{algorithm}.{name} 必须是有限数值")
+    if spec["choices"] is not None and value not in spec["choices"]:
+        raise ValueError(f"{algorithm}.{name} 只能从 {', '.join(str(c) for c in spec['choices'])} 中选择")
+    return value
 
 def load_common_params(config_path=None):
     config_path = Path(config_path) if config_path else PROJECT_ROOT / "config.yaml"
@@ -83,11 +178,7 @@ def merge_common_params(config):
             f"config.params contains unsupported fields: {sorted(unsupported)}"
         )
     params = COMMON_PARAMS | configured
-    if params["aperture_mode"] not in ("discrete", "geometry", "arat"):
-        raise ValueError("config.params.aperture_mode must be discrete, geometry or arat")
-    params["cf_threshold"] = closed_unit_interval_float(params["cf_threshold"])
-    if params["arat_normalization"] not in ("sum", "nominal", "active"):
-        raise ValueError("config.params.arat_normalization must be sum, nominal or active")
+    validate_aperture_params(params, prefix="config.params")
     params["depth_subdivisions_by_domain"] = normalize_depth_subdivisions(
         params["depth_subdivisions_by_domain"]
     )
@@ -95,7 +186,7 @@ def merge_common_params(config):
         if not isinstance(params[name], bool):
             raise ValueError(f"config.params.{name} must be a boolean")
     params["select_angles"] = str(params["select_angles"])
-    for name, choices in (("window", WINDOW_CHOICES), ("interp", INTERP_CHOICES), ("signal_domain", ("rf", "analytic_rf", "iq"))):
+    for name, choices in (("window", WINDOW_CHOICES), ("interp", INTERP_CHOICES), ("signal_domain", SIGNAL_DOMAINS)):
         if params[name] not in choices:
             raise ValueError(f"config.params.{name} must be one of {choices}")
     return params
@@ -160,11 +251,13 @@ def add_common_arguments(
     if not traditional:
         return
     parser.add_argument(*dict.fromkeys((option("aperture_mode"), "--aperture-mode", "--aperture_mode")),
-                        choices=("discrete", "geometry", "arat"), default=params["aperture_mode"],
+                        choices=APERTURE_MODES, default=params["aperture_mode"],
                         help="动态接收孔径采用平移、几何截断或 ARAT 相干性选择")
-    parser.add_argument("--cf-threshold", "--cf_threshold", type=closed_unit_interval_float, default=params["cf_threshold"])
+    parser.add_argument("--cf-threshold", "--cf_threshold", type=closed_unit_interval_float,
+                        default=params["cf_threshold"], help="ARAT 相干因子阈值，范围 [0, 1]")
     parser.add_argument("--arat-normalization", "--arat_normalization",
-                        choices=("sum", "nominal", "active"), default=params["arat_normalization"])
+                        choices=ARAT_NORMALIZATIONS, default=params["arat_normalization"],
+                        help="ARAT 孔径归一化方式")
     parser.set_defaults(
         depth_subdivisions_by_domain=params.get("depth_subdivisions_by_domain", DEFAULT_DEPTH_SUBDIVISIONS)
     )
@@ -203,8 +296,6 @@ def add_io_arguments(parser, save_gt_help="保存GT图像", *, depth_refinement=
     )
 
 def resolve_beamformer_parameters(alg, params, alg_params):
-    import importlib
-
     module_name = f"algorithms.{alg}"
     try:
         module = importlib.import_module(module_name)
@@ -241,6 +332,14 @@ def algorithm_depth_grid(z_grid, c, fs, args):
     return beamforming_depth_grid(z_grid, args.signal_domain, subdivisions=mode, c=c, fs=fs)
 
 
+def algorithm_compute_depth_grid(method_name, z_grid, c, fc, fs, args, module=None):
+    hook = algorithm_metadata(method_name).get("rf_depth_grid_hook")
+    if hook and args.signal_domain == "rf":
+        module = module or importlib.import_module(f"algorithms.{method_name}")
+        return getattr(module, hook)(z_grid, c, fc, fs, args.signal_domain)
+    return algorithm_depth_grid(z_grid, c, fs, args)
+
+
 
 def build_beamformer(
     beamformer_class,
@@ -256,14 +355,20 @@ def build_beamformer(
     options,
     device=None,
     constructor_overrides=None,
+    *,
+    method_name=None,
 ):
-    if (getattr(options, "aperture_mode", "discrete") == "arat"
-            and not getattr(beamformer_class, "aperture_policy_alias", False)):
-        if not getattr(beamformer_class, "arat_supported", False):
-            raise ValueError("ARAT aperture is supported by DAS and receive-axis MV variants")
+    if isinstance(method_name, str):
+        validate_algorithm_options(method_name, vars(options))
+    else:
+        validate_aperture_mode_options(getattr(options, "aperture_mode", "discrete"), vars(options))
+    if getattr(options, "aperture_mode", "discrete") == "arat":
+        strategy = beamformer_class.__dict__.get("arat_strategy")
+        if strategy not in ("das", "mv"):
+            raise ValueError("ARAT requires an explicit das or mv strategy on the beamformer class")
         from algorithms.shared_core.arat import AdaptiveAperture
         return AdaptiveAperture(beamformer_class, z_grid, x_grid, n_elem, pitch, c, fc, fs,
-                                t0, angles_rad, options, device, constructor_overrides, _build_plain_beamformer)
+                                t0, angles_rad, options, device, constructor_overrides, _build_plain_beamformer, strategy)
     if (getattr(beamformer_class, "geometric_column_fallback", False)
             and getattr(options, "dynamic_aperture", False)
             and getattr(options, "aperture_mode", "discrete") == "geometry"):
@@ -514,6 +619,7 @@ def save_algorithm_result(
     if sample.has_gt and args.save_gt:
         with h5py.File(resolve_project_path(args.h5_path, PROJECT_ROOT), "r") as hf:
             gt_db = ground_truth_db(hf, args.h5_sample_idx, signal_domain=args.signal_domain)
+            gt_title = ground_truth_label(hf, args.signal_domain)
         plot_started = time.perf_counter()
         with PLOT_LOCK:
             save_comparison_figure(
@@ -524,6 +630,7 @@ def save_algorithm_result(
                 title,
                 dr=args.dr,
                 method_name=display_method,
+                gt_title=gt_title,
             )
         plot_wall += time.perf_counter() - plot_started
     for suffix, values in (extra_arrays or {}).items():
@@ -627,6 +734,12 @@ def run_algorithm_cli(
     """
     parser = argument_parser if argument_parser is not None else module.build_parser()
     args = parser.parse_args(argv)
+    if hasattr(args, "signal_domain") and args.signal_domain not in supported_signal_domains(method_name):
+        parser.error(f"{method_name} does not support signal_domain={args.signal_domain!r}")
+    try:
+        validate_algorithm_options(method_name, vars(args))
+    except ValueError as exc:
+        parser.error(str(exc))
     device = resolve_device()
     h5_path = resolve_project_path(args.h5_path, PROJECT_ROOT)
     if prepare_args is not None:
@@ -640,7 +753,7 @@ def run_algorithm_cli(
     if depth_grid_fn is not None:
         compute_z = depth_grid_fn(sample.z_grid, c, sample.fc, sample.fs, args, default_depth_grid)
     else:
-        compute_z = default_depth_grid(sample.z_grid, c, sample.fs, args)
+        compute_z = algorithm_compute_depth_grid(method_name, sample.z_grid, c, sample.fc, sample.fs, args, module)
 
     log_params = parameters_fn(args, sample, compute_z)
     log_beamforming_start(
@@ -650,7 +763,7 @@ def run_algorithm_cli(
     angles_arg = input_data.selected_angles if use_selected_angles_for_init else sample.angles
     bf = build_beamformer(
         beamformer_class, compute_z, sample.x_grid, sample.n_elem, sample.pitch,
-        c, sample.fc, sample.fs, input_data.t0, angles_arg, args, device,
+        c, sample.fc, sample.fs, input_data.t0, angles_arg, args, device, method_name=method_name,
     )
     run_fn = run_beamformer
     if no_grad:

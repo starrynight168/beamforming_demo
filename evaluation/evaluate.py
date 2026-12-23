@@ -45,7 +45,7 @@ from shared_core.depth_grid import format_depth_sampling, format_grid, grid_meta
 from shared_core.io_utils import replace_files, write_csv as _write_csv
 from shared_core.images import db_to_display, envelope_from_db as db_to_envelope
 from shared_core.data import ground_truth_db, ground_truth_display_range
-from shared_core.h5_metadata import rf_envelope_grid as expected_rf_envelope_grid
+from algorithms.shared_core.registry import format_method_name, rf_envelope_grid as expected_rf_envelope_grid
 from shared_core.paths import relative_path
 
 
@@ -144,7 +144,11 @@ def load_method_names(args, comparison_path, n_panels, has_gt, *, run_params=Non
         methods = [m.strip().lower() for m in methods_arg.split(",") if m.strip()]
         if run_params and "algorithms" in run_params and methods != run_params["algorithms"]:
             raise ValueError("--methods 顺序与 run_params.json algorithms 不一致")
-        names = [m.upper() for m in methods]
+        stored_labels = (run_params or {}).get("algorithm_labels")
+        if isinstance(stored_labels, dict):
+            names = [stored_labels.get(m, format_method_name(m)) for m in methods]
+        else:
+            names = [format_method_name(m) for m in methods]
         if args.method_labels:
             labels = [m.strip() for m in args.method_labels.split(",") if m.strip()]
             if len(labels) != len(methods):
@@ -735,7 +739,7 @@ def main(extra_metadata=None, argv=None, *, rf_envelope_grid=None):
         target_stats = []
         for idx, target in enumerate(targets):
             stats = target_resolution(
-                db_img,
+                metric_img,
                 x_mm,
                 z_mm,
                 target,
@@ -746,7 +750,7 @@ def main(extra_metadata=None, argv=None, *, rf_envelope_grid=None):
             if stats is None:
                 continue
             stats["distortion_pass"] = picmus_distortion_pass(
-                db_img,
+                metric_img,
                 idx + 1,
                 source,
                 roi_label_map=distortion_roi_label_map,
@@ -875,7 +879,7 @@ def main(extra_metadata=None, argv=None, *, rf_envelope_grid=None):
             "contrast_score_dB": "relative dB domain from normalized envelope",
             "CR_dB": "linear envelope mean ratio, reported in dB",
             "CNR_env": "linear envelope domain",
-            "gCNR": "linear envelope domain, fixed 256-bin histogram on [0, 1]",
+            "gCNR": "relative dB domain, 256-bin histogram on [min, max]",
             "speckle_KS_D": "linear envelope domain with 5-pixel block sampling",
             "speckle_SNR": "linear envelope domain with 5-pixel block sampling",
             "ENL_env": "linear envelope domain with 5-pixel block sampling; envelope mean squared divided by envelope variance",

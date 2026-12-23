@@ -4,6 +4,7 @@ import math
 import sys
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,10 +13,15 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from algorithms.das import DASBeamformerIQ
-from algorithms.shared_core.runtime import add_common_arguments, build_beamformer, algorithm_depth_grid, run_beamformer
+from algorithms.shared_core.registry import (
+    SUPPORTED_ALGORITHMS, algorithm_depth_has_subdivisions, algorithm_depth_sampling_mode,
+    find_beamformer_class, import_traditional_algorithm, supported_signal_domains,
+)
+from algorithms.shared_core.runtime import add_common_arguments, build_beamformer, algorithm_compute_depth_grid, run_beamformer
+from algorithms.shared_core.runtime import merge_common_params, resolve_beamformer_parameters
+from shared_core.scene_config import load_config
 from shared_core.images import beamformed_image_db
-from shared_core.depth_grid import configured_depth_subdivisions, depth_sampling_metadata
+from shared_core.depth_grid import depth_sampling_metadata
 from algorithms.shared_core.inputs import prepare_beamforming_input
 from shared_core.validation import validate_db_output
 from evaluation.context import read_sample_meta
@@ -43,16 +49,21 @@ DEFAULT_OUTPUT = DEFAULT_OUTPUT_ROOT / "rebeamform_invivo_grid"
 def parse_args(argv=None) -> argparse.Namespace:
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    pre_parser.add_argument("--algorithm", choices=SUPPORTED_ALGORITHMS)
     pre_args, _ = pre_parser.parse_known_args(argv)
-    from algorithms.shared_core.runtime import load_common_params
-
     config_path = resolve_path(pre_args.config)
-    common_params = load_common_params(config_path) if config_path.is_file() else None
+    config = load_config(config_path) if config_path.is_file() else {}
+    common_params = merge_common_params(config)
+    algorithm = pre_args.algorithm or (config.get("invivo_grid", {}) or {}).get("algorithm", "das")
+    overrides = (config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {}
+    resolved = resolve_beamformer_parameters(algorithm, common_params, overrides)
+    common_params.update({key: value for key, value in resolved.items() if key in common_params})
     parser = argparse.ArgumentParser(
-        description="使用 DAS 扫描横向视野、深度范围和像素数。"
+        description="扫描波束形成的横向视野、深度范围和像素数。"
     )
     add_common_arguments(parser, params=common_params, kebab_case=True)
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    parser.add_argument("--algorithm", choices=SUPPORTED_ALGORITHMS, default=algorithm)
     parser.add_argument("--scene", choices=SCENE_IDS, default=DEFAULT_SCENE)
     parser.add_argument("--data", type=Path, help="显式指定 H5 时覆盖 config 场景。")
     parser.add_argument("--frame", type=int, help="H5 帧号，从 1 开始；默认使用 config 的 sample_idx。")
@@ -86,8 +97,17 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--row-block", type=int, default=24)
-    return parser.parse_args(argv)
+    parser.add_argument("--row-block", type=int, default=None)
+    args = parser.parse_args(argv)
+    if args.signal_domain not in supported_signal_domains(algorithm):
+        parser.error(f"{algorithm} 不支持 {args.signal_domain}")
+    resolved.update({key: getattr(args, key) for key in common_params if hasattr(args, key)})
+    if args.row_block is not None:
+        if "row_block" not in resolved:
+            parser.error(f"{algorithm} 不支持 row-block")
+        resolved["row_block"] = args.row_block
+    args.algorithm_options = SimpleNamespace(**resolved)
+    return args
 
 
 
@@ -305,13 +325,16 @@ def numpy_grid(grid) -> np.ndarray:
     return np.asarray(grid, dtype=np.float32)
 
 
-def run_das(input_data, x_grid, z_grid, args, device):
+def run_algorithm(input_data, x_grid, z_grid, args, device):
     sample = input_data.sample
     c = sample.c
-    compute_z = algorithm_depth_grid(z_grid, c, sample.fs, args)
+    options = args.algorithm_options
+    module = import_traditional_algorithm(args.algorithm)
+    compute_z = algorithm_compute_depth_grid(args.algorithm, z_grid, c, sample.fc, sample.fs, options, module)
     beamformer = build_beamformer(
-        DASBeamformerIQ, compute_z, x_grid, sample.n_elem, sample.pitch, c,
-        sample.fc, sample.fs, input_data.t0, sample.angles, args, device,
+        find_beamformer_class(module, args.algorithm), compute_z, x_grid, sample.n_elem, sample.pitch, c,
+        sample.fc, sample.fs, input_data.t0, sample.angles, options, device,
+        method_name=args.algorithm,
     )
     i_out, q_out, elapsed = run_beamformer(
         beamformer,
@@ -332,26 +355,15 @@ def run_das(input_data, x_grid, z_grid, args, device):
         args.tgc_alpha,
         args.signal_domain,
     )
-    mode = configured_depth_subdivisions(vars(args), args.signal_domain)
-    sampling = depth_sampling_metadata(z_grid, compute_z, mode)
-    return validate_db_output(image_db, (len(z_grid), len(x_grid)), "das"), elapsed, sampling
+    mode = algorithm_depth_sampling_mode(args.algorithm, args.signal_domain, vars(options))
+    sampling = depth_sampling_metadata(z_grid, compute_z, mode, has_subdivisions=algorithm_depth_has_subdivisions(
+        args.algorithm, args.signal_domain, mode
+    ))
+    return validate_db_output(image_db, (len(z_grid), len(x_grid)), args.algorithm), elapsed, sampling
 
 
-def das_config(args):
-    return {
-        "algorithm": "das",
-        "signal_domain": args.signal_domain,
-        "select_angles": args.select_angles,
-        "f_number": args.f_number,
-        "dr": args.dr,
-        "dynamic_aperture": args.dynamic_aperture,
-        "window": args.window,
-        "interp": args.interp,
-        "tgc": args.tgc,
-        "tgc_alpha": args.tgc_alpha,
-        "row_block": args.row_block,
-        "aperture_mode": args.aperture_mode,
-    }
+def algorithm_config(args):
+    return {"algorithm": args.algorithm, **vars(args.algorithm_options)}
 
 
 def main(argv=None) -> None:
@@ -431,11 +443,11 @@ def main(argv=None) -> None:
         used_dirs.add(output_dir)
         planned.append((x_grid, z_grid, x_range, z_range, width_mm, depth_mm, output_dir))
     prepare_output_tree(output_root)
-    emit(output_root, "prepare", f"[GRID SWEEP] algorithm=das | cases={len(grids)} | sample={sample_tag} | frame={args.frame}")
+    emit(output_root, "prepare", f"[GRID SWEEP] algorithm={args.algorithm} | cases={len(grids)} | sample={sample_tag} | frame={args.frame}")
     write_json(
         output_root / "run_config.json",
         {
-            "algorithm": "das",
+            "algorithm": args.algorithm,
             "data": str(data_path),
             "source_type": source_label,
             "phantom_mode": sample_meta["phantom_mode"],
@@ -449,7 +461,7 @@ def main(argv=None) -> None:
             "z_ranges_mm": z_ranges,
             "width_pixels": width_counts,
             "depth_pixels": depth_counts,
-            "algorithm_parameters": das_config(args),
+            "algorithm_parameters": algorithm_config(args),
         },
     )
 
@@ -458,7 +470,7 @@ def main(argv=None) -> None:
         grid = grid_metadata(x_grid, z_grid)
         x_mm = x_grid.astype(np.float64) * 1000.0
         z_mm = z_grid.astype(np.float64) * 1000.0
-        image_db, elapsed, sampling = run_das(input_data, x_grid, z_grid, args, device)
+        image_db, elapsed, sampling = run_algorithm(input_data, x_grid, z_grid, args, device)
         output_dir.mkdir()
         figure_dir, data_dir = output_dir / "figures", output_dir / "data"
         figure_dir.mkdir(parents=True, exist_ok=True)
@@ -469,7 +481,7 @@ def main(argv=None) -> None:
             x_grid_mm=x_mm.astype(np.float32),
             z_grid_mm=z_mm.astype(np.float32),
         )
-        run_config = das_config(args) | {
+        run_config = algorithm_config(args) | {
             "data": str(data_path),
             "source_type": source_label,
             "frame": args.frame,

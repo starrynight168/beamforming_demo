@@ -9,10 +9,20 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 import numpy as np
+import h5py
 import yaml
-from algorithms.shared_core.registry import algorithm_depth_sampling_mode
-from algorithms.shared_core.runtime import result_cache_signature, validate_cached_outputs
-from algorithms.shared_core.registry import algorithm_metadata
+from shared_core.h5_metadata import ground_truth_label
+from algorithms.shared_core.registry import (
+    algorithm_depth_sampling_mode,
+    algorithm_metadata,
+)
+from algorithms.shared_core.runtime import (
+    COMMON_PARAMS,
+    merge_common_params,
+    method_parameter_defaults,
+    result_cache_signature,
+    validate_cached_outputs,
+)
 from evaluation.context import load_picmus_context
 from tools.shared.workflow_common import relative_to_root
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode, save_figure
@@ -79,6 +89,11 @@ def build_config(
     ]
     if scope == "global":
         config.setdefault("params", {})[param_name] = value
+        method_params = (config.get("algorithm_params") or {}).get(algorithm)
+        if isinstance(method_params, dict):
+            normalized = param_name.replace("-", "_")
+            for key in [k for k in method_params if k.replace("-", "_") == normalized]:
+                method_params.pop(key, None)
     else:
         config.setdefault("algorithm_params", {}).setdefault(algorithm, {})[
             param_name
@@ -108,7 +123,9 @@ def can_reuse_flat_result(config_path, scene_dir, algorithm):
         return False
     if not isinstance(actual, dict):
         return False
-    expected = dict(config.get("params", {}) or {})
+    method_defaults = method_parameter_defaults(algorithm)
+    defaults = COMMON_PARAMS | method_defaults
+    expected = method_defaults | merge_common_params(config)
     method_params = (config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {}
     expected.update({name.replace("-", "_"): value for name, value in method_params.items()})
     domain = expected.get("signal_domain", actual.get("signal_domain", "iq"))
@@ -129,7 +146,15 @@ def can_reuse_flat_result(config_path, scene_dir, algorithm):
         algorithm,
         method_params,
     )
-    if not all(actual.get(name) == value for name, value in expected.items()):
+    if not all(
+        (
+            actual.get(name, defaults[name])
+            if name in defaults and name not in actual
+            else actual.get(name)
+        )
+        == value
+        for name, value in expected.items()
+    ):
         return False
     try:
         validate_cached_outputs(output_path, h5_path, save_envelope=expected.get("save_envelope", False))
@@ -255,6 +280,7 @@ def save_ablation_overview(rows, out_dir, algorithm, param_name):
     if param_name != "signal_domain" and gt_path.is_file():
         gt_image = np.load(gt_path).astype(np.float32)
     gt_dr = 60.0
+    gt_title = "GT"
     for row in rows:
         if row["status"] != "ok":
             continue
@@ -270,6 +296,11 @@ def save_ablation_overview(rows, out_dir, algorithm, param_name):
             continue
         if gt_image is not None and not images:
             gt_dr = row_dr
+            if config_path.exists():
+                scene = cfg["scenes"][0]
+                domain = (cfg.get("params") or {}).get("signal_domain", "iq")
+                with h5py.File(resolved_project_path(scene["h5_path"], ROOT), "r") as hf:
+                    gt_title = ground_truth_label(hf, domain)
         images.append(np.load(method_path).astype(np.float32))
         titles.append(f"{param_name}={row['value']}")
         display_drs.append(row_dr)
@@ -278,7 +309,7 @@ def save_ablation_overview(rows, out_dir, algorithm, param_name):
         return None
     if gt_image is not None:
         images = [gt_image, *images]
-        titles = ["GT", *titles]
+        titles = [gt_title, *titles]
         display_drs = [gt_dr, *display_drs]
 
     stack = np.stack(images, axis=0)
@@ -350,8 +381,7 @@ def run_ablation_evaluation(
     method_labels = [f"{row['parameter']}={row['value']}" for row in valid_rows]
     metrics_dir = out_dir / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS
-    from shared_core.h5_metadata import rf_envelope_grid
+    from algorithms.shared_core.registry import SUPPORTED_ALGORITHMS, rf_envelope_grid
 
     rf_grids = {alg: grid for alg in SUPPORTED_ALGORITHMS if (grid := rf_envelope_grid(alg)) is not None}
     evaluate_cmd = [

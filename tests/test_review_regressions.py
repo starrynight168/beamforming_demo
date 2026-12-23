@@ -11,14 +11,35 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from algorithms import cmsaw
-from run_one import value_to_cli_args
+from run_one import build_algorithm_cmd, parameter_to_cli_args
 
 
 class ReviewRegressionTests(unittest.TestCase):
+    def test_explicit_common_option_overrides_algorithm_config(self):
+        args = SimpleNamespace(python_exe="python", extra_algorithm_args=[],
+                               common_cli_overrides={"cf_threshold": 0.4})
+        config = {"algorithm_params": {"das": {"cf_threshold": 0.12}}}
+        cmd = build_algorithm_cmd(args, config, {"h5_path": "data/simulation.h5", "sample_idx": 0},
+                                  "das", Path("results"))
+        self.assertEqual([cmd[i + 1] for i, value in enumerate(cmd) if value == "--cf_threshold"],
+                         ["0.12", "0.12", "0.4"])
+
+    def test_fdmas_rejects_unsupported_arat(self):
+        from algorithms.fdmas import FDMASBeamformerIQ
+
+        with self.assertRaisesRegex(ValueError, "ARAT aperture"):
+            FDMASBeamformerIQ(None, None, 1, 1, 1, 1, 1, None, None,
+                              options=SimpleNamespace(aperture_mode="arat"))
+
     def test_algorithm_boolean_false_omits_unsupported_negative_switch(self):
-        self.assertEqual(value_to_cli_args("force_gpu_eigh", False), [])
-        self.assertEqual(value_to_cli_args("fbss", False), ["--no_fbss"])
-        self.assertEqual(value_to_cli_args("force_gpu_eigh", True), ["--force_gpu_eigh"])
+        from algorithms.esbmv import build_parser as build_esbmv_parser
+        from algorithms.mv import build_parser
+
+        parser = build_parser()
+        esbmv_parser = build_esbmv_parser()
+        self.assertEqual(parameter_to_cli_args(esbmv_parser, "force_gpu_eigh", False), [])
+        self.assertEqual(parameter_to_cli_args(parser, "fbss", False), ["--no_fbss"])
+        self.assertEqual(parameter_to_cli_args(esbmv_parser, "force_gpu_eigh", True), ["--force_gpu_eigh"])
 
     def test_cmsaw_resamples_iq_auxiliary_arrays_to_native_depth(self):
         z_grid = np.array([0.0, 1.0, 2.0], dtype=np.float32)

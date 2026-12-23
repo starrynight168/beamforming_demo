@@ -49,6 +49,11 @@ METHOD_COLORS = {
     "GT": "#000000",
     "DAS": "#0057b8",
     "MV": "#8e44ad",
+    "CC-MV": "#2A9D8F",
+    "ESBMV": "#8172B3",
+    "GCF-MV": "#64B5CD",
+    "CMSAW": "#FF7F0E",
+    "F-DMAS": "#C44E52",
 }
 
 RASTER_DPI = 600

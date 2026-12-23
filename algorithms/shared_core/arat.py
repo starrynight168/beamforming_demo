@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 from algorithms.shared_core.beamforming import validate_beamformer_input
+from algorithms.shared_core.registry import validate_aperture_mode_options
 from algorithms.shared_core.geometric import (
     GeometricColumns,
     aligned_pixels,
@@ -107,16 +108,14 @@ def das_pixels(data, counts, opts, device, tensors, reference=None):
 
  
 class AdaptiveAperture:
-    def __init__(self, beamformer_class, z, x, n, pitch, c, fc, fs, t0, angles, options, device, overrides, builder):
+    def __init__(self, beamformer_class, z, x, n, pitch, c, fc, fs, t0, angles, options, device, overrides, builder, strategy):
         from shared_core.validation import resolve_device
 
-        if options.signal_domain != "iq" or options.window != "rect":
-            raise ValueError("ARAT requires IQ and rectangular apertures")
-        if getattr(options, "mv_axis", "rx") != "rx":
-            raise ValueError("ARAT currently supports receive-axis MV only")
+        validate_aperture_mode_options("arat", vars(options))
         if overrides:
             raise ValueError("ARAT does not accept aperture overrides")
         self.beamformer_class = beamformer_class
+        self.strategy = strategy
         self.builder = builder
         self.z, self.x, self.n, self.pitch = z, x, n, pitch
         self.c, self.fc, self.fs, self.t0, self.angles = c, fc, fs, t0, angles
@@ -152,7 +151,7 @@ class AdaptiveAperture:
             counts, _ = coherence_selection(data, nominal, opts.interp, self.device, tensors,
                                             getattr(opts, "cf_threshold", .12))
             self.last_aperture_counts.append(counts)
-            if self.beamformer_class.__name__ == "DASBeamformerIQ":
+            if self.strategy == "das":
                 active, scaled = das_pixels(data, counts, opts, self.device, tensors, reference)
                 output += active if normalization == "active" else scaled if normalization == "nominal" else scaled * reference
             else:
@@ -160,7 +159,10 @@ class AdaptiveAperture:
                 k = torch.as_tensor(counts, device=self.device)
                 starts = torch.round(tensors[0][None, :] / self.pitch + (self.n - k) / 2)
                 self.starts = starts.long().clamp_min(0).minimum(self.n - k).cpu().numpy()
-                i, q = GeometricColumns._receive_mv(self, data.i_data, data.q_data, angles, t0, fs)
-                output += i + 1j * q
+                value, valid_counts = GeometricColumns._receive_mv(
+                    self, data.i_data, data.q_data, angles, t0, fs, return_counts=True,
+                )
+                scale = 1 if normalization == "active" else valid_counts / reference if normalization == "nominal" else valid_counts
+                output += value * scale
         output /= len(selected_angles)
         return output.real.copy(), output.imag.copy()

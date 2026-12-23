@@ -3,6 +3,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
@@ -16,8 +17,15 @@ import numpy as np
 import torch
 
 from algorithms.shared_core.inputs import prepare_beamforming_input
-from algorithms.shared_core.registry import import_traditional_algorithm
-from algorithms.shared_core.runtime import build_beamformer, run_beamformer
+from algorithms.shared_core.registry import (
+    APERTURE_MODES,
+    ARAT_NORMALIZATIONS,
+    SUPPORTED_ALGORITHMS,
+    import_traditional_algorithm,
+    supported_aperture_modes,
+    supported_signal_domains,
+)
+from algorithms.shared_core.runtime import algorithm_source_paths, build_beamformer, merge_common_params, resolve_beamformer_parameters, run_beamformer
 from algorithms.shared_core.registry import find_beamformer_class
 from evaluation.context import load_picmus_context
 from evaluation.metrics import (
@@ -32,11 +40,12 @@ from evaluation.metrics import (
 from shared_core.images import beamformed_image
 from shared_core.geometry import aperture_channel_count, geometric_aperture
 from shared_core.io_utils import sha256_file
+from shared_core.scene_config import load_config
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode
 from tools.shared.run_output import RunOutput
 from tools.shared.workflow_common import STANDARD_SCENE_IDS, load_scenes
 
-MODES = ("discrete", "geometry", "arat")
+MODES = APERTURE_MODES
 WINDOW_MM = 1.8
 
 
@@ -84,14 +93,26 @@ def measure(db, ctx):
 
 def options_for(algorithm, mode, args):
     module = import_traditional_algorithm(algorithm)
-    opts = module.build_parser().parse_args([])
+    config = getattr(args, "experiment_config", {})
+    common = merge_common_params(config)
+    overrides = dict((config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {})
+    overrides.update((config.get("aperture_comparison", {}).get("algorithm_params", {}) or {}).get(algorithm, {}) or {})
+    opts = SimpleNamespace(**resolve_beamformer_parameters(algorithm, common, overrides))
     opts.signal_domain, opts.aperture_mode = "iq", mode
-    opts.dynamic_aperture, opts.f_number, opts.window = True, args.f_number, "rect"
+    opts.dynamic_aperture, opts.window = True, "rect"
+    if args.f_number is not None:
+        opts.f_number = args.f_number
     opts.interp, opts.tgc, opts.tgc_alpha = "cubic", True, .5
-    opts.cf_threshold, opts.arat_normalization = args.cf_threshold, args.arat_normalization
-    if algorithm == "mv":
-        opts.mv_axis, opts.temporal_win, opts.subarray_ratio, opts.mv_dl, opts.fbss = "rx", 3, .25, .01, True
+    if args.cf_threshold is not None:
+        opts.cf_threshold = args.cf_threshold
+    if args.arat_normalization is not None:
+        opts.arat_normalization = args.arat_normalization
     return module, opts
+
+
+def comparison_pairs(algorithms, modes, excluded=()):
+    return [(algorithm, mode) for algorithm in algorithms for mode in modes
+            if mode in supported_aperture_modes(algorithm) and (algorithm, mode) not in excluded]
 
 
 def reconstruct(algorithm, mode, data, module, opts, device):
@@ -101,13 +122,18 @@ def reconstruct(algorithm, mode, data, module, opts, device):
         torch.cuda.synchronize(device)
     start = time.perf_counter()
     bf = build_beamformer(cls, s.z_grid, s.x_grid, s.n_elem, s.pitch, s.c, s.fc, s.fs,
-                          data.t0, s.angles, opts, device)
+                          data.t0, s.angles, opts, device, method_name=algorithm)
     i, q, _ = run_beamformer(bf, data.i_data, data.q_data, data.selected_angles, data.t0, s.fs, device)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     elapsed = time.perf_counter() - start
     if mode == "arat":
-        counts = np.mean(bf.last_aperture_counts, axis=0)
+        aperture_counts = getattr(bf, "last_aperture_counts", None)
+        if aperture_counts is None:
+            aperture_counts = getattr(getattr(bf, "beamformer", None), "last_aperture_counts", None)
+        if aperture_counts is None:
+            raise ValueError(f"{algorithm} does not provide ARAT aperture counts")
+        counts = np.mean(aperture_counts, axis=0)
     elif mode == "geometry":
         counts, _, _ = geometric_aperture(s.x_grid, s.z_grid, s.pitch, s.n_elem, opts.f_number)
     else:
@@ -136,18 +162,29 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     p.add_argument("--scenes", nargs="+", choices=STANDARD_SCENE_IDS, default=STANDARD_SCENE_IDS)
-    p.add_argument("--algorithms", nargs="+", choices=("das", "mv"), default=("das", "mv"))
-    p.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+    p.add_argument("--algorithms", nargs="+", choices=SUPPORTED_ALGORITHMS)
+    p.add_argument("--modes", nargs="+", choices=MODES)
     p.add_argument("--include-arat-mv", action="store_true")
-    p.add_argument("--f-number", type=float, default=1.5)
-    p.add_argument("--cf-threshold", type=float, default=.12)
-    p.add_argument("--arat-normalization", choices=("sum", "nominal", "active"), default="nominal")
+    p.add_argument("--f-number", type=float)
+    p.add_argument("--cf-threshold", type=float)
+    p.add_argument("--arat-normalization", choices=ARAT_NORMALIZATIONS)
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p.add_argument("--output-dir", type=Path)
     args = p.parse_args()
-    if args.f_number <= 0 or not 0 <= args.cf_threshold <= 1 or args.warmup < 0 or args.repeats < 1:
+    args.experiment_config = load_config(args.config)
+    settings = args.experiment_config.get("aperture_comparison", {}) or {}
+    args.algorithms = args.algorithms or settings.get("algorithms", ["das", "mv"])
+    args.modes = args.modes or settings.get("modes", list(MODES))
+    if not set(args.algorithms) <= set(SUPPORTED_ALGORITHMS) or not set(args.modes) <= set(MODES):
+        p.error("Invalid aperture comparison algorithms or modes")
+    unsupported = [algorithm for algorithm in args.algorithms if "iq" not in supported_signal_domains(algorithm)]
+    if unsupported:
+        p.error(f"Algorithms do not support IQ: {unsupported}")
+    if ((args.f_number is not None and args.f_number <= 0)
+            or (args.cf_threshold is not None and not 0 <= args.cf_threshold <= 1)
+            or args.warmup < 0 or args.repeats < 1):
         p.error("Invalid F, CF threshold or repeat count")
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -157,7 +194,10 @@ def main():
     output = RunOutput("compare_apertures", output_dir)
     if (output.root / "run_config.json").exists():
         p.error("Choose a fresh output directory")
-    pairs = [(a, m) for a in args.algorithms for m in args.modes if (a, m) != ("mv", "arat") or args.include_arat_mv]
+    excluded = {tuple(pair) for pair in settings.get("excluded_pairs", [["mv", "arat"]])}
+    if args.include_arat_mv:
+        excluded.discard(("mv", "arat"))
+    pairs = comparison_pairs(args.algorithms, args.modes, excluded)
     if not pairs:
         p.error("No methods selected")
     output.config(dict(args=vars(args), scenes=scenes, pairs=pairs, device=str(device),
@@ -168,7 +208,9 @@ def main():
                            "shared_core/depth_grid.py",
                            "shared_core/images.py",
                            "algorithms/shared_core/arat.py",
-                           "algorithms/shared_core/beamforming.py", "algorithms/das.py", "algorithms/mv.py")},
+                           "algorithms/shared_core/beamforming.py")}
+                       | {str(path.relative_to(ROOT)): sha256_file(path)
+                          for algorithm in args.algorithms for path in algorithm_source_paths(algorithm)},
                        h5_sha256={str(s["h5_path"]): sha256_file(s["h5_path"]) for s in scenes}))
     apply_style(DIAGNOSTIC)
     rows, trials = [], []

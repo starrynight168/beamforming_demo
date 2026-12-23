@@ -51,6 +51,7 @@ ALGORITHM_METADATA = {
     "display_name": "DAS",
     "description": "DAS:最基础、最快,适合入门观察",
     "supports_depth_subdivisions": True,
+    "supported_aperture_modes": ("discrete", "geometry", "arat"),
 }
 
 METHOD_NAME = "das"
@@ -59,7 +60,7 @@ METHOD_NAME = "das"
 
 
 class DASBeamformerIQ:
-    arat_supported = True
+    arat_strategy = "das"
     """Represent DASBeamformerIQ."""
 
     def __init__(self, z_grid, x_grid, n_elem, pitch, c, fc, fs, _t0_all, angles_rad, options=None, device=None):

@@ -54,6 +54,7 @@ def _sample_vectors(sample, pixels, seed, f_number, device):
     active = (channel_idx >= start[:, None]) & (channel_idx < (start + aperture)[:, None])
     result_i = torch.zeros((sample.angles.size, pixels, channels), dtype=torch.float32, device=device)
     result_q = torch.zeros_like(result_i)
+    valid_active = torch.zeros_like(result_i, dtype=torch.bool)
     with torch.no_grad():
         for angle_idx, angle in enumerate(sample.angles):
             tx_dist = plane_wave_distance(xp, depth, float(np.cos(angle)), float(np.sin(angle)))
@@ -70,11 +71,15 @@ def _sample_vectors(sample, pixels, seed, f_number, device):
                 raise ValueError(f"不支持的 signal_domain: {sample.signal_domain}")
             result_i[angle_idx] = i_val * valid
             result_q[angle_idx] = q_val * valid
-    return result_i, result_q, active
+            valid_active[angle_idx] = active & valid
+    return result_i, result_q, valid_active
 
 
 def _normalize(i_data, q_data, mask, method, epsilon):
-    weights = mask.to(i_data.dtype).unsqueeze(0).expand_as(i_data)
+    active = mask.bool().expand_as(i_data)
+    if not active.any():
+        raise ValueError("No valid aperture samples for normalization")
+    weights = active.to(i_data.dtype)
     i_data, q_data = i_data * weights, q_data * weights
     count = weights.sum(-1, keepdim=True).clamp_min(1)
     regularized = torch.zeros_like(count, dtype=torch.bool)
@@ -109,7 +114,7 @@ def _normalize(i_data, q_data, mask, method, epsilon):
         covariance = torch.stack((cii, ciq, ciq, cqq), dim=-1).reshape(*cii.shape, 2, 2)
         eigenvalues, vectors = torch.linalg.eigh(covariance)
         floor = (eigenvalues[..., -1:] * epsilon).clamp_min(1e-12)
-        regularized = eigenvalues[..., :1] < floor
+        regularized = (eigenvalues[..., :1] < floor) & active.any(-1, keepdim=True)
         eigenvalues = torch.maximum(eigenvalues, floor)
         inverse = (vectors * eigenvalues.rsqrt().unsqueeze(-2)) @ vectors.transpose(-1, -2)
         forward = (vectors * eigenvalues.sqrt().unsqueeze(-2)) @ vectors.transpose(-1, -2)
@@ -123,7 +128,6 @@ def _normalize(i_data, q_data, mask, method, epsilon):
 
     else:
         raise ValueError(f"Unknown normalization: {method}")
-    active = mask.unsqueeze(0).expand_as(i_data)
     n_count = active.sum(-1, keepdim=True).clamp_min(1)
     w = active.to(i_data.dtype)
     mean_i = (ni * w).sum(-1, keepdim=True) / n_count
@@ -145,7 +149,7 @@ def _normalize(i_data, q_data, mask, method, epsilon):
     underflow = int((((ni != 0) & (fi == 0)) | ((nq != 0) & (fq == 0)))[active].sum().item())
     return {
         "method": method,
-        "vectors": int(mask.shape[0] * i_data.shape[0]),
+        "vectors": int(active.any(-1).sum().item()),
         "components": int(values.numel()),
         "input_energy": energy,
         "roundtrip_f32_error_energy": err32,

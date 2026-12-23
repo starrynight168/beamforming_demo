@@ -371,8 +371,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             h5_path = Path(directory) / "input.h5"
             h5_path.write_bytes(b"input")
             path_open = Path.open
-            for method, source in (("das", "arat.py"), ("mv", "arat.py"),
-                                   ("arat_das", "arat.py"), ("arat_das", "das.py")):
+            for method, source in (("das", "arat.py"), ("mv", "arat.py")):
                 before = result_cache_signature(h5_path, method, {"aperture_mode": "arat"})
 
                 def changed(path, *args, **kwargs):
@@ -1103,7 +1102,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 patch.object(grid_tool, "inspect_h5", return_value={"n": 1}),
                 patch.object(grid_tool, "read_sample_meta", return_value={"phantom_source": "in_vivo"}),
                 patch.object(grid_tool, "prepare_beamforming_input", return_value=data),
-                patch.object(grid_tool, "run_das") as run,
+                patch.object(grid_tool, "run_algorithm") as run,
                 self.assertRaisesRegex(FileExistsError, "网格输出目录冲突"),
             ):
                 grid_tool.main(["--data", str(sample), "--output-dir", str(output), "--device", "cpu",
@@ -1126,7 +1125,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 patch.object(grid_tool, "inspect_h5", return_value={"n": 1}),
                 patch.object(grid_tool, "read_sample_meta", return_value={"phantom_source": "in_vivo", "phantom_mode": "in_vivo"}),
                 patch.object(grid_tool, "prepare_beamforming_input", return_value=data),
-                patch.object(grid_tool, "run_das", side_effect=RuntimeError("reconstruction failed")) as run,
+                patch.object(grid_tool, "run_algorithm", side_effect=RuntimeError("reconstruction failed")) as run,
             ):
                 for _ in range(2):
                     with self.assertRaisesRegex(RuntimeError, "reconstruction failed"):

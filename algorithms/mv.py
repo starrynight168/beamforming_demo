@@ -79,6 +79,7 @@ ALGORITHM_METADATA = {
     "display_name": "MV",
     "description": "MV:自适应波束合成,速度较慢",
     "supports_depth_subdivisions": True,
+    "supported_aperture_modes": ("discrete", "geometry", "arat"),
 }
 
 METHOD_NAME = "mv"
@@ -88,7 +89,7 @@ _JOINT_SNAPSHOT_TARGET_BYTES = 64 * 1024**2
 
 
 class RowDynamicMVBeamformerIQ:
-    arat_supported = True
+    arat_strategy = "mv"
     geometric_column_fallback = True
     """标准 MV + FBSS 自适应波束形成器.
 

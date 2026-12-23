@@ -55,6 +55,7 @@ ALGORITHM_METADATA = {
     "display_name": "GCF-MV",
     "description": "GCF-MV:带相干因子的 MV",
     "supports_depth_subdivisions": True,
+    "supported_aperture_modes": ("discrete", "geometry", "arat"),
     "project_sources": ("algorithms/mv.py",),
 }
 
@@ -64,6 +65,7 @@ METHOD_NAME = "gcfmv"
 
 
 class RowDynamicMVBeamformerIQ(mv.RowDynamicMVBeamformerIQ):
+    arat_strategy = "mv"
     normalize_covariance = True
 
     def get_options(self):

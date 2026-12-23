@@ -55,8 +55,10 @@ ALGORITHM_METADATA = {
     "display_name": "F-DMAS",
     "description": "F-DMAS:非线性延迟乘加方法",
     "supports_depth_subdivisions": True,
+    "supported_aperture_modes": ("discrete", "geometry"),
     "rf_depth_grid_hook": "fdmas_depth_grid",
     "rf_depth_sampling": "fdmas_filter",
+    "rf_envelope_depth_grid": "fdmas_filter",
     "rf_depth_has_subdivisions": False,
     "rf_signal_native_grid": False,
 }
@@ -74,6 +76,8 @@ class FDMASBeamformerIQ:
         """Initialize the instance."""
         self.device = resolve_device(device)
         self.options = options if options is not None else build_parser().parse_args([])
+        if getattr(self.options, "aperture_mode", "discrete") == "arat":
+            raise ValueError("ARAT aperture is supported by DAS and receive-axis MV variants")
         self.signal_domain = self.options.signal_domain
         self.height, self.width, self.N = len(z_grid), len(x_grid), n_elem
         self.x_grid = torch.from_numpy(x_grid).float().to(self.device)
@@ -266,11 +270,6 @@ def main(argv=None):
         module=sys.modules[__name__],
         method_name=METHOD_NAME,
         beamformer_class=FDMASBeamformerIQ,
-        depth_grid_fn=lambda z_grid, c, fc, fs, args, default_fn: (
-            fdmas_depth_grid(z_grid, c, fc, fs, args.signal_domain)
-            if args.signal_domain == "rf"
-            else default_fn(z_grid, c, fs, args)
-        ),
         parameters_fn=lambda args, sample, compute_z: [
             *([("rf_output_depth_sampling", f"{sample.c / (2.0 * np.diff(compute_z).mean()) / 1e6:.3f} MHz")] if args.signal_domain == "rf" else []),
             ("f_number", args.f_number),

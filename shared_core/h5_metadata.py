@@ -161,12 +161,12 @@ def target_label(config, domain, algorithm):
     generation = config["generation"]
     entry = generation["reference_targets"]["domain_targets"][domain][algorithm]
     source_domain = entry.get("source_domain", domain)
-    name = config.get("algorithm_labels", {}).get(algorithm, algorithm.upper())
     if entry.get("kind") == "image_reference":
-        return f"{name} ({source_domain.upper()})"
+        return f"GT ({source_domain.upper()})"
+    name = config.get("algorithm_labels", {}).get(algorithm, algorithm.upper())
     angles = entry.get("angles")
     if angles is None:
-        return f"{name} ({domain.upper()})"
+        return f"GT ({name}, {domain.upper()})"
     source = generation["input_iq"]
     if "indices" in angles:
         indices = decode_compact_sequence(angles["indices"])
@@ -178,8 +178,13 @@ def target_label(config, domain, algorithm):
         raise ValueError("Target angles must declare indices or select input/all")
     if len(indices) == 1:
         angle = np.rad2deg(decode_compact_sequence(source["all_steering_angles_rad"])[int(indices[0])])
-        return f"{name} ({domain.upper()}, 1 angle, {angle:g}°)"
-    return f"{name} ({domain.upper()}, {len(indices)} angles compounded)"
+        return f"GT ({name}, {domain.upper()}, {angle:g}°)"
+    return f"GT ({name}, {domain.upper()}, {len(indices)} angles)"
+
+
+def ground_truth_label(hf, domain):
+    config = embedded_config(hf)
+    return target_label(config, domain, config["generation"]["ground_truth"]["algorithm"])
 
 
 def compact_sequence_config(values):
@@ -229,13 +234,6 @@ def compact_sequence_config(values):
 
 
 RF_ENVELOPE_OPERATION = "beamformed RF envelope with symmetric depth-Hilbert zero-padding on an evenly spaced axis and linear resampling to z_grid"
-
-
-RF_ENVELOPE_DEPTH_GRIDS = {"fdmas": "fdmas_filter"}
-
-
-def rf_envelope_grid(algorithm):
-    return RF_ENVELOPE_DEPTH_GRIDS.get(algorithm)
 
 
 def rf_envelope_metadata(algorithm, subdivisions=RF_IMAGING_GRID_SUBDIVISIONS, *, depth_grid=None):

@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from algorithms.shared_core.registry import available_aperture_modes, supported_aperture_modes
+from algorithms.shared_core.runtime import is_integer_param, method_parameter_defaults, parameter_specs, validate_parameter_value
 from tools.shared.ablation import build_config, collect_ablation_individual_images, flatten_ablation_result, preserve_ground_truth, run_ablation_evaluation, run_one, save_ablation_overview, save_config, validate_available_signal_domains, value_scene_id, write_summary
 from tools.shared.workflow_common import CATEGORICAL_PARAM_CHOICES, ALGORITHMS, choose_h5, choose_sample, load_base_config, print_title, relative_to_root, run_steps, sample_can_be_evaluated
 from tools.shared.interactive import ExitCommandError, ask_choice, ask_text, ask_yes_no
@@ -27,6 +29,9 @@ GLOBAL_PARAM_DESCRIPTIONS = {
     "f_number": "动态孔径参数。越小孔径越大,分辨率可能更好但旁瓣更重;越大更平滑但可能变糊。",
     "dr": "显示动态范围。只影响显示/指标使用的 dB 范围,不改变算法物理过程。",
     "dynamic_aperture": "是否启用动态孔径。关闭后 f_number 基本没有意义。",
+    "aperture_mode": "接收孔径模式。discrete 为离散通道孔径;geometry 为连续几何孔径;arat 为相干因子自适应接收孔径。",
+    "cf_threshold": "ARAT 相干因子阈值,范围 [0, 1]。决定激活孔径的相干性下限。",
+    "arat_normalization": "ARAT 孔径归一化方式:nominal 按标称孔径归一化,active 按激活孔径归一化,sum 直接求和。",
     "tgc": "是否启用深度增益补偿。关闭后深部通常更暗。",
     "tgc_alpha": "TGC 强度。只在 tgc=true 时有意义。",
     "window": "孔径窗函数。rect 锐但旁瓣明显;hann 平滑干净;tukey 折中。",
@@ -34,7 +39,9 @@ GLOBAL_PARAM_DESCRIPTIONS = {
 }
 
 ALGORITHM_PARAM_DESCRIPTIONS = {
-    "aperture_mode": "DAS 接收孔径模式。discrete 为与 MV 一致的离散通道孔径;geometry 为 DAS 专用的连续几何孔径。",
+    "aperture_mode": "接收孔径模式。discrete 为离散通道孔径;geometry 为连续几何孔径;arat 为相干因子自适应接收孔径。",
+    "cf_threshold": "ARAT 相干因子阈值,范围 [0, 1]。决定激活孔径的相干性下限。",
+    "arat_normalization": "ARAT 孔径归一化方式:nominal 按标称孔径归一化,active 按激活孔径归一化,sum 直接求和。",
     "mv_dl": "MV 对角加载。增大通常更稳定,但可能牺牲分辨率。",
     "fbss": "是否启用前后向空间平滑。通常提升稳健性。",
     "subarray_ratio": "子阵长度比例。越大孔径越大,分辨率/稳定性会变化。",
@@ -120,7 +127,23 @@ def numeric_range_values(integer=False):
 
 
 
-def validate_values(param_name, default_value, values):
+def _param_choices(param_name, algorithm=None, config=None):
+    if param_name == "aperture_mode" and algorithm is not None:
+        if config is None:
+            return supported_aperture_modes(algorithm)
+        params = {
+            **method_parameter_defaults(algorithm), **(config.get("params", {}) or {}),
+            **((config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {}),
+        }
+        return available_aperture_modes(algorithm, params)
+    if algorithm is not None:
+        spec = parameter_specs(algorithm).get(param_name)
+        if spec is not None and spec["choices"] is not None:
+            return spec["choices"]
+    return CATEGORICAL_PARAM_CHOICES.get(param_name)
+
+
+def validate_values(param_name, default_value, values, algorithm=None):
     """Validate values."""
 
     def reject_duplicates(values):
@@ -136,13 +159,14 @@ def validate_values(param_name, default_value, values):
             raise ValueError("取值列表不能包含重复值。")
         return values
 
-    if param_name in CATEGORICAL_PARAM_CHOICES:
-        allowed = set(CATEGORICAL_PARAM_CHOICES[param_name])
+    choices = _param_choices(param_name, algorithm)
+    if choices is not None:
+        allowed = set(choices)
         normalized = [str(value).lower() for value in values]
         bad = [value for value in normalized if value not in allowed]
         if bad:
             raise ValueError(
-                f"{param_name} 只能从 {', '.join(CATEGORICAL_PARAM_CHOICES[param_name])} 里选。",
+                f"{param_name} 只能从 {', '.join(str(c) for c in choices)} 里选。",
             )
         return reject_duplicates(normalized)
 
@@ -168,6 +192,10 @@ def validate_values(param_name, default_value, values):
         if not all(isinstance(value, bool) for value in values):
             raise ValueError("这个参数是开关量,只能填 true/false 或 是/否。")
         return reject_duplicates(values)
+
+    if algorithm is not None and param_name in parameter_specs(algorithm):
+        validated = [validate_parameter_value(algorithm, param_name, value) for value in values]
+        return reject_duplicates(validated)
 
     if param_name == "tx_subarray_ratio" and not all(
         isinstance(value, (int, float))
@@ -202,7 +230,7 @@ def validate_values(param_name, default_value, values):
             0 < float(value) <= 1 for value in values
         ):
             raise ValueError("subarray_ratio 必须位于 (0,1]。")
-        if param_name in {"eig_threshold", "delta_max"} and not all(
+        if param_name in {"eig_threshold", "delta_max", "cf_threshold"} and not all(
             0 <= float(value) <= 1 for value in values
         ):
             raise ValueError(f"{param_name} 必须位于 [0,1]。")
@@ -237,16 +265,31 @@ def validate_values(param_name, default_value, values):
 
 def available_params(config, algorithm):
     """Execute available params."""
+    specs = parameter_specs(algorithm)
     params = []
+    seen = set()
     for name, value in (config.get("params", {}) or {}).items():
         if name == "depth_subdivisions_by_domain":
             continue
-        params.append(("global", name, value, GLOBAL_PARAM_DESCRIPTIONS.get(name, "")))
-    method_params = (config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {}
+        if name == "aperture_mode" and len(supported_aperture_modes(algorithm)) <= 1:
+            continue
+        desc = GLOBAL_PARAM_DESCRIPTIONS.get(name) or (specs[name]["help"] if name in specs else "")
+        params.append(("global", name, value, desc))
+        seen.add(name)
+    configured = ((config.get("algorithm_params", {}) or {}).get(algorithm, {}) or {})
+    method_params = {**method_parameter_defaults(algorithm), **configured}
     for name, value in method_params.items():
-        params.append(
-            ("algorithm", name, value, ALGORITHM_PARAM_DESCRIPTIONS.get(name, "")),
-        )
+        if name in seen and name not in configured:
+            continue
+        desc = ALGORITHM_PARAM_DESCRIPTIONS.get(name) or (specs[name]["help"] if name in specs else "")
+        params.append(("algorithm", name, value, desc))
+        seen.add(name)
+    mode = method_params.get("aperture_mode", (config.get("params", {}) or {}).get("aperture_mode", "discrete"))
+    if mode == "arat":
+        for name in ("cf_threshold", "arat_normalization"):
+            if name not in seen and name in specs:
+                desc = ALGORITHM_PARAM_DESCRIPTIONS.get(name) or specs[name]["help"]
+                params.append(("algorithm", name, specs[name]["default"], desc))
     return params
 
 
@@ -274,19 +317,20 @@ def choose_param(config, algorithm):
     return ask_choice("请选择只消融一个参数", options, default_index=0)
 
 
-def choose_values(param_name, default_value):
+def choose_values(param_name, default_value, algorithm=None, config=None):
     """Execute choose values."""
+    choices = _param_choices(param_name, algorithm, config=config)
     if param_name == "aperture_mode":
-        values = list(CATEGORICAL_PARAM_CHOICES[param_name])
+        values = list(choices or CATEGORICAL_PARAM_CHOICES[param_name])
         print(f"\n{param_name} 是固定枚举参数,将比较:{', '.join(values)}")
         return values
 
     if param_name == "select_angles":
         print("\nselect_angles 示例:center,all,1,3,11")
         print("注意:如果你想扫 1.2、1.5 这种小数,请返回上一步选择 f_number。")
-    elif param_name in CATEGORICAL_PARAM_CHOICES:
+    elif choices is not None:
         print(
-            f"\n{param_name} 可选值:{', '.join(CATEGORICAL_PARAM_CHOICES[param_name])}",
+            f"\n{param_name} 可选值:{', '.join(str(c) for c in choices)}",
         )
     if isinstance(default_value, bool):
         default_values = [True, False]
@@ -296,7 +340,7 @@ def choose_values(param_name, default_value):
 
     list_only = (
         param_name == "select_angles"
-        or param_name in CATEGORICAL_PARAM_CHOICES
+        or choices is not None
         or isinstance(default_value, bool)
     )
     while True:
@@ -315,16 +359,9 @@ def choose_values(param_name, default_value):
         try:
             if mode == "range":
                 integer = (
-                    param_name
-                    in {
-                        "temporal_win",
-                        "num_eig",
-                        "gcf_low_bins",
-                        "gcf_tx_low_bins",
-                        "min_subarray_len",
-                    }
-                    or isinstance(default_value, int)
-                    and not isinstance(default_value, bool)
+                    is_integer_param(algorithm, param_name)
+                    if algorithm is not None
+                    else isinstance(default_value, int) and not isinstance(default_value, bool)
                 )
                 values = numeric_range_values(integer=integer)
             else:
@@ -333,7 +370,7 @@ def choose_values(param_name, default_value):
             if len(values) < 2:
                 print("消融至少需要两个取值,请重新输入。")
                 continue
-            return validate_values(param_name, default_value, values)
+            return validate_values(param_name, default_value, values, algorithm=algorithm)
         except ValueError as exc:
             print(f"取值不合法:{exc}")
 
@@ -426,7 +463,9 @@ def main():
 
     def step_values():
         """Execute step values."""
-        state["values"] = choose_values(state["param_name"], state["default_value"])
+        state["values"] = choose_values(
+            state["param_name"], state["default_value"], algorithm=state["algorithm"], config=state["config"],
+        )
         if state["param_name"] == "signal_domain":
             validate_available_signal_domains(
                 state["values"], state["h5_info"]["domains"]

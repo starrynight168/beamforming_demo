@@ -19,6 +19,7 @@ ALGORITHM_METADATA = {
     "display_name": "CC-MV",
     "description": "CC-MV:全配对子阵交叉协方差的 MV",
     "supports_depth_subdivisions": True,
+    "supported_aperture_modes": ("discrete", "geometry", "arat"),
     "project_sources": ("algorithms/mv.py",),
 }
 
@@ -66,6 +67,7 @@ def cross_subarray_covariance(
 
 
 class RowDynamicCCMVBeamformerIQ(mv.RowDynamicMVBeamformerIQ):
+    arat_strategy = "mv"
     def __init__(
         self, z_grid, x_grid, n_elem, pitch, c, fc, fs, _t0_all, angles_rad,
         mv_dl=0.1, fbss=True, subarray_ratio=0.5, temporal_win=1, options=None,

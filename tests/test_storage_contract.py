@@ -65,14 +65,14 @@ class StorageContractTests(unittest.TestCase):
                         "encoding": "arithmetic_sequence", "start": 0, "step": 1, "count": count}}},
                 }}},
             }}
-            self.assertEqual(target_label(config, "iq", "mv"), "MV (IQ, 1 angle, 0°)")
-            self.assertEqual(target_label(config, "iq", "das"), f"DAS (IQ, {count} angles compounded)")
+            self.assertEqual(target_label(config, "iq", "mv"), "GT (MV, IQ, 0°)")
+            self.assertEqual(target_label(config, "iq", "das"), f"GT (DAS, IQ, {count} angles)")
 
     def test_reference_title_uses_source_domain_without_guessing_angle_count(self):
         config = {"generation": {"reference_targets": {"domain_targets": {
             "rf": {"reference": {"kind": "image_reference", "source_domain": "iq"}},
         }}}}
-        self.assertEqual(target_label(config, "rf", "reference"), "REFERENCE (IQ)")
+        self.assertEqual(target_label(config, "rf", "reference"), "GT (IQ)")
 
     def test_declared_all_or_input_angles_do_not_require_repeated_indices(self):
         config = {"generation": {
@@ -82,8 +82,8 @@ class StorageContractTests(unittest.TestCase):
                 "das": {"angles": {"selection": "all"}},
             }}},
         }}
-        self.assertEqual(target_label(config, "iq", "mv"), "MV (IQ, 1 angle, 0°)")
-        self.assertEqual(target_label(config, "iq", "das"), "DAS (IQ, 3 angles compounded)")
+        self.assertEqual(target_label(config, "iq", "mv"), "GT (MV, IQ, 0°)")
+        self.assertEqual(target_label(config, "iq", "das"), "GT (DAS, IQ, 3 angles)")
 
 if __name__ == "__main__":
     unittest.main()

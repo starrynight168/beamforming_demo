@@ -616,7 +616,9 @@ class BeamformerRegressionTests(unittest.TestCase):
 
     def test_template_requires_an_explicit_algorithm_implementation(self):
         with self.assertRaises(NotImplementedError):
-            template_algorithm.beamform(None, argparse.Namespace())
+            template_algorithm.TemplateBeamformerIQ(
+                None, None, 0, 0.0, 0.0, 0.0, 0.0, None, None, options=argparse.Namespace(),
+            )
 
     def test_rf_mv_cli_uses_overridden_sound_speed_for_depth_grid_and_metadata(self):
         z = np.arange(1.0, 6.0, dtype=np.float32)

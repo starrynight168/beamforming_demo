@@ -1,4 +1,4 @@
-"""Compare signal-domain, interpolation, and depth-grid MV outputs."""
+"""Compare signal-domain, interpolation, and depth-grid beamforming outputs."""
 
 import argparse
 import gc
@@ -15,12 +15,16 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from algorithms.mv import RowDynamicMVBeamformerIQ
+from algorithms.shared_core.registry import (
+    SUPPORTED_ALGORITHMS, algorithm_metadata, find_beamformer_class,
+    import_traditional_algorithm, supported_signal_domains,
+)
 from shared_core.interpolation import INTERP_CHOICES
 from shared_core.depth_grid import beamforming_depth_grid, depth_sampling_metadata, subdivide_depth_grid
 from shared_core.images import beamformed_envelope
 from algorithms.shared_core.runtime import build_beamformer, resolve_beamformer_parameters, run_beamformer
 from shared_core.h5_metadata import embedded_config
+from shared_core.scene_config import load_config
 from shared_core.data import load_input_from_h5
 from shared_core.depth_grid import format_depth_sampling, format_grid, grid_metadata
 from shared_core.h5_metadata import require_h5_schema
@@ -104,7 +108,9 @@ def parse_depth_range(value):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="扫描信号域、插值和深度网格密度的 MV 包络差异。")
+    parser = argparse.ArgumentParser(description="扫描信号域、插值和深度网格密度的包络差异。")
+    parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    parser.add_argument("--algorithm", choices=SUPPORTED_ALGORITHMS)
     parser.add_argument("--h5-path", type=Path)
     parser.add_argument("--sample-idx", type=int)
     parser.add_argument("--domains", type=parse_domains)
@@ -141,14 +147,16 @@ def interactive_args(args):
     if args.sample_idx is None:
         args.sample_idx = sample_input(args.h5_path)
     if args.domains is None:
+        domains = supported_signal_domains(args.algorithm)
+        options = [(tuple(domain for domain in DEFAULT_DOMAINS if domain in domains), "全部支持的信号域（默认）")]
+        for subset, label in (
+            (("iq", "rf"), "IQ、实 RF"), (("iq", "analytic_rf"), "IQ、解析 RF"), (("iq",), "仅 IQ 网格对比"),
+        ):
+            if set(subset) <= set(domains) and subset not in [value for value, _ in options]:
+                options.append((subset, label))
         args.domains = choice(
             "信号域",
-            [
-                (DEFAULT_DOMAINS, "IQ、实 RF、解析 RF（默认）"),
-                (("iq", "rf"), "IQ、实 RF"),
-                (("iq", "analytic_rf"), "IQ、解析 RF"),
-                (("iq",), "仅 IQ 网格对比"),
-            ],
+            options,
         )
     if args.interps is None:
         if choice("插值设置", [(False, "采用 H5 各信号域默认插值"), (True, "统一扫描插值方法")]):
@@ -157,7 +165,7 @@ def interactive_args(args):
         args.factors = _ask_parsed("内部深度倍率（支持 auto）", parse_factors, "1,2,3,4,auto")
     args.iq_reference = choice(
         "IQ 参考图来源",
-        [("recompute", "调用公共 MV 代码重算（默认）"), ("cached", "使用 H5 已保存的 mv_iq_env")],
+        [("recompute", "使用所选算法重算（默认）"), ("cached", "使用 H5 已保存的 IQ 包络")],
     )
     if args.x_mm is None:
         args.x_mm = number("曲线横向位置 x（mm）", 11.91, float)
@@ -181,7 +189,7 @@ def domain_input(hf, domain, sample_idx):
     )
 
 
-def read_settings(hf):
+def read_settings(hf, algorithm="mv"):
     config = embedded_config(hf)
     generation = config.get("generation", {})
     reconstruction_config = generation.get("reconstruction_config")
@@ -195,22 +203,31 @@ def read_settings(hf):
     interpolation = reconstruction["interp_by_domain"]
     if not isinstance(interpolation, dict) or any(domain not in interpolation for domain in ("rf", "analytic_rf", "iq")):
         raise ValueError("H5 重建配置必须声明所有信号域插值")
-    algorithm_params = reconstruction_config.get("algorithm_params", {}).get("mv", {}) or {}
+    algorithm_params = reconstruction_config.get("algorithm_params", {}).get(algorithm, {}) or {}
     settings = {key: reconstruction[key] for key in required}
+    settings.update({key: reconstruction[key] for key in (
+        "aperture_mode", "cf_threshold", "arat_normalization", "row_block", "force_gpu_eigh",
+        "depth_subdivisions_by_domain",
+    ) if key in reconstruction})
+    settings.update({key: value for key, value in algorithm_params.items()
+                     if key in settings and key != "interp_by_domain"})
+    settings["algorithm"] = algorithm
     settings["algorithm_params"] = dict(algorithm_params)
     return settings, config
 
 
-def build_mv(domain, z_grid, x_grid, geometry, data, settings, device):
+def build_algorithm(domain, z_grid, x_grid, geometry, data, settings, device):
     real, imag, fs, angles, starts = data
     params = dict(settings)
+    algorithm = params.pop("algorithm")
+    module = import_traditional_algorithm(algorithm)
     algorithm_params = dict(params.pop("algorithm_params"))
     params["signal_domain"] = domain
     options = SimpleNamespace(**resolve_beamformer_parameters(
-        "mv", params, algorithm_params | {"signal_domain": domain}
+        algorithm, params, algorithm_params | {"signal_domain": domain}
     ))
     beamformer = build_beamformer(
-        RowDynamicMVBeamformerIQ,
+        find_beamformer_class(module, algorithm),
         z_grid,
         x_grid,
         geometry["channels"],
@@ -222,6 +239,7 @@ def build_mv(domain, z_grid, x_grid, geometry, data, settings, device):
         angles,
         options,
         device,
+        method_name=algorithm,
     )
     return run_beamformer(beamformer, real, imag, angles, starts, fs, device)
 
@@ -277,13 +295,13 @@ def run_comparison(args):
             "c": scalar(hf["c"]),
             "fc": scalar(hf["fc"]),
         }
-        settings, embedded = read_settings(hf)
+        settings, embedded = read_settings(hf, args.algorithm)
         domain_inputs = {
             domain: domain_input(hf, domain, args.sample_idx)
             for domain in args.domains
         }
         targets = embedded.get("generation", {}).get("reference_targets", {}).get("domain_targets", {})
-        iq_reference = targets.get("iq", {}).get("mv", {})
+        iq_reference = targets.get("iq", {}).get(args.algorithm, {})
         iq_reference_interp = iq_reference.get(
             "interpolation",
             settings["algorithm_params"].get("interp", settings["interp_by_domain"]["iq"]),
@@ -295,13 +313,14 @@ def run_comparison(args):
         iq_sampling = iq_reference.get("depth_sampling") or {}
         iq_reference_rows = iq_sampling.get("beamforming_depth_rows")
         if args.iq_reference == "cached":
-            if "mv_iq_env" not in hf:
-                raise ValueError("选择了 H5 缓存 IQ 参考，但文件没有 mv_iq_env")
-            cached = np.asarray(hf["mv_iq_env"][args.sample_idx], dtype=np.float32)
+            envelope_path = iq_reference.get("envelope") or f"{args.algorithm}_iq_env"
+            if not envelope_path or envelope_path not in hf:
+                raise ValueError(f"H5 缺少 {args.algorithm} 的 IQ 包络缓存")
+            cached = np.asarray(hf[envelope_path][args.sample_idx], dtype=np.float32)
             if cached.ndim == 3 and cached.shape[0] == 1:
                 cached = cached[0]
             if cached.shape != (len(z_grid), len(x_grid)):
-                raise ValueError("mv_iq_env 与 z_grid/x_grid 尺寸不匹配")
+                raise ValueError("IQ 包络与 z_grid/x_grid 尺寸不匹配")
             if "linear_scale_ref" not in hf:
                 raise ValueError("缓存 IQ 包络缺少 linear_scale_ref")
             scale = float(hf["linear_scale_ref"][args.sample_idx])
@@ -311,7 +330,7 @@ def run_comparison(args):
                 cached * scale, z_grid, geometry["fc"],
                 float(settings["tgc_alpha"]), bool(settings["tgc"]),
             )
-            iq_source = "/mv_iq_env"
+            iq_source = envelope_path
         else:
             iq_data = domain_inputs.get("iq")
             if iq_data is None:
@@ -320,14 +339,14 @@ def run_comparison(args):
             iq_z = beamforming_depth_grid(z_grid, "iq", subdivisions=iq_mode)
             iq_sampling = depth_sampling_metadata(z_grid, iq_z, iq_mode)
             iq_reference_rows = len(iq_z)
-            iq_result, iq_imag, _ = build_mv(
+            iq_result, iq_imag, _ = build_algorithm(
                 "iq", iq_z, x_grid, geometry, iq_data, iq_reference_settings, device
             )
             iq_env = beamformed_envelope(
                 iq_result, iq_imag, iq_z, z_grid, geometry["fc"],
                 bool(settings["tgc"]), float(settings["tgc_alpha"]), "iq",
             )
-            iq_source = "recomputed_with_shared_mv"
+            iq_source = "recomputed_with_shared_mv" if args.algorithm == "mv" else f"recomputed_with_{args.algorithm}"
         acquisition = hf["acquisition_id"][args.sample_idx]
         if isinstance(acquisition, (bytes, np.bytes_)):
             acquisition = acquisition.decode("utf-8", errors="replace")
@@ -381,7 +400,7 @@ def run_comparison(args):
                     compute_z = subdivide_native_depth_grid(z_grid, factor)
                     tag = f"{factor:g}x"
                     label = f"{interp} · {factor:g}×"
-                real, imag, elapsed = build_mv(domain, compute_z, x_grid, geometry, data, domain_settings, device)
+                real, imag, elapsed = build_algorithm(domain, compute_z, x_grid, geometry, data, domain_settings, device)
                 envelope = beamformed_envelope(
                     real, imag, compute_z, z_grid, geometry["fc"],
                     bool(settings["tgc"]), float(settings["tgc_alpha"]), domain,
@@ -414,14 +433,15 @@ def run_comparison(args):
                     "dz_mm": float(np.mean(np.diff(compute_z)) * 1000.0),
                     "dz_max_mm": float(np.max(np.diff(compute_z)) * 1000.0),
                     "nyquist_cycles_per_mm": float(0.5 / (np.mean(np.diff(compute_z)) * 1000.0)),
-                    "mv_sec": float(elapsed),
+                    "beamforming_sec": float(elapsed),
+                    **({"mv_sec": float(elapsed)} if args.algorithm == "mv" else {}),
                 }
                 requested = f" | requested_depth={factor}" if factor != effective_factor else ""
                 output.log(
                     "progress",
                     f"[GRID SWEEP] domain={domain} | interpolation={interp} "
                     f"| internal_depth={effective_factor:g}× ({len(compute_z)} rows){requested} "
-                    f"| algorithm=mv | elapsed={elapsed:.2f}s",
+                    f"| algorithm={args.algorithm} | elapsed={elapsed:.2f}s",
                 )
                 np.savez_compressed(
                     output.path("data", f"{domain}_{key}.npz"),
@@ -513,7 +533,7 @@ def run_comparison(args):
         profile_axis.set(
             ylim=(-dr, 1), xlabel="Depth (mm)",
             ylabel="Envelope (dB, shared peak reference)",
-            title=f"{domain} MV envelope at x={x_selected:.2f} mm",
+            title=f"{domain} {args.algorithm} envelope at x={x_selected:.2f} mm",
         )
         if args.depth_range_mm is not None:
             profile_axis.set_xlim(*args.depth_range_mm)
@@ -525,7 +545,7 @@ def run_comparison(args):
             xlim=(-max_nyquist, max_nyquist), ylim=(-dr, 1),
             xlabel="Axial spatial frequency (cycles/mm)",
             ylabel="Spectrum magnitude (dB, shared peak reference)",
-            title="MV output spectrum; each grid shown to its Nyquist",
+            title=f"{args.algorithm} output spectrum; each grid shown to its Nyquist",
         )
         spectrum_axis.grid(alpha=0.25)
         spectrum_axis.legend(loc="lower left", fontsize=8)
@@ -534,6 +554,7 @@ def run_comparison(args):
         metrics[domain] = domain_metrics
 
     output.config({
+        "algorithm": args.algorithm,
         "h5_path": str(args.h5_path),
         "sample_idx": args.sample_idx,
         "acquisition_id": acquisition,
@@ -570,12 +591,23 @@ def run_comparison(args):
 
 def main(argv=None):
     args = parse_args(argv)
+    config = load_config(args.config)
+    args.algorithm = args.algorithm or (config.get("rf_iq_grid", {}) or {}).get("algorithm", "mv")
+    if args.algorithm not in SUPPORTED_ALGORITHMS:
+        raise ValueError(f"未注册算法: {args.algorithm}")
+    domains = supported_signal_domains(args.algorithm)
+    if "iq" not in domains:
+        raise ValueError("网格比较需要支持 IQ 的算法")
     if argv is None and len(sys.argv) == 1:
         args = interactive_args(args)
     elif args.h5_path is None:
         raise SystemExit("请提供 --h5-path，或不带参数启动交互向导。")
     if args.domains is None:
-        args.domains = DEFAULT_DOMAINS
+        args.domains = tuple(domain for domain in DEFAULT_DOMAINS if domain in domains)
+    if not set(args.domains) <= set(domains):
+        raise ValueError(f"{args.algorithm} 支持的信号域为 {domains}")
+    if "rf" in args.domains and algorithm_metadata(args.algorithm).get("rf_depth_grid_hook"):
+        raise ValueError(f"{args.algorithm} 的 RF 网格由算法滤波要求决定，无法使用此倍率扫描")
     if args.sample_idx is None:
         args.sample_idx = 0
     if args.factors is None:

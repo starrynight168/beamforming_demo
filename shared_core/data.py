@@ -14,7 +14,6 @@ from shared_core.geometry import image_extent_mm
 from shared_core.h5_metadata import (
     display_target_paths,
     require_rf_envelope_method,
-    rf_envelope_grid,
     source_sample_details,
     target_label,
 )
@@ -457,14 +456,14 @@ def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, rf_enve
     return db_to_display(db, dr).astype(np.float32) if normalized else db
 
 
-def load_grid_and_gt(h5_path, sample_idx, has_gt, signal_domain="iq"):
+def load_grid_and_gt(h5_path, sample_idx, has_gt, signal_domain="iq", *, rf_grid_lookup):
     """Load grid and gt."""
     with h5py.File(h5_path, "r") as hf:
         x_grid = hf["x_grid"][:].astype(np.float32)
         z_grid = hf["z_grid"][:].astype(np.float32)
         gt = None
         if has_gt:
-            gt = ground_truth_db(hf, sample_idx, signal_domain=signal_domain, rf_envelope_grid=rf_envelope_grid)
+            gt = ground_truth_db(hf, sample_idx, signal_domain=signal_domain, rf_envelope_grid=rf_grid_lookup)
     for name, grid in (("x_grid", x_grid), ("z_grid", z_grid)):
         if (
             grid.ndim != 1

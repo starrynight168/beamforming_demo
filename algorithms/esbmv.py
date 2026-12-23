@@ -56,6 +56,7 @@ ALGORITHM_METADATA = {
     "display_name": "ESBMV",
     "description": "ESBMV:MV 的特征空间版本,速度较慢",
     "supports_depth_subdivisions": True,
+    "supported_aperture_modes": ("discrete", "geometry", "arat"),
     "project_sources": ("algorithms/mv.py",),
 }
 
@@ -80,6 +81,7 @@ def project_signal_subspace(covariance, weights, num_eig, threshold, force_gpu=F
 
 
 class RowDynamicMVBeamformerIQ(mv.RowDynamicMVBeamformerIQ):
+    arat_strategy = "mv"
     normalize_covariance = True
 
     def get_options(self):

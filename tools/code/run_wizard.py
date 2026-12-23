@@ -16,6 +16,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from algorithms.shared_core.registry import (
+    APERTURE_MODES,
+    available_aperture_modes,
+    supported_signal_domains,
+)
+from algorithms.shared_core.runtime import method_parameter_defaults, parameter_specs, validate_parameter_value
 from tools.shared.run_output import DEFAULT_OUTPUT_ROOT
 from tools.shared.workflow_common import ALGORITHMS, SAMPLE_HELP, choose_h5, choose_sample, load_base_config, print_title, relative_to_root, run_steps, sample_can_be_evaluated
 from tools.shared.interactive import ExitCommandError, ask_choice, ask_multi_choice, ask_text, ask_yes_no, configured_choice_index
@@ -38,6 +44,8 @@ def evaluation_enabled(has_display_gt, has_picmus_gt):
 
 ALGORITHM_PARAM_HELP = {
     "aperture_mode": "接收孔径模式",
+    "cf_threshold": "ARAT 相干因子阈值,范围 [0, 1]",
+    "arat_normalization": "ARAT 孔径归一化方式 (sum / nominal / active)",
     "mv_dl": "MV 对角加载系数(非负)",
     "fbss": "是否启用前后向空间平滑",
     "subarray_ratio": "子阵长度比例,范围 (0, 1]",
@@ -53,25 +61,6 @@ ALGORITHM_PARAM_HELP = {
     "delta_max": "CMSAW 权重变化上限,范围 [0, 1]",
     "gamma": "CMSAW 权重曲线强度,范围 (0, 1]",
     "clip_percentile": "CMSAW 裁剪百分位,范围 (0, 100]",
-}
-
-ALGORITHM_PARAM_TYPES = {
-    "aperture_mode": str,
-    "mv_dl": float,
-    "fbss": bool,
-    "subarray_ratio": float,
-    "tx_subarray_ratio": float,
-    "temporal_win": int,
-    "num_eig": int,
-    "eig_threshold": float,
-    "gcf_low_bins": int,
-    "gcf_tx_low_bins": int,
-    "gcf_power": float,
-    "lmax_ratio": float,
-    "min_subarray_len": int,
-    "delta_max": float,
-    "gamma": float,
-    "clip_percentile": float,
 }
 
 HELP_TEXT = {
@@ -121,81 +110,52 @@ def ask_float(prompt, default, minimum=None, strictly_greater=False):
         return value
 
 
-def validate_algorithm_param(name, value):
-    """Validate one method-specific parameter and return its normalized value."""
-    if name in {"num_eig", "gcf_low_bins", "gcf_tx_low_bins"} and value < 0:
-        raise ValueError("必须是非负整数。")
-    if name == "min_subarray_len" and value < 2:
-        raise ValueError("必须是大于等于 2 的整数。")
-    if name == "temporal_win" and (value < 1 or value % 2 != 1):
-        raise ValueError("必须是正奇数。")
-    if name in {"mv_dl", "gcf_power"} and value < 0:
-        raise ValueError("必须大于等于 0。")
-    if name in {"subarray_ratio", "tx_subarray_ratio"} and not 0 < value <= 1:
-        raise ValueError("必须位于 (0, 1]。")
-    if name in {"eig_threshold", "delta_max"} and not 0 <= value <= 1:
-        raise ValueError("必须位于 [0, 1]。")
-    if name == "gamma" and not 0 < value <= 1:
-        raise ValueError("必须位于 (0, 1]。")
-    if name == "lmax_ratio" and not 0 < value <= 0.5:
-        raise ValueError("必须位于 (0, 0.5]。")
-    if name == "clip_percentile" and not 0 < value <= 100:
-        raise ValueError("必须位于 (0, 100]。")
-    return value
-
-
 def ask_algorithm_param(algorithm, name, default):
-    """Ask for one method-specific parameter using its algorithm CLI type."""
-    label = ALGORITHM_PARAM_HELP.get(name, name)
+    """Ask for one method-specific parameter using its algorithm CLI spec."""
+    spec = parameter_specs(algorithm).get(name)
+    if spec is None:
+        raise ValueError(f"不支持的算法参数: {algorithm}.{name}")
+    label = ALGORITHM_PARAM_HELP.get(name) or spec["help"] or name
     prompt = f"[{algorithm}] {name} - {label}"
-    if name == "mv_axis":
-        options = [
-            ("rx", "rx:接收端 MV"),
-            ("tx", "tx:接收DAS后发射端 MV"),
-            ("joint", "joint:收发联合 MV"),
-        ]
-        return ask_choice(
-            prompt,
-            options,
-            default_index=configured_choice_index(
-                options, default, f"{algorithm}.{name}"
-            ),
-        )
-    if name == "aperture_mode":
-        options = [
-            ("discrete", "discrete:离散通道孔径,适合公平对照"),
-            ("geometry", "geometry:连续几何孔径,适合 DAS 单独研究"),
-        ]
+    choice_labels = {
+        "mv_axis": {
+            "rx": "rx:接收端 MV",
+            "tx": "tx:接收DAS后发射端 MV",
+            "joint": "joint:收发联合 MV",
+        },
+        "aperture_mode": {
+            "discrete": "discrete:离散通道孔径,适合公平对照",
+            "geometry": "geometry:连续几何孔径,适合单独研究",
+            "arat": "arat:相干因子自适应接收孔径(ARAT)",
+        },
+        "arat_normalization": {
+            "nominal": "nominal:按标称孔径阵元数归一化(默认)",
+            "sum": "sum:直接求和,不按阵元数归一化",
+            "active": "active:按实际激活阵元数归一化",
+        },
+    }
+    if spec["choices"] is not None:
+        descriptions = choice_labels.get(name, {})
+        options = [(choice, descriptions.get(choice, str(choice))) for choice in spec["choices"]]
         default_index = configured_choice_index(options, default, f"{algorithm}.{name}")
         return ask_choice(prompt, options, default_index=default_index)
-    value_type = ALGORITHM_PARAM_TYPES.get(name)
-    if value_type is None:
-        raise ValueError(f"不支持的算法参数: {algorithm}.{name}")
-    if value_type is bool:
+    if spec["is_bool"]:
         if not isinstance(default, bool):
             raise ValueError(f"{algorithm}.{name} 配置必须是布尔值")
         return ask_yes_no(prompt, default=default)
 
     while True:
-        if default is None and name in {"tx_subarray_ratio", "gcf_tx_low_bins"}:
+        if default is None and spec["nullable"]:
             raw = ask_text(f"{prompt}（回车沿用关联参数）", default="")
             if not raw:
                 return None
         else:
             raw = ask_text(prompt, default=default)
         try:
-            if value_type is int:
-                value = int(raw)
-                if str(value) != raw.strip() and raw.strip() not in {f"+{value}"}:
-                    raise ValueError
-            else:
-                value = float(raw)
-                if not math.isfinite(value):
-                    raise ValueError
-            return validate_algorithm_param(name, value)
+            return validate_parameter_value(algorithm, name, raw)
         except (TypeError, ValueError) as exc:
             detail = str(exc) or (
-                "请输入整数。" if value_type is int else "请输入合法数字。"
+                "请输入整数。" if spec["type"] is int else "请输入合法数字。"
             )
             print(detail)
 
@@ -385,15 +345,25 @@ def main():
 
     def step_algorithms():
         """Execute step algorithms."""
-        algorithm_options = list(ALGORITHMS.items())
+        algorithm_options = [
+            (key, desc)
+            for key, desc in ALGORITHMS.items()
+            if state.get("signal_domain", "iq") in supported_signal_domains(key)
+        ]
+        allowed_keys = {key for key, _ in algorithm_options}
+        defaults = [
+            key
+            for key in state.get(
+                "algorithms",
+                state["base_config"].get("algorithms", ["das"]),
+            )
+            if key in allowed_keys
+        ] or [algorithm_options[0][0]]
         explain(state["teaching"], "algorithm")
         state["algorithms"] = ask_multi_choice(
             "请选择成像方法",
             algorithm_options,
-            default_keys=state.get(
-                "algorithms",
-                state["base_config"].get("algorithms", ["das"]),
-            ),
+            default_keys=defaults,
         )
 
     def step_algorithm_params():
@@ -402,7 +372,7 @@ def main():
         previous_params = state.get("algorithm_params", {})
         selected_params = {}
         for algorithm in state["algorithms"]:
-            defaults = deepcopy(base_params.get(algorithm, {}) or {})
+            defaults = {**method_parameter_defaults(algorithm), **deepcopy(base_params.get(algorithm, {}) or {})}
             editable = list(defaults)
             if not editable:
                 print(f"\n[{algorithm}] 没有独有的可调参数。")
@@ -482,11 +452,43 @@ def main():
                 minimum=0,
                 strictly_greater=True,
             )
+            mode_labels = {
+                "discrete": "discrete:离散通道孔径(默认,适合公平对照)",
+                "geometry": "geometry:连续几何孔径",
+                "arat": "arat:相干因子自适应接收孔径(ARAT)",
+            }
+            selected_algs = state.get("algorithms", ())
+            params = state["base_config"].get("params", {}) or {}
+            available = [
+                available_aperture_modes(alg, {
+                    **method_parameter_defaults(alg), **params,
+                    **(state.get("algorithm_params", {}).get(alg, {}) or {}),
+                    "signal_domain": state.get("signal_domain", "iq"),
+                    "window": (state.get("algorithm_params", {}).get(alg, {}) or {}).get("window", "rect"),
+                }) for alg in selected_algs
+            ]
+            allowed_modes = tuple(
+                mode for mode in APERTURE_MODES
+                if all(mode in modes for modes in available)
+            )
+            mode_options = [(mode, mode_labels.get(mode, mode)) for mode in allowed_modes]
+            default_mode = state.get(
+                "aperture_mode",
+                (state["base_config"].get("params", {}) or {}).get("aperture_mode", "discrete"),
+            )
+            if default_mode not in allowed_modes:
+                default_mode = allowed_modes[0]
+            state["aperture_mode"] = ask_choice(
+                "请选择全局动态接收孔径模式",
+                mode_options,
+                configured_choice_index(mode_options, default_mode, "params.aperture_mode"),
+            )
         else:
             state["f_number"] = (state["base_config"].get("params", {}) or {}).get(
                 "f_number",
                 1.5,
             )
+            state["aperture_mode"] = "discrete"
 
     def step_tgc():
         """Execute step tgc."""
@@ -528,10 +530,18 @@ def main():
             ("blackman", "blackman:旁瓣抑制更强"),
             ("kaiser", "kaiser:可调折中窗"),
         ]
-        default = state.get(
-            "window",
-            (state["base_config"].get("params", {}) or {}).get("window", "rect"),
-        )
+        selected = state.get("algorithms", ())
+        overrides = state.get("algorithm_params", {}) or {}
+        if any((overrides.get(alg, {}) or {}).get(
+            "aperture_mode", state.get("aperture_mode", "discrete")
+        ) == "arat" for alg in selected):
+            options = [("rect", "rect:矩形窗(ARAT 要求矩形窗)")]
+            default = "rect"
+        else:
+            default = state.get(
+                "window",
+                (state["base_config"].get("params", {}) or {}).get("window", "rect"),
+            )
         state["window"] = ask_choice(
             "请选择孔径窗函数",
             options,
@@ -611,17 +621,21 @@ def main():
 
     def step_confirm():
         """Execute step confirm."""
-        params = {
-            "signal_domain": state["signal_domain"],
-            "select_angles": state["select_angles"],
-            "f_number": state["f_number"],
-            "dr": state["dr"],
-            "dynamic_aperture": state["dynamic_aperture"],
-            "tgc": state["tgc"],
-            "tgc_alpha": state["tgc_alpha"],
-            "window": state["window"],
-            "interp": state["interp"],
-        }
+        params = deepcopy(state["base_config"].get("params", {}) or {})
+        params.update(
+            {
+                "signal_domain": state["signal_domain"],
+                "select_angles": state["select_angles"],
+                "f_number": state["f_number"],
+                "dr": state["dr"],
+                "dynamic_aperture": state["dynamic_aperture"],
+                "aperture_mode": state["aperture_mode"],
+                "tgc": state["tgc"],
+                "tgc_alpha": state["tgc_alpha"],
+                "window": state["window"],
+                "interp": state["interp"],
+            }
+        )
         config, _ = build_config(
             state["base_config"],
             state["h5_path"],
@@ -666,6 +680,7 @@ def main():
         print(f"样本编号: {state['sample_idx']}")
         print(f"算法: {', '.join(state['algorithms'])}")
         print(f"输入信号域: {state['signal_domain']}")
+        print(f"接收孔径模式: {state['aperture_mode']}")
         print("方法专属参数:")
         for algorithm in state["algorithms"]:
             method_params = state["algorithm_params"].get(algorithm, {})
@@ -752,6 +767,7 @@ def main():
                 "f_number": state["f_number"],
                 "dr": state["dr"],
                 "dynamic_aperture": state["dynamic_aperture"],
+                "aperture_mode": state["aperture_mode"],
                 "tgc": state["tgc"],
                 "tgc_alpha": state["tgc_alpha"],
                 "window": state["window"],

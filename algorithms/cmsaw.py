@@ -66,6 +66,7 @@ ALGORITHM_METADATA = {
     "display_name": "CMSAW",
     "description": "CMSAW:基于 MV 相位的内存加权方法",
     "supports_depth_subdivisions": True,
+    "supported_aperture_modes": ("discrete", "geometry"),
     "project_sources": ("algorithms/mv.py",),
     "required_cache_arrays": (("weight", "image"), ("subarray_length", "angle_image")),
 }
@@ -438,6 +439,8 @@ class CMSAWBeamformerIQ:
         self.c = float(c)
         self.fs = float(fs)
         self.fc = float(fc)
+        if getattr(self.options, "aperture_mode", "discrete") == "arat":
+            raise ValueError("ARAT aperture is supported by DAS and receive-axis MV variants")
         self.aperture_geometry = (
             geometric_aperture(self.x_grid, self.z_grid, self.pitch, self.n_elem, self.options.f_number)[:2]
             if getattr(self.options, "dynamic_aperture", False)
