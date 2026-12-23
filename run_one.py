@@ -7,7 +7,7 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
+import shutil
 import time
 from pathlib import Path
 
@@ -387,16 +387,16 @@ def main():
     run_scene(args)
 
 
-def archive_previous_outputs(scene_dir):
-    outputs = [scene_dir / name for name in ("metrics", "comparison.npy", "comparison.png", "individual_images") if (scene_dir / name).exists()]
-    if outputs:
-        archive_root = scene_dir / "previous_runs"
-        archive_root.mkdir(exist_ok=True)
-        archive = Path(tempfile.mkdtemp(prefix="run-", dir=archive_root))
-        for output in outputs:
-            output.rename(archive / output.name)
-        return archive
-    return None
+def remove_generated_output(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def clear_scene_outputs(scene_dir):
+    for name in ("metrics", "comparison.npy", "comparison.png", "individual_images"):
+        remove_generated_output(scene_dir / name)
 
 
 def run_scene(args, *, executor=None):
@@ -436,7 +436,7 @@ def run_scene(args, *, executor=None):
         x_grid, z_grid = hf["x_grid"][:], hf["z_grid"][:]
     grid = grid_metadata(x_grid, z_grid)
     expected_shape = (z_grid.size, x_grid.size)
-    archive_previous_outputs(scene_dir)
+    clear_scene_outputs(scene_dir)
     log(f"[SCENE] id={scene['id']} | h5={resolve_path(scene['h5_path'])} | domain={signal_domain} | frame={scene['sample_idx']}", path=log_path)
     log(f"[GRID] {format_grid(grid)}", path=log_path)
     algorithms_started = time.perf_counter()
@@ -469,11 +469,7 @@ def run_scene(args, *, executor=None):
                     continue
                 reason = "missing, incomplete, or mismatched algorithm.log"
             log(f"[CACHE] action=recompute | algorithm={method} | reason={reason}", "WARNING", path=log_path)
-        if expected.parent.exists():
-            archive_root = scene_dir / "previous_runs"
-            archive_root.mkdir(exist_ok=True)
-            archive = Path(tempfile.mkdtemp(prefix=f"{method}-", dir=archive_root))
-            expected.parent.rename(archive / method)
+        remove_generated_output(expected.parent)
         log(f"[ALGORITHM] algorithm={method} | log={algorithm_log}", path=log_path)
         log(f"[COMMAND] {command_line}", path=log_path, console=False)
         try:

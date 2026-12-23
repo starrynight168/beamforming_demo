@@ -534,7 +534,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 "run_one.subprocess.run", side_effect=run_algorithm
             ) as process, patch("run_one.save_comparison"):
                 run_scene()
-            self.assertTrue(list((scene_dir / "previous_runs").glob("das-*/das/das.npy")))
+            self.assertFalse((scene_dir / "previous_runs").exists())
             command = process.call_args_list[0].args[0]
             self.assertEqual(command.count("--dr"), 1)
             self.assertEqual(float(command[command.index("--dr") + 1]), 40)
@@ -554,7 +554,7 @@ class AlgorithmAuditTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "output missing"):
                     run_scene()
             self.assertFalse((scene_dir / "das" / "das.npy").exists())
-            self.assertGreaterEqual(len(list((scene_dir / "previous_runs").glob("das-*/das/das.npy"))), 2)
+            self.assertFalse((scene_dir / "previous_runs").exists())
 
     def test_runner_rejects_unsupported_algorithm_before_reading_scene(self):
         project_root = Path(__file__).resolve().parents[1]
@@ -689,20 +689,20 @@ class AlgorithmAuditTests(unittest.TestCase):
             third = result_cache_signature(h5_path, "das", params)
             self.assertNotEqual(second["dependencies"], third["dependencies"])
 
-    def test_archive_previous_outputs_preserves_stale_results(self):
-        from run_one import archive_previous_outputs
+    def test_clear_scene_outputs_removes_stale_results(self):
+        from run_one import clear_scene_outputs
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "metrics").mkdir()
             (root / "metrics" / "summary_metrics.csv").write_text("old", encoding="utf-8")
             (root / "comparison.npy").write_bytes(b"old")
-            archive = archive_previous_outputs(root)
-            self.assertEqual((archive / "metrics" / "summary_metrics.csv").read_text(), "old")
-            self.assertEqual((archive / "comparison.npy").read_bytes(), b"old")
+            (root / "previous_runs").mkdir()
+            clear_scene_outputs(root)
             self.assertFalse((root / "metrics").exists())
             self.assertFalse((root / "comparison.npy").exists())
-            self.assertIsNone(archive_previous_outputs(root))
+            self.assertTrue((root / "previous_runs").exists())
+            clear_scene_outputs(root)
 
     def test_run_one_reuse_rejects_changed_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
