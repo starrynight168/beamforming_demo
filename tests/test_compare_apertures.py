@@ -1,6 +1,4 @@
 import unittest
-import sys
-import types
 from types import SimpleNamespace
 from unittest.mock import patch
 
