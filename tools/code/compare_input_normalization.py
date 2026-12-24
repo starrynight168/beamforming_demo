@@ -17,7 +17,7 @@ from shared_core.geometry import (
 )
 from shared_core.signals import rotate_iq_by_travel_time
 from algorithms.shared_core.inputs import load_from_h5 as common_load_from_h5
-from algorithms.shared_core.beamforming import interpolate_channel_samples
+from algorithms.shared_core.beamforming import aperture_start_indices, interpolate_channel_samples
 from tools.shared.run_output import RunOutput
 
 
@@ -44,12 +44,11 @@ def _sample_vectors(sample, pixels, seed, f_number, device):
     channels = sample.n_elem
     channel_pos = (torch.arange(channels, device=device, dtype=torch.float32) - (channels - 1) / 2) * sample.pitch
     receive = receive_distance(xp[:, None], depth[:, None], channel_pos[None, :])
-    center = torch.round(xp / sample.pitch + (channels - 1) / 2).long().clamp(0, channels - 1)
     aperture = aperture_channel_count(depth, f_number, sample.pitch).long()
-    if bool(((aperture < 1) | (aperture > channels)).any()):
-        raise ValueError("Dynamic aperture exceeds the physical channel count; adjust f-number")
-    start = (center - aperture // 2).clamp(min=0)
-    start = torch.minimum(start, channels - aperture)
+    if bool((aperture < 1).any()):
+        raise ValueError("Dynamic aperture must contain at least one channel")
+    aperture = aperture.clamp_max(channels)
+    start = aperture_start_indices(xp, channels, aperture, sample.pitch)
     channel_idx = torch.arange(channels, device=device)[None, :]
     active = (channel_idx >= start[:, None]) & (channel_idx < (start + aperture)[:, None])
     result_i = torch.zeros((sample.angles.size, pixels, channels), dtype=torch.float32, device=device)

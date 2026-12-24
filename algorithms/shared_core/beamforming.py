@@ -39,6 +39,8 @@ def aperture_start_indices(x_positions, n_channels, aperture_size, pitch):
     starts = torch.round(
         x_positions / pitch + (n_channels - aperture_size) / 2
     )
+    if torch.is_tensor(aperture_size):
+        return torch.minimum(starts.long().clamp_min(0), n_channels - aperture_size)
     return starts.long().clamp(0, n_channels - aperture_size)
 
 

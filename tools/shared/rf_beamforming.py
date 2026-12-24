@@ -5,6 +5,7 @@ import torch
 from scipy.signal import welch
 
 from algorithms.shared_core.beamforming import (
+    aperture_start_indices,
     defer_mv_solve_checks,
     dynamic_aperture_channel_count,
     interpolate_channel_samples,
@@ -161,7 +162,6 @@ def stft_frequency_mv(raw, x, z, angle, fs, fc, c, pitch, t0, loading, ratio, te
     positions = element_positions(n_channels, pitch, device=device)
     angle_t = torch.tensor(angle, device=device)
     channel = torch.arange(n_channels, device=device)
-    center_channel = torch.argmin(torch.abs(xs[:, None] - positions[None, :]), dim=1)
     frame_hop = max(1, round(window_len * 0.1))
     frame_offsets = (torch.arange(temporal_win, device=device) - temporal_win // 2) * frame_hop
     sample_offsets = torch.arange(window_len, device=device) - window_len // 2
@@ -184,7 +184,7 @@ def stft_frequency_mv(raw, x, z, angle, fs, fc, c, pitch, t0, loading, ratio, te
             aperture = dynamic_aperture_channel_count(float(depth), f_number, pitch, n_channels, dynamic_aperture)
             if aperture not in receive_cache:
                 length = min(max(int(aperture * ratio), 2), aperture)
-                start = (center_channel - aperture // 2).clamp(0, n_channels - aperture)
+                start = aperture_start_indices(xs, n_channels, aperture, pitch)
                 active = start[:, None] + channel[None, :aperture]
                 eye = torch.eye(length, dtype=torch.complex64, device=device)
                 ones = torch.ones((len(x), length, 1), dtype=torch.complex64, device=device)

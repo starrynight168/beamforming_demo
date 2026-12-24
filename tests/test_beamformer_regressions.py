@@ -53,6 +53,21 @@ from algorithms.shared_core.beamforming import generalized_coherence_factor_2d
 
 
 class BeamformerRegressionTests(unittest.TestCase):
+    def test_normalization_diagnostic_uses_beamformer_aperture(self):
+        from types import SimpleNamespace
+        from tools.code.compare_input_normalization import _sample_vectors
+
+        sample = SimpleNamespace(
+            x_grid=np.array([0.75 * 0.0003]), z_grid=np.array([0.0004]),
+            n_elem=8, pitch=0.0003, c=1540, fc=5e6, fs=1e6,
+            angles=np.array([0.0]), t0_vec=np.array([0.0]), signal_domain="rf",
+            i_data=np.zeros((1, 100, 8)), q_data=np.zeros((1, 100, 8)),
+        )
+        _, _, mask = _sample_vectors(sample, 1, 0, 1.0, "cpu")
+        self.assertEqual(mask[0, 0].nonzero().flatten().tolist(), [4, 5])
+        _, _, mask = _sample_vectors(sample, 1, 0, 0.01, "cpu")
+        self.assertEqual(int(mask.sum()), 8)
+
     modules = (das, mv, ccmv, esbmv, gcfmv, fdmas, cmsaw)
 
     def options(self, module, **changes):
