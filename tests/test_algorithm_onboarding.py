@@ -1,4 +1,6 @@
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -58,34 +60,33 @@ def copy_project(destination):
     (destination / "algorithms/onboarding_das.py").write_text(ALGORITHM, encoding="utf8")
 
 
-def test_new_algorithm_runs_without_data_package(tmp_path, monkeypatch):
-    import importlib
-    import numpy as np
-    import algorithms
-    from algorithms.shared_core import registry
-    from algorithms.shared_core.runtime import build_beamformer, resolve_beamformer_parameters
-
+def test_new_algorithm_runs_without_data_package(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     copy_project(project)
-    monkeypatch.setattr(registry, "SUPPORTED_ALGORITHMS", (*registry.SUPPORTED_ALGORITHMS, "onboarding_das"))
-    monkeypatch.setattr(registry, "PROJECT_ROOT", project)
-    monkeypatch.setattr(algorithms, "__path__", [str(project / "algorithms"), *algorithms.__path__])
-    try:
-        module = importlib.import_module("algorithms.onboarding_das")
-        assert registry.find_beamformer_class(module, "onboarding_das") is module.OnboardingBeamformerIQ
-        params = resolve_beamformer_parameters("onboarding_das", {"signal_domain": "iq"}, {"gain": .75})
-        options = module.build_parser().parse_args(["--gain", str(params["gain"]), "--no_tgc", "--no_dynamic_aperture"])
-        z = np.linspace(.01, .02, 8, dtype=np.float32)
-        x = np.linspace(-.002, .002, 5, dtype=np.float32)
-        angles = np.zeros(1, dtype=np.float32)
-        t0 = np.zeros(1, dtype=np.float32)
-        beamformer = build_beamformer(module.OnboardingBeamformerIQ, z, x, 8, .0003, 1540., 5e6, 20e6,
-                                     t0, angles, options, device="cpu", method_name="onboarding_das")
-        data = np.ones((1, 1024, 8), dtype=np.float32)
-        i, q = beamformer(data, data, angles, t0, 20e6)
-        assert tuple(i.shape) == (8, 5)
-        assert np.isfinite(np.asarray(i)).all() and np.isfinite(np.asarray(q)).all()
-    finally:
-        import sys
-        sys.modules.pop("algorithms.onboarding_das", None)
+    check = '''import sys
+import importlib
+import importlib.util
+sys.path.insert(0, sys.argv[1])
+assert importlib.util.find_spec("data") is None
+import numpy as np
+from algorithms.shared_core import registry
+from algorithms.shared_core.runtime import build_beamformer, resolve_beamformer_parameters
+module = importlib.import_module("algorithms.onboarding_das")
+assert registry.find_beamformer_class(module, "onboarding_das") is module.OnboardingBeamformerIQ
+params = resolve_beamformer_parameters("onboarding_das", {"signal_domain": "iq"}, {"gain": .75})
+options = module.build_parser().parse_args(["--gain", str(params["gain"]), "--no_tgc", "--no_dynamic_aperture"])
+z = np.linspace(.01, .02, 8, dtype=np.float32)
+x = np.linspace(-.002, .002, 5, dtype=np.float32)
+angles = np.zeros(1, dtype=np.float32)
+t0 = np.zeros(1, dtype=np.float32)
+beamformer = build_beamformer(module.OnboardingBeamformerIQ, z, x, 8, .0003, 1540., 5e6, 20e6,
+                              t0, angles, options, device="cpu", method_name="onboarding_das")
+data = np.ones((1, 1024, 8), dtype=np.float32)
+i, q = beamformer(data, data, angles, t0, 20e6)
+assert tuple(i.shape) == (8, 5)
+assert np.isfinite(np.asarray(i)).all() and np.isfinite(np.asarray(q)).all()
+'''
+    result = subprocess.run([sys.executable, "-I", "-c", check, str(project)], cwd=project,
+                            capture_output=True, text=True, encoding="utf8", errors="replace")
+    assert result.returncode == 0, result.stdout + result.stderr

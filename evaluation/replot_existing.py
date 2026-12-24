@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import matplotlib
+import h5py
 
 matplotlib.use("Agg")
 
@@ -23,6 +24,7 @@ if __package__ in (None, ""):
 from evaluation.context import comparison_meta, load_comparison, load_grids
 from shared_core.cli_logging import log
 from shared_core.figures import save_comparison
+from shared_core.h5_metadata import embedded_config, target_label
 from shared_core.paths import portable_path
 
 
@@ -47,7 +49,12 @@ def replot_comparison(directory: Path) -> bool:
     if images.shape[1:] != (z_mm.size, x_mm.size):
         raise ValueError(f"比较图尺寸或坐标网格无效: {array_path}, {h5_path}")
     extent = [float(x_mm[0]), float(x_mm[-1]), float(z_mm[-1]), float(z_mm[0])]
-    titles = methods
+    titles = methods.copy()
+    if "GT" in methods and meta.get("signal_domain"):
+        with h5py.File(h5_path, "r") as handle:
+            config = embedded_config(handle)
+        algorithm = config["generation"]["ground_truth"]["algorithm"]
+        titles[methods.index("GT")] = target_label(config, meta["signal_domain"], algorithm)
     save_comparison(
         [images[index] for index in range(len(methods))],
         titles,

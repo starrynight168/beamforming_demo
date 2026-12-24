@@ -1,4 +1,6 @@
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,6 +11,16 @@ from tools.code.compare_apertures import comparison_pairs, options_for, reconstr
 
 
 class ApertureComparisonTests(unittest.TestCase):
+    def test_registered_algorithm_uses_declared_modes(self):
+        from algorithms.shared_core import registry
+
+        with patch.object(registry, "algorithm_metadata", return_value={"supported_aperture_modes": ("discrete",)}):
+            self.assertEqual(comparison_pairs(["das"], ["geometry"]), [])
+        with patch.object(registry, "algorithm_metadata", return_value={"supported_aperture_modes": ("discrete", "geometry")}):
+            self.assertIn(("das", "geometry"), comparison_pairs(["das"], ["geometry"]))
+        _, opts = options_for("das", "discrete", self.args)
+        self.assertEqual(opts.aperture_mode, "discrete")
+
     def setUp(self):
         rng = np.random.default_rng(15)
         i, q = rng.normal(size=(2, 1, 256, 8)).astype(np.float32)
@@ -40,9 +52,12 @@ class ApertureComparisonTests(unittest.TestCase):
         from tools.code import generate_point_target_images
 
         config = {"point_target_images": {"algorithms": ["fdmas"]}}
-        with patch.object(generate_point_target_images, "common_load_config", return_value=config):
-            with self.assertRaises(SystemExit):
+        stderr = StringIO()
+        with patch.object(generate_point_target_images, "common_load_config", return_value=config), redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as error:
                 generate_point_target_images.main(["--aperture-mode", "arat"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("algorithm fdmas does not support aperture-mode", stderr.getvalue())
 
     def test_all_pairs_and_alias(self):
         for algorithm in ("das", "mv"):

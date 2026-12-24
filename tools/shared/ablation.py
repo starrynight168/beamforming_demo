@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 from copy import deepcopy
-from datetime import datetime
 from pathlib import Path
 import numpy as np
 import h5py
@@ -198,53 +197,38 @@ def run_one(config_path, scene_id, output_root, keep_existing):
 def method_output_path(scene_dir, algorithm, suffix):
     return scene_dir / f"{algorithm}.{suffix}"
 
-def _backup_flatten_target(path: Path, backup_root: Path) -> None:
-    backup_root.mkdir(parents=True, exist_ok=True)
-    target = backup_root / path.name
-    suffix = 1
-    while target.exists():
-        target = backup_root / f"{path.name}.{suffix}"
-        suffix += 1
-    shutil.move(str(path), str(target))
+def _remove_flatten_target(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
 
 def flatten_ablation_result(scene_dir, algorithm):
-    """Move per-algorithm results into the scene directory and back up conflicts."""
+    """Move per-algorithm results into the scene directory, replacing stale outputs."""
     method_dir = scene_dir / algorithm
     if not method_dir.exists():
         return
-    backup_root = None
-
-    def backup_existing(path: Path) -> None:
-        nonlocal backup_root
-        if backup_root is None:
-            backup_root = (
-                scene_dir
-                / "_flatten_backup"
-                / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            )
-        _backup_flatten_target(path, backup_root)
-
     for source in method_dir.iterdir():
         target = scene_dir / source.name
         if target.exists():
-            backup_existing(target)
+            _remove_flatten_target(target)
         shutil.move(str(source), str(target))
     method_dir.rmdir()
     individual_dir = scene_dir / "individual_images"
     gt_source = individual_dir / "ground_truth.png"
     gt_target = scene_dir / "ground_truth.png"
     if individual_dir.is_dir() and gt_target.exists():
-        backup_existing(gt_target)
+        _remove_flatten_target(gt_target)
     if gt_source.exists():
         shutil.move(str(gt_source), str(gt_target))
     for name in ("comparison.npy", "comparison.png", "run_params.json", "run.log"):
         path = scene_dir / name
         if path.exists():
-            backup_existing(path)
+            _remove_flatten_target(path)
     for name in ("metrics", "individual_images"):
         path = scene_dir / name
         if path.exists():
-            backup_existing(path)
+            _remove_flatten_target(path)
 
 def preserve_ground_truth(scene_dir, out_dir):
     """Keep one GT panel before per-value comparison files are flattened away."""

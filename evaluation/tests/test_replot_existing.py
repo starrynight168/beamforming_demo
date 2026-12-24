@@ -20,6 +20,32 @@ from shared_core.io_utils import sha256_file
 
 
 class ReplotExistingTests(unittest.TestCase):
+    def test_replot_preserves_reference_title(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "metrics").mkdir()
+            h5_path = root / "sample.h5"
+            config = {"generation": {
+                "ground_truth": {"algorithm": "reference"},
+                "reference_targets": {"domain_targets": {
+                    "iq": {"reference": {"kind": "image_reference", "source_domain": "iq"}},
+                }},
+            }}
+            with h5py.File(h5_path, "w") as handle:
+                write_h5_schema(handle)
+                handle["x_grid"] = [0., .001]
+                handle["z_grid"] = [.01, .02]
+                handle["config_yaml"] = json.dumps(config)
+            comparison = root / "comparison.npy"
+            np.save(comparison, np.zeros((2, 2, 2)))
+            (root / "metrics" / "evaluation_meta.json").write_text(json.dumps({
+                "comparison_npy": str(comparison), "h5_path": str(h5_path),
+                "methods": ["GT", "DAS"], "signal_domain": "iq",
+            }), encoding="utf-8")
+            with patch("evaluation.replot_existing.save_comparison") as save:
+                self.assertTrue(replot_comparison(root))
+            self.assertEqual(save.call_args.args[1], ["GT (IQ)", "DAS"])
+
     def test_replace_pages_accepts_equivalent_target_directories(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

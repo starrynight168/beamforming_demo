@@ -428,7 +428,7 @@ class AlgorithmAuditTests(unittest.TestCase):
             self.assertEqual(comparison.shape, (2, 2, 2))
             np.testing.assert_array_equal(comparison, outputs)
 
-    def test_flatten_backs_up_stale_ground_truth_image_after_reconstruction(self):
+    def test_flatten_removes_stale_ground_truth_image_after_reconstruction(self):
         with tempfile.TemporaryDirectory() as directory:
             scene = Path(directory)
             (scene / "das").mkdir()
@@ -436,8 +436,21 @@ class AlgorithmAuditTests(unittest.TestCase):
             (scene / "ground_truth.png").write_bytes(b"previous GT")
             flatten_ablation_result(scene, "das")
             self.assertFalse((scene / "ground_truth.png").exists())
-            (backed_up,) = (scene / "_flatten_backup").glob("*/ground_truth.png")
-            self.assertEqual(backed_up.read_bytes(), b"previous GT")
+            self.assertFalse((scene / "_flatten_backup").exists())
+
+    def test_point_target_images_use_configured_angles(self):
+        from tools.code import generate_point_target_images as tool
+
+        scene = {"id": "sample", "h5_path": "sample.h5", "sample_idx": 0, "expected_source": "simulation"}
+        meta = {"phantom_mode": "resolution_distortion", "phantom_source": "simulation"}
+        with patch.object(tool, "read_sample_meta", return_value=meta), patch.object(
+            tool, "load_picmus_context", return_value={"phantom": {"resolution_targets": [{}]}}
+        ), patch.object(tool, "common_load_config", return_value={"params": {"select_angles": "1"}}), patch.object(
+            tool, "common_prepare_beamforming_input", side_effect=RuntimeError("stop")
+        ) as prepare:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                tool.evaluate_scene(scene, SimpleNamespace(config="config.yaml"), "cpu", None)
+        self.assertEqual(prepare.call_args.args[2], "1")
 
     def test_signal_domain_ablation_keeps_each_ground_truth_with_its_result(self):
         with tempfile.TemporaryDirectory() as directory:

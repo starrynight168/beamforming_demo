@@ -75,7 +75,7 @@ def beamform(sample_input, method, args, device):
     beamformer = common_build_beamformer(
         find_beamformer_class(module, method), sample.z_grid, sample.x_grid, sample.n_elem,
         sample.pitch, sample.c, sample.fc, sample.fs, sample_input.t0,
-        sample.angles, options, device, method_name=method,
+        sample_input.selected_angles, options, device, method_name=method,
     )
     i_out, q_out, _ = common_run_beamformer(
         beamformer, sample_input.i_data, sample_input.q_data,
@@ -101,7 +101,8 @@ def evaluate_scene(scene, args, device, output):
     if not targets:
         raise ValueError(f"{scene['id']} has no annotated resolution targets")
     sample_input = common_prepare_beamforming_input(
-        scene["h5_path"], scene["sample_idx"], "all", signal_domain="iq",
+        scene["h5_path"], scene["sample_idx"],
+        common_merge_common_params(common_load_config(args.config))["select_angles"], signal_domain="iq",
     )
     sample = sample_input.sample
     x_mm = None

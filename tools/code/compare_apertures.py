@@ -5,13 +5,11 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
-    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import matplotlib
 
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -44,6 +42,9 @@ from shared_core.scene_config import load_config
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode
 from tools.shared.run_output import RunOutput
 from tools.shared.workflow_common import STANDARD_SCENE_IDS, load_scenes
+
+matplotlib.use("Agg")
+ROOT = Path(__file__).resolve().parents[2]
 
 MODES = APERTURE_MODES
 WINDOW_MM = 1.8

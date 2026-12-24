@@ -17,7 +17,6 @@ import re
 import threading
 import unicodedata
 
-PLOT_LOCK = threading.RLock()
 import uuid
 import warnings
 from collections.abc import Iterator, Sequence
@@ -29,6 +28,8 @@ import matplotlib.pyplot as plt
 from matplotlib import font_manager
 from matplotlib.ft2font import FT2Font
 from matplotlib.text import Text
+
+PLOT_LOCK = threading.RLock()
 
 # Fonts are required, never substituted.  A missing family raises at apply
 # time so a figure cannot silently change typeface.

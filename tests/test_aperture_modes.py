@@ -161,6 +161,8 @@ class ApertureModeTests(unittest.TestCase):
         from evaluation.plot_metrics import get_color, is_reference_method
         from tools.code.run_ablation import _param_choices, available_params
 
+        self.assertIn("mv_axis", {name for _, name, _, _ in available_params({}, "mv")})
+
         self.assertEqual(supported_aperture_modes("fdmas"), ("discrete", "geometry"))
         self.assertEqual(supported_aperture_modes("cmsaw"), ("discrete", "geometry"))
         self.assertEqual(parameter_specs("fdmas")["aperture_mode"]["choices"], ("discrete", "geometry"))
