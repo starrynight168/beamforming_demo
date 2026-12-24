@@ -27,7 +27,7 @@ from tools.shared.workflow_common import relative_to_root
 from shared_core.plot_style import DIAGNOSTIC, apply_style, draw_bmode, save_figure
 from shared_core.cli_logging import emit
 from tools.shared.run_output import run_process
-from shared_core.io_utils import write_csv
+from shared_core.io_utils import remove_generated_output, write_csv
 import matplotlib.pyplot as plt
 from shared_core.paths import resolved_project_path
 from tools.shared.workflow_common import ROOT
@@ -197,12 +197,6 @@ def run_one(config_path, scene_id, output_root, keep_existing):
 def method_output_path(scene_dir, algorithm, suffix):
     return scene_dir / f"{algorithm}.{suffix}"
 
-def _remove_flatten_target(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
-
 def flatten_ablation_result(scene_dir, algorithm):
     """Move per-algorithm results into the scene directory, replacing stale outputs."""
     method_dir = scene_dir / algorithm
@@ -211,24 +205,24 @@ def flatten_ablation_result(scene_dir, algorithm):
     for source in method_dir.iterdir():
         target = scene_dir / source.name
         if target.exists():
-            _remove_flatten_target(target)
+            remove_generated_output(target)
         shutil.move(str(source), str(target))
     method_dir.rmdir()
     individual_dir = scene_dir / "individual_images"
     gt_source = individual_dir / "ground_truth.png"
     gt_target = scene_dir / "ground_truth.png"
     if individual_dir.is_dir() and gt_target.exists():
-        _remove_flatten_target(gt_target)
+        remove_generated_output(gt_target)
     if gt_source.exists():
         shutil.move(str(gt_source), str(gt_target))
     for name in ("comparison.npy", "comparison.png", "run_params.json", "run.log"):
         path = scene_dir / name
         if path.exists():
-            _remove_flatten_target(path)
+            remove_generated_output(path)
     for name in ("metrics", "individual_images"):
         path = scene_dir / name
         if path.exists():
-            _remove_flatten_target(path)
+            remove_generated_output(path)
 
 def preserve_ground_truth(scene_dir, out_dir):
     """Keep one GT panel before per-value comparison files are flattened away."""

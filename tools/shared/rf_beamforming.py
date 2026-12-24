@@ -6,10 +6,12 @@ from scipy.signal import welch
 
 from algorithms.shared_core.beamforming import (
     aperture_start_indices,
-    defer_mv_solve_checks,
     dynamic_aperture_channel_count,
     interpolate_channel_samples,
     load_joint_covariance,
+)
+from algorithms.shared_core.mv_math import (
+    defer_mv_solve_checks,
     normalized_mv_weights,
     spatial_temporal_covariance,
 )

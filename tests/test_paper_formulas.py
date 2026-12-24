@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from algorithms.shared_core.beamforming import joint_spatial_covariance
 
 from algorithms import ccmv, cmsaw
-from algorithms.shared_core.beamforming import normalized_mv_weights
+from algorithms.shared_core.mv_math import normalized_mv_weights
 
 
 class PaperFormulaTests(unittest.TestCase):

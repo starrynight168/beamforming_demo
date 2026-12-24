@@ -389,13 +389,11 @@ def tgc_gain_db(hf, ground_truth, height):
 
 
 def ground_truth_display_range(hf):
-    from shared_core.h5_metadata import embedded_config
 
     return _dynamic_range(embedded_config(hf)["generation"]["ground_truth"])
 
 
 def ground_truth_db(hf, sample_idx, algorithm=None, normalized=False, *, rf_envelope_grid, signal_domain=None, unclipped=False):
-    from shared_core.h5_metadata import embedded_config
 
     require_h5_schema(hf)
     config = embedded_config(hf)

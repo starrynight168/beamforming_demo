@@ -43,9 +43,8 @@ from algorithms.shared_core.beamforming import (
     aperture_start_indices,
     generalized_coherence_factor,
     mv_row_output,
-    normalized_mv_weights,
-    spatial_temporal_covariance,
 )
+from algorithms.shared_core.mv_math import normalized_mv_weights, spatial_temporal_covariance
 from algorithms.shared_core.runtime import WINDOW_CHOICES
 from shared_core.images import envelope_to_db
 from algorithms.shared_core.runtime import merge_common_params

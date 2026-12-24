@@ -7,7 +7,6 @@ import math
 import os
 import subprocess
 import sys
-import shutil
 import time
 from pathlib import Path
 
@@ -42,7 +41,7 @@ from shared_core.depth_grid import (
     parse_depth_subdivisions,
 )
 from shared_core.depth_grid import format_depth_sampling, format_grid, grid_metadata
-from shared_core.io_utils import sha256_file
+from shared_core.io_utils import remove_generated_output, sha256_file
 from shared_core.paths import portable_path as resolve_path
 from shared_core.plot_style import PLOT_LOCK
 from shared_core.validation import validate_db_output
@@ -385,13 +384,6 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args()
     run_scene(args)
-
-
-def remove_generated_output(path):
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
 
 
 def clear_scene_outputs(scene_dir):

@@ -8,11 +8,10 @@ from algorithms.shared_core.beamforming import (
     interpolate_channel_samples,
     load_joint_covariance,
     mv_row_output,
-    normalized_mv_weights,
     optional_aperture_window_1d,
-    spatial_temporal_covariance,
     validate_beamformer_input,
 )
+from algorithms.shared_core.mv_math import normalized_mv_weights, spatial_temporal_covariance
 from shared_core.geometry import geometric_aperture
 from shared_core.validation import resolve_device
 

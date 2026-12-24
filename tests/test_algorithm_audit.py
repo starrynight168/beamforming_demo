@@ -25,9 +25,8 @@ from algorithms.shared_core.beamforming import (
     aperture_window_from_dx,
     dynamic_aperture_channel_count,
     interpolate_channel_samples,
-    normalized_mv_weights,
-    spatial_temporal_covariance,
 )
+from algorithms.shared_core.mv_math import normalized_mv_weights, spatial_temporal_covariance
 from algorithms.shared_core.inputs import ground_truth_db
 from shared_core.selection import parse_selected_angles
 from algorithms.shared_core.runtime import (
@@ -107,6 +106,14 @@ class AlgorithmAuditTests(unittest.TestCase):
 
         expected = Path(__file__).resolve().parents[1] / "algorithms" / "mv.py"
         for name in ("ccmv", "esbmv", "gcfmv", "cmsaw"):
+            with self.subTest(name=name):
+                self.assertIn(expected, algorithm_source_paths(name))
+
+    def test_mv_math_is_in_algorithm_source_fingerprint(self):
+        from algorithms.shared_core.runtime import algorithm_source_paths
+
+        expected = Path(__file__).resolve().parents[1] / "algorithms" / "shared_core" / "mv_math.py"
+        for name in ("mv", "ccmv", "esbmv", "gcfmv", "cmsaw"):
             with self.subTest(name=name):
                 self.assertIn(expected, algorithm_source_paths(name))
 

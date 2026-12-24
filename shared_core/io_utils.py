@@ -13,6 +13,13 @@ from pathlib import Path
 from typing import BinaryIO
 
 
+def remove_generated_output(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def sha256_bytes(value):
     return hashlib.sha256(value).hexdigest()
 

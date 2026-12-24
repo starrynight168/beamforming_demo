@@ -13,7 +13,7 @@ initialize_project_path(__file__)
 
 from algorithms.shared_core.beamforming import joint_spatial_covariance
 from algorithms import mv
-from algorithms.shared_core.beamforming import forward_backward_covariance
+from algorithms.shared_core.mv_math import forward_backward_covariance
 
 ALGORITHM_METADATA = {
     "display_name": "CC-MV",

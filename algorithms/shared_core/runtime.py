@@ -570,6 +570,7 @@ def algorithm_source_paths(method_name, dependency_root=None):
         PROJECT_ROOT / "shared_core/data.py",
         PROJECT_ROOT / "shared_core/h5_metadata.py",
         algorithm_dir / "shared_core/beamforming.py",
+        algorithm_dir / "shared_core/mv_math.py",
         algorithm_dir / "shared_core/geometric.py",
         algorithm_dir / "shared_core/arat.py",
         algorithm_dir / "shared_core/registry.py",
